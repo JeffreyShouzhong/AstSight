@@ -18,9 +18,11 @@ python skills/requirement-to-rules-v2/scripts/a1_skill.py install \
 2. `collect` 获取 URL 或本地文档并保存快照。
 3. 宿主 Agent 阅读 `prompt/a1.md`，写入 A1 JSON，再执行 `ingest-a1`。
 4. 有图片时，宿主 Agent 阅读图片并输出 `image-observations.json`，执行 `ingest-images`。
-5. 评审人填写图片决定，再执行 `review-images`。
-6. `prepare-a1b` 生成无原文一致性输入，宿主 Agent 扫描后执行 `ingest-a1b --final`。
-7. `finalize` 输出规则草稿和中文评审文件。
-8. 长文档先执行 `plan-a1-chunks`，宿主 Agent 分块分析后使用 `merge-a1-chunks`。
+5. `prepare-a1b` 生成初始无原文一致性输入，宿主 Agent 扫描后执行 `ingest-a1b`。
+6. 评审人填写图片决定，再执行 `review-images`。
+7. `prepare-a1b --final` 生成最终一致性输入，宿主 Agent 扫描后执行 `ingest-a1b --final`。
+8. `finalize` 输出规则草稿和中文评审文件。
+9. 长文档先执行 `plan-a1-chunks`，宿主 Agent 按 `chunk_id` 分块分析后使用 `merge-a1-chunks`。
 
 所有命令输出 JSON，便于任意 Agent 解析。任务默认可从 manifest 恢复。
+`collect` 默认复用已完成快照；源文件变化或需要重新下载时使用 `--force`。

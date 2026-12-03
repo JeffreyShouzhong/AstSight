@@ -22,7 +22,7 @@
 调用方给出：
 
 - `context_id`：照抄到输出；
-- `rules[]`：每条含 `rule_id`、`text`、`type`、`entities`、`fields`、`constraints`、`source.section`；
+- `rules[]`：每条含 `rule_id`、`text`、`type`、`entities`、`fields`、`constraints`、`source_section`；
 - 可能附带 `questions[]` / `gaps[]`：已有的待确认项，避免重复提出。
 
 **如果调用方同时给了原文，忽略它。** 你不需要用原文解释任何一条规则。

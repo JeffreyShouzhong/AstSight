@@ -45,4 +45,6 @@ description: 从需求文档 URL 生成可评审的 AstSight A1 业务规则草�
 
 所有命令都以 JSON 输出，并可通过 manifest 恢复已有任务。
 
+A1b 必须先完成一次初始扫描；图片评审后再次生成最终输入并复扫。最终化要求初始扫描与最终扫描都存在。
+
 安装时可用 `--agent generic|claude|codex` 标记目标 Agent；所有适配器共享同一份代码。

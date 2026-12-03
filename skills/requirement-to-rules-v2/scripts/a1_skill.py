@@ -12,11 +12,10 @@ import shutil
 import sys
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-
 
 SKILL_NAME = "requirement-to-rules-v2"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +31,7 @@ STAGES = (
 ANALYSIS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 MAX_A1_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_RULES = 500
 RULE_TYPES = {
     "business_constraint",
@@ -122,7 +122,7 @@ OP_ARITY = {
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _stable_analysis_id(source: str) -> str:
@@ -147,12 +147,27 @@ def _write_text(path: Path, text: str) -> None:
     temporary.replace(path)
 
 
+def _remove_files(root: Path, names: tuple[str, ...]) -> None:
+    for name in names:
+        (root / name).unlink(missing_ok=True)
+
+
 def _print(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def _ignore_install(path: str, names: list[str]) -> set[str]:
-    ignored = {"__pycache__", ".pytest_cache", ".venv"}
+    ignored = {
+        "__pycache__",
+        ".git",
+        ".github",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "build",
+        "dist",
+    }
     if Path(path).resolve() == SKILL_ROOT:
         ignored.update({"tests", "pytest.ini"})
     return {name for name in names if name in ignored}
@@ -260,7 +275,7 @@ def _load_manifest(workspace: str) -> tuple[Path, dict[str, Any]]:
         raise FileNotFoundError(f"analysis manifest not found: {manifest_path}")
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
-        raise ValueError("analysis manifest must be a JSON object")
+        raise ValueError("analysis manifest must be a JSON object")  # noqa: TRY004
     return manifest_path, payload
 
 
@@ -277,8 +292,83 @@ def _set_stage(
     manifest["updated_at"] = now
 
 
+def _record_stage_artifacts(
+    manifest: dict[str, Any],
+    stage: str,
+    workspace: Path,
+    names: tuple[str, ...],
+) -> None:
+    entry = manifest.setdefault("stages", {}).setdefault(stage, {})
+    artifacts = entry.setdefault("artifacts", {})
+    for name in names:
+        for path in sorted(workspace.glob(name)):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(workspace).as_posix()
+            artifacts[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _save_manifest(path: Path, manifest: dict[str, Any]) -> None:
     _write_json(path, manifest)
+
+
+def _invalidate_downstream(
+    workspace: Path,
+    manifest: dict[str, Any],
+    *,
+    stages: tuple[str, ...],
+) -> None:
+    _remove_files(
+        workspace,
+        (
+            "a1.input.json",
+            "a1.draft.json",
+            "a1.chunks.json",
+            "a1b.input.json",
+            "a1b.scan.json",
+            "a1b.final.input.json",
+            "a1b.final.scan.json",
+            "context.merged.json",
+            "diagnostics.json",
+            "evidence.json",
+            "image-diagnostics.json",
+            "image-evidence.json",
+            "image-observations.json",
+            "image-review.json",
+            "image-review.template.json",
+            "rules.draft.json",
+            "rules.draft.md",
+        ),
+    )
+    manifest["package_status"] = "incomplete"
+    for stage in stages:
+        _set_stage(manifest, stage, "pending")
+
+
+def _invalidate_rule_results(
+    workspace: Path,
+    manifest: dict[str, Any],
+    *,
+    stages: tuple[str, ...],
+    remove_a1_evidence: bool = False,
+    keep_initial_a1b: bool = False,
+) -> None:
+    names = [
+        "a1b.final.input.json",
+        "a1b.final.scan.json",
+        "context.merged.json",
+        "image-evidence.json",
+        "rules.draft.json",
+        "rules.draft.md",
+    ]
+    if not keep_initial_a1b:
+        names.extend(("a1b.input.json", "a1b.scan.json"))
+    if remove_a1_evidence:
+        names.extend(("a1.draft.json", "evidence.json"))
+    _remove_files(workspace, tuple(names))
+    manifest["package_status"] = "incomplete"
+    for stage in stages:
+        _set_stage(manifest, stage, "pending")
 
 
 def _status_payload(
@@ -329,12 +419,6 @@ def _normalize_text(value: Any) -> str:
 def _read_source(source: str) -> tuple[str, str, str]:
     windows_path = Path(source).expanduser()
     parsed = urllib.parse.urlparse(source)
-    if len(parsed.scheme) == 1 and windows_path.is_file():
-        return (
-            windows_path.read_text(encoding="utf-8-sig"),
-            windows_path.resolve().as_uri(),
-            "text/markdown",
-        )
     if parsed.scheme in {"http", "https"}:
         request = urllib.request.Request(
             source,
@@ -351,14 +435,36 @@ def _read_source(source: str) -> tuple[str, str, str]:
 
     if parsed.scheme == "file":
         path = Path(urllib.request.url2pathname(parsed.path))
-    elif parsed.scheme:
-        raise ValueError(f"unsupported input scheme: {parsed.scheme}")
+    elif len(parsed.scheme) == 1 or not parsed.scheme:
+        path = windows_path
     else:
-        path = Path(source).expanduser()
+        raise ValueError(f"unsupported input scheme: {parsed.scheme}")
 
+    if path.is_dir():
+        candidates = sorted(
+            child
+            for child in path.iterdir()
+            if child.is_file()
+            and child.suffix.lower() in {".md", ".markdown", ".txt"}
+        )
+        if len(candidates) != 1:
+            raise ValueError(
+                "local directory must contain exactly one Markdown or text "
+                f"document; found {len(candidates)}"
+            )
+        path = candidates[0]
     if not path.is_file():
         raise FileNotFoundError(f"input document not found: {path}")
     return path.read_text(encoding="utf-8-sig"), path.resolve().as_uri(), "text/markdown"
+
+
+def _srcset_urls(value: str) -> list[str]:
+    urls: list[str] = []
+    for candidate in value.split(","):
+        parts = candidate.strip().split()
+        if parts:
+            urls.append(parts[0])
+    return urls
 
 
 class _HTMLToMarkdown(HTMLParser):
@@ -367,6 +473,36 @@ class _HTMLToMarkdown(HTMLParser):
         self.parts: list[str] = []
         self.images: list[dict[str, str]] = []
         self.skip_depth = 0
+        self.pre_depth = 0
+        self.inline_code_depth = 0
+        self.table_depth = 0
+        self.table_rows: list[list[str]] = []
+        self.table_row: list[str] = []
+        self.table_cell: list[str] = []
+        self.in_table_cell = False
+
+    def _add_image(self, src: str, alt: str) -> None:
+        if src:
+            self.images.append({"src": src, "alt": alt})
+            self.parts.append(f"\n![{alt}]({src})\n")
+
+    def _flush_table(self) -> None:
+        if not self.table_rows:
+            return
+        width = max(len(row) for row in self.table_rows)
+        rows = [
+            [re.sub(r"\s+", " ", cell).strip().replace("|", r"\|") for cell in row]
+            + [""] * (width - len(row))
+            for row in self.table_rows
+        ]
+        header = "| " + " | ".join(rows[0]) + " |"
+        separator = "| " + " | ".join("---" for _ in range(width)) + " |"
+        body = ["| " + " | ".join(row) + " |" for row in rows[1:]]
+        self.parts.append("\n\n" + "\n".join([header, separator, *body]) + "\n\n")
+        self.table_rows = []
+        self.table_row = []
+        self.table_cell = []
+        self.in_table_cell = False
 
     def handle_starttag(
         self,
@@ -379,22 +515,46 @@ class _HTMLToMarkdown(HTMLParser):
             return
         if self.skip_depth:
             return
+        if tag == "table":
+            self.table_depth += 1
+            if self.table_depth == 1:
+                self.table_rows = []
+            return
+        if self.table_depth:
+            if tag == "tr":
+                self.table_row = []
+            elif tag in {"td", "th"}:
+                self.in_table_cell = True
+                self.table_cell = []
+            elif tag == "br" and self.in_table_cell:
+                self.table_cell.append(" ")
+            return
         if re.fullmatch(r"h[1-6]", tag):
             self.parts.append("\n\n" + "#" * int(tag[1]) + " ")
         elif tag in {"p", "div", "section", "article", "tr"} or tag == "br":
             self.parts.append("\n")
         elif tag == "li":
             self.parts.append("\n- ")
-        elif tag in {"td", "th"}:
-            self.parts.append(" | ")
-        elif tag in {"pre", "code"}:
+        elif tag == "pre":
+            self.pre_depth += 1
             self.parts.append("\n```\n")
+        elif tag == "code":
+            if not self.pre_depth:
+                self.inline_code_depth += 1
+                self.parts.append("`")
         elif tag == "img":
-            src = values.get("src") or values.get("data-src") or ""
             alt = values.get("alt") or ""
-            if src:
-                self.images.append({"src": src, "alt": alt})
-                self.parts.append(f"\n![{alt}]({src})\n")
+            sources = [
+                values.get("src") or "",
+                values.get("data-src") or "",
+                *_srcset_urls(values.get("srcset") or ""),
+            ]
+            for src in dict.fromkeys(source for source in sources if source):
+                self._add_image(src, alt)
+        elif tag == "source":
+            alt = values.get("alt") or ""
+            for src in _srcset_urls(values.get("srcset") or ""):
+                self._add_image(src, alt)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"script", "style"}:
@@ -402,16 +562,44 @@ class _HTMLToMarkdown(HTMLParser):
             return
         if self.skip_depth:
             return
+        if self.table_depth:
+            if tag in {"td", "th"} and self.in_table_cell:
+                self.table_row.append("".join(self.table_cell))
+                self.table_cell = []
+                self.in_table_cell = False
+            elif tag == "tr":
+                if self.table_row:
+                    self.table_rows.append(self.table_row)
+                self.table_row = []
+            elif tag == "table":
+                self.table_depth = max(0, self.table_depth - 1)
+                if self.table_depth == 0:
+                    self._flush_table()
+            return
+        if tag == "pre":
+            self.parts.append("\n```\n")
+            self.pre_depth = max(0, self.pre_depth - 1)
+            return
+        if tag == "code":
+            if not self.pre_depth and self.inline_code_depth:
+                self.parts.append("`")
+                self.inline_code_depth -= 1
+            return
         if tag in {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "tr"}:
             self.parts.append("\n")
-        elif tag in {"pre", "code"}:
-            self.parts.append("\n```\n")
 
     def handle_data(self, data: str) -> None:
-        if not self.skip_depth:
-            self.parts.append(data)
+        if self.skip_depth:
+            return
+        if self.table_depth:
+            if self.in_table_cell:
+                self.table_cell.append(data)
+            return
+        self.parts.append(data)
 
     def markdown(self) -> str:
+        if self.table_rows:
+            self._flush_table()
         text = html_lib.unescape("".join(self.parts))
         text = re.sub(r"[ \t]+\n", "\n", text)
         text = re.sub(r"\n{3,}", "\n\n", text)
@@ -425,13 +613,26 @@ def _html_document(text: str) -> tuple[str, list[dict[str, str]]]:
     return parser.markdown(), parser.images
 
 
-def _download_image(url: str) -> tuple[bytes, str]:
+def _download_image(url: str, *, allow_file: bool) -> tuple[bytes, str]:
+    scheme = urllib.parse.urlparse(url).scheme.lower()
+    if scheme not in {"http", "https", "file"}:
+        raise ValueError(f"unsupported image URL scheme: {scheme or 'missing'}")
+    if scheme == "file" and not allow_file:
+        raise ValueError("unsupported image URL scheme: file")
     request = urllib.request.Request(
         url,
         headers={"User-Agent": "requirement-to-rules-v2/1"},
     )
     with urllib.request.urlopen(request, timeout=40) as response:
-        return response.read(), response.headers.get_content_type()
+        mime = response.headers.get_content_type()
+        payload = response.read(MAX_IMAGE_BYTES + 1)
+    if len(payload) > MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"image exceeds size limit: {MAX_IMAGE_BYTES} bytes"
+        )
+    if not mime.startswith("image/") and mime != "application/octet-stream":
+        raise ValueError(f"unsupported image MIME type: {mime}")
+    return payload, mime
 
 
 def _image_schema() -> dict[str, Any]:
@@ -741,6 +942,32 @@ def cmd_collect(args: argparse.Namespace) -> int:
         return 2
 
     workspace = Path(args.workspace).expanduser().resolve()
+    collected = (
+        ((manifest.get("stages") or {}).get("collect") or {}).get("status")
+        == "complete"
+    )
+    cache_ready = (
+        collected
+        and (workspace / "source" / "metadata.json").is_file()
+        and (workspace / "source" / "document.md").is_file()
+        and (workspace / "context.json").is_file()
+    )
+    if cache_ready and not args.force:
+        _print(
+            {
+                "collected": True,
+                "cached": True,
+                "analysis_id": manifest.get("analysis_id"),
+                "context_id": manifest.get("context_id"),
+                "next_stage": _next_stage(manifest),
+            }
+        )
+        return 0
+    _invalidate_downstream(
+        workspace,
+        manifest,
+        stages=("images", "a1", "a1b", "image_review", "validate", "finalize"),
+    )
     try:
         text, final_url, content_type = _read_source(str(manifest.get("input") or ""))
     except (OSError, ValueError) as exc:
@@ -770,9 +997,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
         return 2
 
     context_id = hashlib.sha256(
-        f"{final_url}\0{content_hash}".encode("utf-8")
+        f"{final_url}\0{content_hash}".encode()
     ).hexdigest()[:24]
     image_entries: list[dict[str, Any]] = []
+    allow_file_images = urllib.parse.urlparse(final_url).scheme == "file"
     for index, item in enumerate(image_refs, start=1):
         source_url = urllib.parse.urljoin(final_url, item["src"])
         image_id = f"IMG-{index:03d}"
@@ -789,7 +1017,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
             "error": "",
         }
         try:
-            image_bytes, image_mime = _download_image(source_url)
+            image_bytes, image_mime = _download_image(
+                source_url,
+                allow_file=allow_file_images,
+            )
             destination = workspace / relative_path
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(image_bytes)
@@ -863,10 +1094,31 @@ def cmd_collect(args: argparse.Namespace) -> int:
     )
     manifest["context_id"] = context_id
     manifest["content_sha256"] = content_hash
+    _record_stage_artifacts(
+        manifest,
+        "collect",
+        workspace,
+        (
+            "source/document.md",
+            "source/metadata.json",
+            f"source/{raw_name}",
+            "context.json",
+            "images.json",
+            "prompt/a1.md",
+            "schema/rule-draft.schema.json",
+            "schema/image-observations.schema.json",
+        ),
+    )
     _set_stage(manifest, "collect", "complete")
     if any(item["status"] == "failed" for item in image_entries):
         _set_stage(manifest, "images", "failed")
     elif not image_entries:
+        _record_stage_artifacts(
+            manifest,
+            "images",
+            workspace,
+            ("images.json",),
+        )
         _set_stage(manifest, "images", "complete")
     _save_manifest(manifest_path, manifest)
     _print(
@@ -879,6 +1131,30 @@ def cmd_collect(args: argparse.Namespace) -> int:
         }
     )
     return 0
+
+
+def _split_text_to_limit(text: str, limit: int) -> list[str]:
+    if limit <= 0:
+        return [text]
+    pieces: list[str] = []
+    remaining = text
+    separators = ("\n\n", "\n", "。", "；", "！", "？", " ")
+    while len(remaining) > limit:
+        window = remaining[:limit]
+        cut = 0
+        for separator in separators:
+            position = window.rfind(separator)
+            if position >= 0:
+                candidate = position + len(separator)
+                if candidate >= limit // 2:
+                    cut = max(cut, candidate)
+        if cut <= 0:
+            cut = limit
+        pieces.append(remaining[:cut])
+        remaining = remaining[cut:]
+    if remaining:
+        pieces.append(remaining)
+    return pieces or [""]
 
 
 def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
@@ -894,58 +1170,104 @@ def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
-    sections = [
-        section
-        for document in context.get("documents") or []
-        for section in document.get("sections") or []
-    ]
     max_chars = max(50, int(args.max_chars))
-    chunks: list[dict[str, Any]] = []
+    plan_path = workspace / "a1.chunks.json"
+    if plan_path.is_file() and not args.force:
+        existing_plan = _load_json(plan_path)
+        if existing_plan.get("max_chars") == max_chars:
+            _print(
+                {
+                    "planned": True,
+                    "cached": True,
+                    "chunks": len(existing_plan.get("chunks") or []),
+                    "sections": existing_plan.get("total_sections"),
+                }
+            )
+            return 0
+    _remove_files(workspace, ("a1.chunks.json",))
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("a1", "a1b", "image_review", "validate", "finalize"),
+        remove_a1_evidence=True,
+    )
+    units: list[dict[str, Any]] = []
+    documents = context.get("documents") or []
+    for document_index, document in enumerate(documents):
+        for section in document.get("sections") or []:
+            path = str(section.get("path") or "")
+            available = max(1, max_chars - len(path) - 1)
+            for part_index, text in enumerate(
+                _split_text_to_limit(str(section.get("text") or ""), available),
+                start=1,
+            ):
+                units.append(
+                    {
+                        "document_index": document_index,
+                        "section": {
+                            **section,
+                            "text": text,
+                            "part": part_index,
+                        },
+                    }
+                )
+
+    chunk_groups: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
     current_chars = 0
-    for section in sections:
+    for unit in units:
+        section = unit["section"]
         size = len(str(section.get("path") or "")) + len(
             str(section.get("text") or "")
         )
         if current and current_chars + size > max_chars:
-            chunks.append(
-                {
-                    "chunk_id": f"CHUNK-{len(chunks) + 1:02d}",
-                    "section_paths": [
-                        str(item.get("path") or "") for item in current
-                    ],
-                    "characters": current_chars,
-                }
-            )
+            chunk_groups.append(current)
             current = []
             current_chars = 0
-        current.append(section)
+        current.append(unit)
         current_chars += size
     if current:
+        chunk_groups.append(current)
+
+    chunks: list[dict[str, Any]] = []
+    for index, group in enumerate(chunk_groups):
+        chunk_id = f"CHUNK-{index + 1:02d}"
+        characters = sum(
+            len(str(unit["section"].get("path") or ""))
+            + len(str(unit["section"].get("text") or ""))
+            for unit in group
+        )
         chunks.append(
             {
-                "chunk_id": f"CHUNK-{len(chunks) + 1:02d}",
-                "section_paths": [str(item.get("path") or "") for item in current],
-                "characters": current_chars,
+                "chunk_id": chunk_id,
+                "section_paths": [
+                    str(unit["section"].get("path") or "") for unit in group
+                ],
+                "characters": characters,
+                "oversized": characters > max_chars,
             }
         )
 
-    for index, chunk in enumerate(chunks):
-        paths = set(chunk["section_paths"])
+    for chunk, group in zip(chunks, chunk_groups):
+        chunk_documents: list[dict[str, Any]] = []
+        for document_index, document in enumerate(documents):
+            selected = [
+                unit["section"]
+                for unit in group
+                if unit["document_index"] == document_index
+            ]
+            if selected:
+                chunk_documents.append(
+                    {
+                        "doc": document.get("doc"),
+                        "version": document.get("version"),
+                        "sections": selected,
+                    }
+                )
         chunk_context = {
+            "chunk_id": chunk["chunk_id"],
             "context_id": context.get("context_id"),
-            "documents": [
-                {
-                    "doc": document.get("doc"),
-                    "version": document.get("version"),
-                    "sections": [
-                        section
-                        for section in document.get("sections") or []
-                        if str(section.get("path") or "") in paths
-                    ],
-                }
-                for document in context.get("documents") or []
-            ],
+            "documents": chunk_documents,
             "contract_model": context.get("contract_model") or {
                 "operations": [],
                 "gaps": [],
@@ -953,25 +1275,33 @@ def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
             "images": context.get("images") or [],
             "warnings": context.get("warnings") or [],
         }
-        chunk["chunk_id"] = f"CHUNK-{index + 1:02d}"
-        chunk["oversized"] = chunk["characters"] > max_chars
         reference = (SKILL_ROOT / "references" / "a1.md").read_text(encoding="utf-8")
         _write_text(
             workspace / "prompt" / "chunks" / f"{chunk['chunk_id']}.md",
             reference
             + "\n\n## 分块输入\n\n```json\n"
             + json.dumps(chunk_context, ensure_ascii=False, indent=2)
-            + "\n```\n",
+            + "\n```\n\n"
+            + "输出 A1 JSON 时，顶层必须包含 \"chunk_id\": "
+            + f"\"{chunk['chunk_id']}\"。\n",
         )
 
     plan = {
         "schema_version": 1,
         "context_id": context.get("context_id"),
         "max_chars": max_chars,
-        "total_sections": len(sections),
+        "total_sections": sum(
+            len(document.get("sections") or []) for document in documents
+        ),
         "chunks": chunks,
     }
     _write_json(workspace / "a1.chunks.json", plan)
+    _record_stage_artifacts(
+        manifest,
+        "a1",
+        workspace,
+        ("a1.chunks.json", "prompt/chunks/*.md"),
+    )
     manifest["chunks"] = {
         "planned": len(chunks),
         "merged": 0,
@@ -982,7 +1312,9 @@ def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
         {
             "planned": True,
             "chunks": len(chunks),
-            "sections": len(sections),
+            "sections": sum(
+                len(document.get("sections") or []) for document in documents
+            ),
         }
     )
     return 0
@@ -991,6 +1323,7 @@ def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
 def _merge_chunk_drafts(
     drafts: list[dict[str, Any]],
     context: dict[str, Any],
+    planned_chunk_ids: set[str],
 ) -> tuple[dict[str, Any], list[str]]:
     errors: list[str] = []
     rules: list[dict[str, Any]] = []
@@ -999,8 +1332,18 @@ def _merge_chunk_drafts(
     questions: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
+    submitted_chunk_ids: set[str] = set()
 
-    for draft in drafts:
+    for index, draft in enumerate(drafts):
+        chunk_id = str(draft.get("chunk_id") or "")
+        if not chunk_id:
+            errors.append(f"chunk[{index}] is missing chunk_id")
+        elif chunk_id not in planned_chunk_ids:
+            errors.append(f"chunk[{index}] has unknown chunk_id: {chunk_id}")
+        elif chunk_id in submitted_chunk_ids:
+            errors.append(f"chunk[{index}] duplicates chunk_id: {chunk_id}")
+        else:
+            submitted_chunk_ids.add(chunk_id)
         if draft.get("context_id") != context.get("context_id"):
             errors.append("chunk context_id does not match collected context")
             continue
@@ -1035,6 +1378,11 @@ def _merge_chunk_drafts(
                 for value in item.get("rule_ids") or []
             ]
             conflicts.append(cloned)
+    missing_chunk_ids = sorted(planned_chunk_ids - submitted_chunk_ids)
+    if missing_chunk_ids:
+        errors.append(
+            "missing planned chunk results: " + ", ".join(missing_chunk_ids)
+        )
     for item in questions:
         related: list[str] = []
         for value in item.get("related_rule_ids") or []:
@@ -1045,6 +1393,16 @@ def _merge_chunk_drafts(
                     break
             related.append(mapped)
         item["related_rule_ids"] = related
+    for item in gaps:
+        affected: list[str] = []
+        for value in item.get("affected_rule_ids") or []:
+            mapped = str(value)
+            for id_map in id_maps:
+                if str(value) in id_map:
+                    mapped = id_map[str(value)]
+                    break
+            affected.append(mapped)
+        item["affected_rule_ids"] = affected
     merged = {
         "schema_version": 1,
         "context_id": str(context.get("context_id") or ""),
@@ -1070,14 +1428,30 @@ def cmd_merge_a1_chunks(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).expanduser().resolve()
     try:
         context = _load_json(workspace / "context.json")
+        chunk_plan = _load_json(workspace / "a1.chunks.json")
         drafts = [_load_json(Path(path).expanduser()) for path in args.input]
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    merged, errors = _merge_chunk_drafts(drafts, context)
+    planned_chunk_ids = {
+        str(chunk.get("chunk_id") or "")
+        for chunk in chunk_plan.get("chunks") or []
+        if chunk.get("chunk_id")
+    }
+    merged, errors = _merge_chunk_drafts(
+        drafts,
+        context,
+        planned_chunk_ids,
+    )
     normalized, evidence, normalize_errors, warnings = _normalize_a1(merged, context)
     errors.extend(normalize_errors)
     if errors:
+        _invalidate_rule_results(
+            workspace,
+            manifest,
+            stages=("a1b", "validate", "finalize"),
+            remove_a1_evidence=True,
+        )
         _set_stage(manifest, "a1", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"merged": False, "errors": errors})
@@ -1094,10 +1468,28 @@ def cmd_merge_a1_chunks(args: argparse.Namespace) -> int:
             "stage": "a1-chunks",
         },
     )
+    _record_stage_artifacts(
+        manifest,
+        "a1",
+        workspace,
+        (
+            "a1.chunks.json",
+            "a1.input.json",
+            "a1.draft.json",
+            "evidence.json",
+            "diagnostics.json",
+            "prompt/chunks/*.md",
+        ),
+    )
     manifest["chunks"] = {
         **(manifest.get("chunks") or {}),
         "merged": len(drafts),
     }
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("a1b", "validate", "finalize"),
+    )
     _set_stage(manifest, "a1", "complete")
     _save_manifest(manifest_path, manifest)
     _print(
@@ -1394,20 +1786,42 @@ def _normalize_rules(
             if not isinstance(values, list):
                 values = [values]
             values = [str(value) for value in values]
-            if operator == "other" and values:
-                errors.append(
-                    f"{where}.constraints[{constraint_index}] "
-                    "must not contain values when operator=other"
-                )
+            field = str(raw_constraint.get("field") or "").strip()
             exhaustive = raw_constraint.get("exhaustive")
-            if operator in {"in", "not_in"} and exhaustive is None:
-                warnings.append(
-                    f"{where}.constraints[{constraint_index}] "
-                    "does not declare exhaustive"
+            constraint_where = f"{where}.constraints[{constraint_index}]"
+            if not field:
+                errors.append(f"{constraint_where}.field is required")
+            if len(values) > 20:
+                errors.append(f"{constraint_where}.values exceeds 20 items")
+            if operator in {"between", "transition"} and len(values) != 2:
+                errors.append(
+                    f"{constraint_where} {operator} requires exactly 2 values"
+                )
+            elif operator in {"eq", "ne", "min", "max", "pattern"} and len(values) != 1:
+                errors.append(
+                    f"{constraint_where} {operator} requires exactly 1 value"
+                )
+            elif operator in {"in", "not_in"}:
+                if not values:
+                    errors.append(
+                        f"{constraint_where} {operator} requires at least 1 value"
+                    )
+                if not isinstance(exhaustive, bool):
+                    errors.append(
+                        f"{constraint_where} {operator} requires boolean exhaustive"
+                    )
+            elif operator in {"required", "forbidden", "other"} and values:
+                errors.append(
+                    f"{constraint_where} must not contain values when "
+                    f"operator={operator}"
+                )
+            if operator not in {"in", "not_in"} and exhaustive is not None:
+                errors.append(
+                    f"{constraint_where}.exhaustive is only allowed for in/not_in"
                 )
             constraints.append(
                 {
-                    "field": str(raw_constraint.get("field") or ""),
+                    "field": field,
                     "operator": operator,
                     "values": values,
                     "condition": str(raw_constraint.get("condition") or ""),
@@ -1476,8 +1890,7 @@ def _normalize_rules(
             if token in quote:
                 continue
             if token in section_text:
-                warnings.append(f"{where}: token {token!r} is not grounded in quote")
-                authority = "B"
+                errors.append(f"{where}: token {token!r} is not grounded in quote")
             else:
                 errors.append(f"{where}: token {token!r} appears fabricated")
 
@@ -1717,7 +2130,7 @@ def _load_json(path: Path) -> dict[str, Any]:
         raise ValueError(f"JSON file is too large: {path}")
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict):
-        raise ValueError(f"JSON file must contain an object: {path}")
+        raise ValueError(f"JSON file must contain an object: {path}")  # noqa: TRY004
     return payload
 
 
@@ -1728,6 +2141,10 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
+    _remove_files(
+        workspace,
+        ("a1.draft.json", "evidence.json", "rules.draft.json", "rules.draft.md"),
+    )
     try:
         context = _load_json(workspace / "context.json")
         draft = _load_json(Path(args.input).expanduser())
@@ -1747,6 +2164,12 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
         },
     )
     if errors:
+        _invalidate_rule_results(
+            workspace,
+            manifest,
+            stages=("a1b", "validate", "finalize"),
+            remove_a1_evidence=True,
+        )
         _set_stage(manifest, "a1", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"ingested": False, "errors": errors})
@@ -1754,6 +2177,22 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
 
     _write_json(workspace / "a1.draft.json", normalized)
     _write_json(workspace / "evidence.json", evidence)
+    _record_stage_artifacts(
+        manifest,
+        "a1",
+        workspace,
+        (
+            "a1.input.json",
+            "a1.draft.json",
+            "evidence.json",
+            "diagnostics.json",
+        ),
+    )
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("a1b", "validate", "finalize"),
+    )
     _set_stage(manifest, "a1", "complete")
     _save_manifest(manifest_path, manifest)
     _print(
@@ -1812,6 +2251,11 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
         {"valid": not errors, "errors": errors, "warnings": []},
     )
     if errors:
+        _invalidate_rule_results(
+            workspace,
+            manifest,
+            stages=("image_review", "a1b", "validate", "finalize"),
+        )
         _set_stage(manifest, "images", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"ingested": False, "errors": errors})
@@ -1833,6 +2277,22 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
         ],
     }
     _write_json(workspace / "image-review.template.json", review_template)
+    _record_stage_artifacts(
+        manifest,
+        "images",
+        workspace,
+        (
+            "images.json",
+            "image-observations.json",
+            "image-review.template.json",
+            "image-diagnostics.json",
+        ),
+    )
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("image_review", "a1b", "validate", "finalize"),
+    )
     _set_stage(manifest, "images", "complete")
     _save_manifest(manifest_path, manifest)
     incomplete = any(
@@ -1860,6 +2320,7 @@ def cmd_review_images(args: argparse.Namespace) -> int:
     try:
         images = _load_json(workspace / "images.json")
         review = _load_json(Path(args.input).expanduser())
+        observations = _load_json(workspace / "image-observations.json")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -1869,6 +2330,8 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         errors.append("image review schema_version must be 1")
     if review.get("context_id") != images.get("context_id"):
         errors.append("image review context_id does not match images")
+    if observations.get("context_id") != images.get("context_id"):
+        errors.append("image observations context_id does not match images")
     if not str(review.get("reviewer") or "").strip():
         errors.append("image review reviewer is required")
 
@@ -1903,6 +2366,13 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         errors.append(f"missing image review decisions: {', '.join(missing)}")
 
     if errors:
+        _remove_files(workspace, ("image-review.json",))
+        _invalidate_rule_results(
+            workspace,
+            manifest,
+            stages=("a1b", "validate", "finalize"),
+            keep_initial_a1b=True,
+        )
         _set_stage(manifest, "image_review", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"reviewed": False, "errors": errors})
@@ -1913,9 +2383,22 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         "context_id": images.get("context_id"),
         "reviewer": str(review.get("reviewer")),
         "reviewed_at": _now(),
+        "observations_sha256": _sha_json(observations),
         "images": [decisions[key] for key in sorted(decisions)],
     }
     _write_json(workspace / "image-review.json", normalized_review)
+    _record_stage_artifacts(
+        manifest,
+        "image_review",
+        workspace,
+        ("image-review.json",),
+    )
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("a1b", "validate", "finalize"),
+        keep_initial_a1b=True,
+    )
     _set_stage(manifest, "image_review", "complete")
     _save_manifest(manifest_path, manifest)
     _print(
@@ -1944,6 +2427,15 @@ def _a1b_input_hash(payload: dict[str, Any]) -> str:
 def _a1b_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, Any]:
     source_value = rule.get("source")
     source: dict[str, Any] = source_value if isinstance(source_value, dict) else {}
+    relations = [
+        {
+            key: value
+            for key, value in relation.items()
+            if key != "evidence"
+        }
+        for relation in rule.get("relations") or []
+        if isinstance(relation, dict)
+    ]
     item = {
         "rule_id": str(rule.get("rule_id") or ""),
         "text": str(rule.get("text") or ""),
@@ -1951,7 +2443,7 @@ def _a1b_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, Any]:
         "entities": [str(value) for value in rule.get("entities") or []],
         "fields": [str(value) for value in rule.get("fields") or []],
         "constraints": rule.get("constraints") or [],
-        "relations": rule.get("relations") or [],
+        "relations": relations,
         "source_section": str(source.get("section") or ""),
     }
     if image_id:
@@ -1963,7 +2455,10 @@ def _build_initial_a1b_input(
     workspace: Path,
     context: dict[str, Any],
 ) -> dict[str, Any]:
-    draft = _load_json(workspace / "a1.input.json")
+    draft_path = workspace / "a1.draft.json"
+    if not draft_path.is_file():
+        draft_path = workspace / "a1.input.json"
+    draft = _load_json(draft_path)
     rules = [
         _a1b_rule(rule)
         for rule in draft.get("rules") or []
@@ -1988,13 +2483,58 @@ def _build_initial_a1b_input(
         "changed_rule_ids": [],
         "rules": rules,
         "questions": draft.get("questions") or [],
+        "gaps": draft.get("gaps") or [],
     }
+
+
+def _changed_a1b_rule_ids(
+    workspace: Path,
+    rules: list[dict[str, Any]],
+) -> list[str]:
+    initial_input = _load_json(workspace / "a1b.input.json")
+    initial_signatures = {
+        _a1b_input_hash(
+            {
+                key: value
+                for key, value in _a1b_rule(rule).items()
+                if key != "rule_id"
+            }
+        )
+        for rule in initial_input.get("rules") or []
+        if isinstance(rule, dict)
+    }
+    return [
+        str(rule.get("rule_id") or "")
+        for rule in rules
+        if _a1b_input_hash(
+            {
+                key: value
+                for key, value in rule.items()
+                if key != "rule_id"
+            }
+        )
+        not in initial_signatures
+    ]
 
 
 def _build_final_a1b_input(
     workspace: Path,
     context: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str]]:
+    initial_input_path = workspace / "a1b.input.json"
+    initial_scan_path = workspace / "a1b.scan.json"
+    if not initial_input_path.is_file() or not initial_scan_path.is_file():
+        return (
+            {},
+            ["initial A1b scan is required before preparing the final scan"],
+        )
+    initial_input = _load_json(initial_input_path)
+    initial_scan = _load_json(initial_scan_path)
+    if initial_input.get("input_sha256") != initial_scan.get("input_sha256"):
+        return (
+            {},
+            ["initial A1b scan is stale for its prepared input"],
+        )
     draft = _load_json(workspace / "a1.input.json")
     merged, merged_context, _, errors = _merge_image_candidates(
         draft,
@@ -2002,14 +2542,17 @@ def _build_final_a1b_input(
         workspace,
     )
     normalized, _, normalize_errors, _ = _normalize_a1(merged, merged_context)
+    rules = [_a1b_rule(rule) for rule in normalized.get("rules") or []]
+    changed_rule_ids = _changed_a1b_rule_ids(workspace, rules)
     return (
         {
             "schema_version": 1,
             "context_id": str(context.get("context_id") or ""),
             "mode": "final",
-            "changed_rule_ids": [],
-            "rules": [_a1b_rule(rule) for rule in normalized.get("rules") or []],
+            "changed_rule_ids": changed_rule_ids,
+            "rules": rules,
             "questions": normalized.get("questions") or [],
+            "gaps": normalized.get("gaps") or [],
         },
         [*errors, *normalize_errors],
     )
@@ -2017,11 +2560,31 @@ def _build_final_a1b_input(
 
 def cmd_prepare_a1b(args: argparse.Namespace) -> int:
     try:
-        _, _manifest = _load_manifest(args.workspace)
+        manifest_path, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
+    if args.final:
+        _remove_files(
+            workspace,
+            ("a1b.final.input.json", "a1b.final.scan.json"),
+        )
+    else:
+        _remove_files(
+            workspace,
+            (
+                "a1b.input.json",
+                "a1b.scan.json",
+                "a1b.final.input.json",
+                "a1b.final.scan.json",
+            ),
+        )
+    manifest["package_status"] = "incomplete"
+    _set_stage(manifest, "a1b", "pending")
+    _set_stage(manifest, "validate", "pending")
+    _set_stage(manifest, "finalize", "pending")
+    _save_manifest(manifest_path, manifest)
     try:
         context = _load_json(workspace / "context.json")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -2033,7 +2596,10 @@ def cmd_prepare_a1b(args: argparse.Namespace) -> int:
     else:
         payload = _build_initial_a1b_input(workspace, context)
         errors = []
+        output_name = "a1b.input.json"
     if errors:
+        _set_stage(manifest, "a1b", "failed")
+        _save_manifest(manifest_path, manifest)
         _print({"prepared": False, "errors": errors})
         return 2
     payload["input_sha256"] = _a1b_input_hash(
@@ -2196,6 +2762,19 @@ def cmd_ingest_a1b(args: argparse.Namespace) -> int:
         return 2
     errors = _validate_a1b(payload, source)
     if errors:
+        _remove_files(
+            workspace,
+            (
+                "rules.draft.json",
+                "rules.draft.md",
+                "a1b.scan.json"
+                if not args.final
+                else "a1b.final.scan.json",
+            ),
+        )
+        manifest["package_status"] = "incomplete"
+        _set_stage(manifest, "validate", "pending")
+        _set_stage(manifest, "finalize", "pending")
         _set_stage(manifest, "a1b", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"ingested": False, "errors": errors})
@@ -2203,6 +2782,16 @@ def cmd_ingest_a1b(args: argparse.Namespace) -> int:
     payload["input_sha256"] = str(source.get("input_sha256") or "")
     output_name = "a1b.final.scan.json" if args.final else "a1b.scan.json"
     _write_json(workspace / output_name, payload)
+    _record_stage_artifacts(
+        manifest,
+        "a1b",
+        workspace,
+        (input_name, output_name, "prompt/a1b.md"),
+    )
+    _remove_files(workspace, ("rules.draft.json", "rules.draft.md"))
+    manifest["package_status"] = "incomplete"
+    _set_stage(manifest, "validate", "pending")
+    _set_stage(manifest, "finalize", "pending")
     _set_stage(manifest, "a1b", "complete")
     _save_manifest(manifest_path, manifest)
     _print(
@@ -2255,6 +2844,8 @@ def _merge_image_candidates(
         str(item.get("image_id")): item
         for item in review.get("images") or []
     }
+    if review.get("observations_sha256") != _sha_json(observations):
+        errors.append("image review is stale for current observations")
     document = (merged_context.get("documents") or [{}])[0]
     doc_url = str(document.get("doc") or "")
     sections = document.setdefault("sections", [])
@@ -2301,11 +2892,42 @@ def _merge_image_candidates(
     return merged, merged_context, evidence, errors
 
 
+def _unresolved_image_reasons(image_evidence: dict[str, Any]) -> list[tuple[str, list[str]]]:
+    unresolved: list[tuple[str, list[str]]] = []
+    for item in image_evidence.get("images") or []:
+        image = item.get("image") or {}
+        observation = item.get("observation") or {}
+        review = item.get("review") or {}
+        reasons: list[str] = []
+        if image.get("status") != "fetched":
+            reason = str(image.get("error") or "图片未成功获取")
+            reasons.append(reason)
+        if not observation.get("complete"):
+            reasons.append("视觉观察不完整")
+        uncertainty = [
+            str(value)
+            for value in observation.get("uncertainty") or []
+            if str(value).strip()
+        ]
+        if uncertainty:
+            reasons.append("存在不确定性：" + "；".join(uncertainty))
+        if review.get("decision") == "defer":
+            reasons.append("人工评审暂缓")
+        elif not review.get("decision"):
+            reasons.append("缺少人工评审决定")
+        if reasons:
+            unresolved.append(
+                (str(image.get("image_id") or ""), reasons)
+            )
+    return unresolved
+
+
 def _render_review(
     draft: dict[str, Any],
     evidence: dict[str, Any],
     status: str,
     warnings: list[str],
+    image_evidence: dict[str, Any],
 ) -> str:
     lines = [
         "# A1 规则草稿评审",
@@ -2313,6 +2935,12 @@ def _render_review(
         f"状态\uff1a{status}",
         "",
     ]
+    unresolved_images = _unresolved_image_reasons(image_evidence)
+    if unresolved_images:
+        lines.extend(["## 未决图片", ""])
+        for image_id, reasons in unresolved_images:
+            lines.append(f"- {image_id}\uff1a{'；'.join(reasons)}")
+        lines.append("")
     if warnings:
         lines.extend(["## 校验警告", ""])
         lines.extend(f"- {item}" for item in warnings)
@@ -2327,10 +2955,36 @@ def _render_review(
         "",
         str(draft.get("summary") or "无摘要"),
         "",
-        "## 规则",
-        "",
         ]
     )
+    a1b = evidence.get("a1b") or {}
+    if a1b:
+        lines.extend(
+            [
+                "## A1b 一致性扫描",
+                "",
+                str(a1b.get("summary") or "无摘要"),
+                "",
+            ]
+        )
+        for conflict in a1b.get("conflicts") or []:
+            lines.append(
+                "- "
+                + str(conflict.get("topic") or "未命名冲突")
+                + f"\uff08{conflict.get('kind') or ''}"
+                + f"/{conflict.get('severity') or ''}\uff09"
+                + f"\uff1a{conflict.get('reason') or ''}"
+            )
+        for question in a1b.get("questions") or []:
+            lines.append(
+                "- "
+                + str(question.get("text") or "未命名问题")
+                + f"\uff1a{question.get('impact') or question.get('reason') or ''}"
+            )
+        if not a1b.get("conflicts") and not a1b.get("questions"):
+            lines.append("无冲突或待确认问题。")
+        lines.append("")
+    lines.extend(["## 规则", ""])
     rules = draft.get("rules") or []
     if not rules:
         lines.append("无。")
@@ -2382,10 +3036,15 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
+    _remove_files(workspace, ("rules.draft.json", "rules.draft.md"))
     try:
         context = _load_json(workspace / "context.json")
         draft = _load_json(workspace / "a1.input.json")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
+        manifest["package_status"] = "incomplete"
+        _set_stage(manifest, "validate", "failed")
+        _set_stage(manifest, "finalize", "failed")
+        _save_manifest(manifest_path, manifest)
         print(str(exc), file=sys.stderr)
         return 2
 
@@ -2407,25 +3066,33 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     for item in image_evidence.get("images") or []:
         image_id = str((item.get("image") or {}).get("image_id") or "")
         item["derived_rule_ids"] = evidence_by_image.get(image_id, [])
-    image_incomplete = False
-    for item in image_evidence.get("images") or []:
-        image = item.get("image") or {}
-        observation = item.get("observation") or {}
-        review = item.get("review") or {}
-        if (
-            image.get("status") != "fetched"
-            or not observation.get("complete")
-            or bool(observation.get("uncertainty"))
-            or review.get("decision") == "defer"
-        ):
-            image_incomplete = True
+    image_incomplete = bool(_unresolved_image_reasons(image_evidence))
+    current_rules = [_a1b_rule(rule) for rule in normalized.get("rules") or []]
+    try:
+        initial_a1b_input = _load_json(workspace / "a1b.input.json")
+        initial_a1b_scan = _load_json(workspace / "a1b.scan.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        initial_a1b_input = {}
+        initial_a1b_scan = {}
+        errors.append("initial A1b scan is required before finalize")
+    if (
+        initial_a1b_input
+        and initial_a1b_input.get("input_sha256")
+        != initial_a1b_scan.get("input_sha256")
+    ):
+        errors.append("initial A1b scan is stale for its prepared input")
     current_a1b = {
         "schema_version": 1,
         "context_id": str(context.get("context_id") or ""),
         "mode": "final",
-        "changed_rule_ids": [],
-        "rules": [_a1b_rule(rule) for rule in normalized.get("rules") or []],
+        "changed_rule_ids": (
+            _changed_a1b_rule_ids(workspace, current_rules)
+            if initial_a1b_input
+            else []
+        ),
+        "rules": current_rules,
         "questions": normalized.get("questions") or [],
+        "gaps": normalized.get("gaps") or [],
     }
     current_a1b_hash = _a1b_input_hash(current_a1b)
     try:
@@ -2464,7 +3131,32 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     package_status = "incomplete" if image_incomplete else "complete"
     _write_text(
         workspace / "rules.draft.md",
-        _render_review(normalized, evidence, package_status, warnings),
+        _render_review(
+            normalized,
+            evidence,
+            package_status,
+            warnings,
+            image_evidence,
+        ),
+    )
+    _record_stage_artifacts(
+        manifest,
+        "validate",
+        workspace,
+        ("diagnostics.json",),
+    )
+    _record_stage_artifacts(
+        manifest,
+        "finalize",
+        workspace,
+        (
+            "rules.draft.json",
+            "rules.draft.md",
+            "evidence.json",
+            "context.merged.json",
+            "image-evidence.json",
+            "diagnostics.json",
+        ),
     )
     manifest["package_status"] = package_status
     _set_stage(manifest, "finalize", "complete")
@@ -2516,6 +3208,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     collect = commands.add_parser("collect", help="collect document and A1 context")
     collect.add_argument("--workspace", required=True, help="analysis workspace")
+    collect.add_argument(
+        "--force",
+        action="store_true",
+        help="re-collect the source and invalidate downstream artifacts",
+    )
     collect.set_defaults(handler=cmd_collect)
 
     plan_chunks = commands.add_parser(
@@ -2524,6 +3221,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     plan_chunks.add_argument("--workspace", required=True, help="analysis workspace")
     plan_chunks.add_argument("--max-chars", type=int, default=12_000)
+    plan_chunks.add_argument(
+        "--force",
+        action="store_true",
+        help="regenerate chunks and invalidate downstream artifacts",
+    )
     plan_chunks.set_defaults(handler=cmd_plan_a1_chunks)
 
     merge_chunks = commands.add_parser(
