@@ -1,0 +1,2592 @@
+#!/usr/bin/env python3
+"""Portable command entry for the requirement-to-rules-v2 Agent Skill."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html as html_lib
+import json
+import re
+import shutil
+import sys
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+
+
+SKILL_NAME = "requirement-to-rules-v2"
+SKILL_ROOT = Path(__file__).resolve().parents[1]
+STAGES = (
+    "collect",
+    "images",
+    "a1",
+    "a1b",
+    "image_review",
+    "validate",
+    "finalize",
+)
+ANALYSIS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+MAX_A1_BYTES = 5 * 1024 * 1024
+MAX_RULES = 500
+RULE_TYPES = {
+    "business_constraint",
+    "validation",
+    "calculation",
+    "state_transition",
+    "error_handling",
+    "data_consistency",
+    "other",
+}
+TYPE_ALIASES = {
+    "idempotency": "data_consistency",
+    "permission": "business_constraint",
+    "security": "business_constraint",
+    "concurrency": "data_consistency",
+    "input_validation": "validation",
+    "boundary": "validation",
+    "normal_flow": "business_constraint",
+    "exception_flow": "error_handling",
+    "upstream_downstream": "other",
+    "performance": "other",
+}
+RULE_OPERATORS = {
+    "eq",
+    "ne",
+    "in",
+    "not_in",
+    "min",
+    "max",
+    "between",
+    "pattern",
+    "required",
+    "forbidden",
+    "transition",
+    "other",
+}
+OPERATOR_ALIASES = {"gte": "min", "lte": "max", "exists": "required"}
+SOURCE_KINDS = {"explicit", "inferred"}
+CONFLICT_KINDS = {
+    "semantic",
+    "cross_section",
+    "value",
+    "enumeration_closed",
+    "unreachable",
+    "bidirectional",
+    "self_trigger",
+    "other",
+}
+CONFLICT_SEVERITIES = {"loss", "silent", "rights", "untestable", "minor"}
+CHECK_DIMENSIONS = {
+    "normal_flow",
+    "exception_flow",
+    "boundary",
+    "permission",
+    "concurrency",
+    "idempotency",
+    "data_consistency",
+    "state_transition",
+    "upstream_downstream",
+    "input_validation",
+    "security",
+    "performance",
+}
+PRIORITIES = {"P0", "P1", "P2", "P3"}
+NUMBER_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?![\w.])")
+BACKTICK_RE = re.compile(r"`([^`]{1,120})`")
+ERROR_CODE_RE = re.compile(
+    r"\b(?:[A-Z]{1,8}[-_]?\d{3,}|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b"
+)
+MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+RELATION_KINDS = {"body_field", "db_row"}
+BODY_OPS = {"eq", "ne", "in", "gte", "lte", "contains"}
+DB_OPS = {"eq", "ne", "gte", "lte", "count_eq"}
+RELATION_KEYS = {"$response", "$request", "$step"}
+OP_ARITY = {
+    "len": (1, 1),
+    "sum": (1, 1),
+    "avg": (1, 1),
+    "min": (1, 1),
+    "max": (1, 1),
+    "count_distinct": (1, 1),
+    "pluck": (2, 2),
+    "add": (2, 16),
+    "sub": (2, 2),
+    "mul": (2, 16),
+    "div": (2, 2),
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _stable_analysis_id(source: str) -> str:
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+    return f"a1-{digest}"
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
+def _print(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _ignore_install(path: str, names: list[str]) -> set[str]:
+    ignored = {"__pycache__", ".pytest_cache", ".venv"}
+    if Path(path).resolve() == SKILL_ROOT:
+        ignored.update({"tests", "pytest.ini"})
+    return {name for name in names if name in ignored}
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    target_root = Path(args.target).expanduser().resolve()
+    destination = target_root / SKILL_NAME
+    if destination.exists():
+        print(
+            f"installation target already exists: {destination}",
+            file=sys.stderr,
+        )
+        return 2
+
+    target_root.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(SKILL_ROOT, destination, ignore=_ignore_install)
+    _write_json(
+        destination / ".install-manifest.json",
+        {
+            "schema_version": 1,
+            "name": SKILL_NAME,
+            "agent": args.agent,
+            "installed_at": _now(),
+        },
+    )
+    _print(
+        {
+            "installed": True,
+            "name": SKILL_NAME,
+            "agent": args.agent,
+            "path": str(destination),
+        }
+    )
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    source = str(args.input).strip()
+    if not source:
+        print("--input must not be empty", file=sys.stderr)
+        return 2
+
+    analysis_id = args.analysis_id or _stable_analysis_id(source)
+    if not ANALYSIS_ID_RE.fullmatch(analysis_id):
+        print(
+            "analysis id must contain only letters, digits, dot, underscore, or dash",
+            file=sys.stderr,
+        )
+        return 2
+
+    project = Path(args.project).expanduser().resolve()
+    analysis_dir = project / ".astsight" / "a1" / analysis_id
+    manifest_path = analysis_dir / "manifest.json"
+    if manifest_path.is_file():
+        existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+        _print(
+            {
+                "created": False,
+                "analysis_id": existing.get("analysis_id", analysis_id),
+                "workspace": str(analysis_dir),
+                "next_stage": _next_stage(existing),
+            }
+        )
+        return 0
+
+    now = _now()
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "analysis_id": analysis_id,
+        "input": source,
+        "created_at": now,
+        "updated_at": now,
+        "package_status": "incomplete",
+        "stages": {
+            stage: {"status": "pending", "updated_at": None}
+            for stage in STAGES
+        },
+    }
+    _write_json(manifest_path, manifest)
+    _print(
+        {
+            "created": True,
+            "analysis_id": analysis_id,
+            "workspace": str(analysis_dir),
+            "next_stage": _next_stage(manifest),
+        }
+    )
+    return 0
+
+
+def _next_stage(manifest: dict[str, Any]) -> str | None:
+    stages = manifest.get("stages") or {}
+    for stage in STAGES:
+        status = (stages.get(stage) or {}).get("status")
+        if status != "complete":
+            return stage
+    return None
+
+
+def _load_manifest(workspace: str) -> tuple[Path, dict[str, Any]]:
+    workspace_path = Path(workspace).expanduser().resolve()
+    manifest_path = workspace_path / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"analysis manifest not found: {manifest_path}")
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("analysis manifest must be a JSON object")
+    return manifest_path, payload
+
+
+def _set_stage(
+    manifest: dict[str, Any],
+    stage: str,
+    status: str,
+) -> None:
+    now = _now()
+    stages = manifest.setdefault("stages", {})
+    entry = stages.setdefault(stage, {})
+    entry["status"] = status
+    entry["updated_at"] = now
+    manifest["updated_at"] = now
+
+
+def _save_manifest(path: Path, manifest: dict[str, Any]) -> None:
+    _write_json(path, manifest)
+
+
+def _status_payload(
+    workspace: str,
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "analysis_id": manifest.get("analysis_id"),
+        "input": manifest.get("input"),
+        "package_status": manifest.get("package_status"),
+        "next_stage": _next_stage(manifest),
+        "stages": manifest.get("stages") or {},
+        "workspace": str(Path(workspace).expanduser().resolve()),
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    try:
+        _, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    _print(_status_payload(args.workspace, manifest))
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    now = _now()
+    manifest["updated_at"] = now
+    manifest["last_resumed_at"] = now
+    _write_json(manifest_path, manifest)
+    payload = _status_payload(args.workspace, manifest)
+    payload["resumed"] = True
+    _print(payload)
+    return 0
+
+
+def _normalize_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _read_source(source: str) -> tuple[str, str, str]:
+    windows_path = Path(source).expanduser()
+    parsed = urllib.parse.urlparse(source)
+    if len(parsed.scheme) == 1 and windows_path.is_file():
+        return (
+            windows_path.read_text(encoding="utf-8-sig"),
+            windows_path.resolve().as_uri(),
+            "text/markdown",
+        )
+    if parsed.scheme in {"http", "https"}:
+        request = urllib.request.Request(
+            source,
+            headers={
+                "User-Agent": "requirement-to-rules-v2/1",
+                "Accept": "text/markdown,text/plain;q=0.9,*/*;q=0.5",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=40) as response:
+            raw = response.read()
+            final_url = response.geturl()
+            content_type = response.headers.get_content_type()
+        return raw.decode("utf-8-sig"), final_url, content_type
+
+    if parsed.scheme == "file":
+        path = Path(urllib.request.url2pathname(parsed.path))
+    elif parsed.scheme:
+        raise ValueError(f"unsupported input scheme: {parsed.scheme}")
+    else:
+        path = Path(source).expanduser()
+
+    if not path.is_file():
+        raise FileNotFoundError(f"input document not found: {path}")
+    return path.read_text(encoding="utf-8-sig"), path.resolve().as_uri(), "text/markdown"
+
+
+class _HTMLToMarkdown(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.images: list[dict[str, str]] = []
+        self.skip_depth = 0
+
+    def handle_starttag(
+        self,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> None:
+        values = {key: value or "" for key, value in attrs}
+        if tag in {"script", "style"}:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if re.fullmatch(r"h[1-6]", tag):
+            self.parts.append("\n\n" + "#" * int(tag[1]) + " ")
+        elif tag in {"p", "div", "section", "article", "tr"} or tag == "br":
+            self.parts.append("\n")
+        elif tag == "li":
+            self.parts.append("\n- ")
+        elif tag in {"td", "th"}:
+            self.parts.append(" | ")
+        elif tag in {"pre", "code"}:
+            self.parts.append("\n```\n")
+        elif tag == "img":
+            src = values.get("src") or values.get("data-src") or ""
+            alt = values.get("alt") or ""
+            if src:
+                self.images.append({"src": src, "alt": alt})
+                self.parts.append(f"\n![{alt}]({src})\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style"}:
+            self.skip_depth = max(0, self.skip_depth - 1)
+            return
+        if self.skip_depth:
+            return
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "tr"}:
+            self.parts.append("\n")
+        elif tag in {"pre", "code"}:
+            self.parts.append("\n```\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self.skip_depth:
+            self.parts.append(data)
+
+    def markdown(self) -> str:
+        text = html_lib.unescape("".join(self.parts))
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip() + "\n"
+
+
+def _html_document(text: str) -> tuple[str, list[dict[str, str]]]:
+    parser = _HTMLToMarkdown()
+    parser.feed(text)
+    parser.close()
+    return parser.markdown(), parser.images
+
+
+def _download_image(url: str) -> tuple[bytes, str]:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "requirement-to-rules-v2/1"},
+    )
+    with urllib.request.urlopen(request, timeout=40) as response:
+        return response.read(), response.headers.get_content_type()
+
+
+def _image_schema() -> dict[str, Any]:
+    return {
+        "title": "ImageObservations",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["schema_version", "context_id", "images"],
+        "properties": {
+            "schema_version": {"type": "integer", "const": 1},
+            "context_id": {"type": "string"},
+            "images": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "image_id",
+                        "sha256",
+                        "content_kind",
+                        "observations_zh",
+                        "candidate_rules",
+                        "complete",
+                        "uncertainty",
+                    ],
+                    "properties": {
+                        "image_id": {"type": "string"},
+                        "sha256": {"type": "string"},
+                        "content_kind": {"type": "string"},
+                        "observations_zh": {"type": "string"},
+                        "candidate_rules": {"type": "array"},
+                        "complete": {"type": "boolean"},
+                        "uncertainty": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def _strip_frontmatter(text: str) -> str:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return text
+    for index in range(1, len(lines)):
+        if lines[index].strip() in {"---", "..."}:
+            return "\n".join(lines[index + 1 :])
+    return text
+
+
+def _split_sections(text: str, doc: str) -> list[dict[str, Any]]:
+    body = _strip_frontmatter(text)
+    sections: list[dict[str, Any]] = []
+    headings: list[tuple[int, str]] = []
+    current_path = Path(doc).name
+    current_number: str | None = None
+    buffer: list[str] = []
+
+    def flush() -> None:
+        content = "\n".join(buffer).strip()
+        if not content:
+            return
+        sections.append(
+            {
+                "path": current_path,
+                "number": current_number,
+                "text": content,
+                "include": True,
+            }
+        )
+
+    for line in body.splitlines():
+        match = HEADING_RE.match(line)
+        if match is None:
+            buffer.append(line)
+            continue
+        flush()
+        buffer = []
+        level = len(match.group(1))
+        title = re.sub(r"\s*#+$", "", match.group(2)).strip()
+        while headings and headings[-1][0] >= level:
+            headings.pop()
+        headings.append((level, title))
+        current_path = " > ".join(item[1] for item in headings)
+        number = re.match(r"^(\d+(?:\.\d+)*)[\s.、\uff0e]", title)
+        current_number = number.group(1) if number else None
+    flush()
+    return sections
+
+
+def _a1_schema() -> dict[str, Any]:
+    return {
+        "title": "RuleDraft",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["schema_version", "context_id", "rules"],
+        "properties": {
+            "schema_version": {"type": "integer", "const": 1},
+            "context_id": {"type": "string"},
+            "summary": {"type": "string"},
+            "rules": {
+                "type": "array",
+                "maxItems": MAX_RULES,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["text", "source"],
+                    "properties": {
+                        "rule_id": {"type": ["string", "null"]},
+                        "text": {"type": "string", "minLength": 1},
+                        "type": {
+                            "type": "string",
+                            "enum": sorted(RULE_TYPES),
+                        },
+                        "entities": {"type": "array", "items": {"type": "string"}},
+                        "fields": {"type": "array", "items": {"type": "string"}},
+                        "constraints": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["field", "operator"],
+                                "properties": {
+                                    "field": {"type": "string"},
+                                    "operator": {
+                                        "type": "string",
+                                        "enum": sorted(RULE_OPERATORS),
+                                    },
+                                    "values": {
+                                        "type": "array",
+                                        "items": {"type": ["string", "number"]},
+                                    },
+                                    "condition": {"type": "string"},
+                                    "error_code": {"type": "string"},
+                                    "exhaustive": {"type": ["boolean", "null"]},
+                                },
+                            },
+                        },
+                        "relations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": [
+                                    "target",
+                                    "op",
+                                    "description",
+                                    "evidence",
+                                ],
+                                "properties": {
+                                    "relation_id": {"type": "string"},
+                                    "assertion_kind": {
+                                        "type": "string",
+                                        "enum": ["body_field", "db_row"],
+                                    },
+                                    "target": {"type": "string"},
+                                    "op": {"type": "string"},
+                                    "expect": {},
+                                    "where": {"type": "object"},
+                                    "wait_ms": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "maximum": 60000,
+                                    },
+                                    "description": {"type": "string"},
+                                    "evidence": {"type": "string"},
+                                },
+                            },
+                        },
+                        "source": {
+                            "type": "object",
+                            "required": ["doc", "quote"],
+                            "properties": {
+                                "doc": {"type": "string"},
+                                "section": {"type": ["string", "null"]},
+                                "number": {"type": ["string", "null"]},
+                                "quote": {"type": "string"},
+                                "kind": {
+                                    "type": "string",
+                                    "enum": sorted(SOURCE_KINDS),
+                                },
+                                "quote_zh": {"type": "string"},
+                            },
+                        },
+                        "authority": {"type": "string", "enum": ["A", "B"]},
+                        "impact": {"type": "string"},
+                        "priority": {"type": "string"},
+                        "reasoning": {"type": "string"},
+                    },
+                },
+            },
+            "questions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "text": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "impact": {"type": "string"},
+                        "source": {"type": "string"},
+                        "related_rule_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            "gaps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["desc", "reason"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "desc": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "related_interfaces": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "check_dimension": {
+                            "type": ["string", "null"],
+                            "enum": [*sorted(CHECK_DIMENSIONS), None],
+                        },
+                        "affected_rule_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            "conflicts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["topic", "kind"],
+                    "properties": {
+                        "topic": {"type": "string"},
+                        "kind": {
+                            "type": "string",
+                            "enum": sorted(CONFLICT_KINDS),
+                        },
+                        "severity": {
+                            "type": ["string", "null"],
+                            "enum": [*sorted(CONFLICT_SEVERITIES), None],
+                        },
+                        "rule_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "rule_keys": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "docs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "decision": {"type": "string"},
+                    },
+                },
+            },
+        },
+    }
+
+
+def _prompt_markdown(
+    context: dict[str, Any],
+    schema: dict[str, Any],
+    image_schema: dict[str, Any],
+) -> str:
+    reference = SKILL_ROOT / "references" / "a1.md"
+    adapter = SKILL_ROOT / "references" / "skill-a1-adapter.md"
+    instructions = (
+        reference.read_text(encoding="utf-8")
+        + "\n\n"
+        + adapter.read_text(encoding="utf-8")
+    )
+    return (
+        f"{instructions}\n\n"
+        "## 输出格式\n\n"
+        "只输出一个 JSON object\uff0c并严格满足以下 schema\uff1a\n\n"
+        "```json\n"
+        f"{json.dumps(schema, ensure_ascii=False, indent=2)}\n"
+        "```\n\n"
+        "## 本次输入上下文\n\n"
+        "若 context 中列出了图片\uff0c宿主 Agent 必须使用自身视觉能力逐张查看本地图片\uff0c"
+        "并把结构化观察写入 image-observations.json。Skill 不执行 OCR 或视觉推理。\n\n"
+        "```json\n"
+        f"{json.dumps(context, ensure_ascii=False, indent=2)}\n"
+        "```\n\n"
+        "## 图片观察格式\n\n"
+        "```json\n"
+        f"{json.dumps(image_schema, ensure_ascii=False, indent=2)}\n"
+        "```\n"
+    )
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        text, final_url, content_type = _read_source(str(manifest.get("input") or ""))
+    except (OSError, ValueError) as exc:
+        _set_stage(manifest, "collect", "failed")
+        _save_manifest(manifest_path, manifest)
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    is_html = content_type == "text/html" or bool(
+        re.search(r"<html\b|<body\b", text[:1000], flags=re.IGNORECASE)
+    )
+    image_refs: list[dict[str, str]] = []
+    if is_html:
+        normalized_text, html_images = _html_document(text)
+        image_refs.extend(html_images)
+    else:
+        normalized_text = text
+    for alt, src in MARKDOWN_IMAGE_RE.findall(normalized_text):
+        candidate = {"src": src, "alt": alt}
+        if candidate not in image_refs:
+            image_refs.append(candidate)
+
+    content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    sections = _split_sections(normalized_text, final_url)
+    if not sections:
+        print("document contains no non-empty sections", file=sys.stderr)
+        return 2
+
+    context_id = hashlib.sha256(
+        f"{final_url}\0{content_hash}".encode("utf-8")
+    ).hexdigest()[:24]
+    image_entries: list[dict[str, Any]] = []
+    for index, item in enumerate(image_refs, start=1):
+        source_url = urllib.parse.urljoin(final_url, item["src"])
+        image_id = f"IMG-{index:03d}"
+        suffix = Path(urllib.parse.urlparse(source_url).path).suffix or ".bin"
+        relative_path = Path("source") / "images" / f"{image_id}{suffix}"
+        entry: dict[str, Any] = {
+            "image_id": image_id,
+            "source_url": source_url,
+            "alt_text": item.get("alt") or "",
+            "local_path": relative_path.as_posix(),
+            "status": "pending",
+            "mime": "",
+            "sha256": "",
+            "error": "",
+        }
+        try:
+            image_bytes, image_mime = _download_image(source_url)
+            destination = workspace / relative_path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(image_bytes)
+            entry.update(
+                {
+                    "status": "fetched",
+                    "mime": image_mime,
+                    "sha256": hashlib.sha256(image_bytes).hexdigest(),
+                }
+            )
+        except (OSError, ValueError) as exc:
+            entry.update({"status": "failed", "error": str(exc)})
+        image_entries.append(entry)
+
+    context = {
+        "context_id": context_id,
+        "documents": [
+            {
+                "doc": final_url,
+                "version": content_hash,
+                "sections": sections,
+            }
+        ],
+        "contract_model": {"operations": [], "gaps": []},
+        "warnings": [],
+        "images": [
+            {
+                "image_id": item["image_id"],
+                "local_path": item["local_path"],
+                "alt_text": item["alt_text"],
+                "status": item["status"],
+            }
+            for item in image_entries
+        ],
+        "notes": [
+            "本 Skill 只生成 BR\uff1b接口相关信息未经 ContractModel 验证。"
+        ],
+    }
+    schema = _a1_schema()
+    image_schema = _image_schema()
+    metadata = {
+        "input": manifest.get("input"),
+        "final_url": final_url,
+        "fetched_at": _now(),
+        "content_type": content_type,
+        "sha256": content_hash,
+        "section_count": len(sections),
+    }
+
+    raw_name = "raw.html" if is_html else "raw.md"
+    _write_text(workspace / "source" / raw_name, text)
+    _write_text(workspace / "source" / "document.md", normalized_text)
+    _write_json(workspace / "source" / "metadata.json", metadata)
+    _write_json(workspace / "context.json", context)
+    _write_json(
+        workspace / "images.json",
+        {
+            "schema_version": 1,
+            "context_id": context_id,
+            "images": image_entries,
+        },
+    )
+    _write_json(workspace / "schema" / "rule-draft.schema.json", schema)
+    _write_json(
+        workspace / "schema" / "image-observations.schema.json",
+        image_schema,
+    )
+    _write_text(
+        workspace / "prompt" / "a1.md",
+        _prompt_markdown(context, schema, image_schema),
+    )
+    manifest["context_id"] = context_id
+    manifest["content_sha256"] = content_hash
+    _set_stage(manifest, "collect", "complete")
+    if any(item["status"] == "failed" for item in image_entries):
+        _set_stage(manifest, "images", "failed")
+    elif not image_entries:
+        _set_stage(manifest, "images", "complete")
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "collected": True,
+            "analysis_id": manifest.get("analysis_id"),
+            "context_id": context_id,
+            "sections": len(sections),
+            "next_stage": _next_stage(manifest),
+        }
+    )
+    return 0
+
+
+def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        context = _load_json(workspace / "context.json")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    sections = [
+        section
+        for document in context.get("documents") or []
+        for section in document.get("sections") or []
+    ]
+    max_chars = max(50, int(args.max_chars))
+    chunks: list[dict[str, Any]] = []
+    current: list[dict[str, Any]] = []
+    current_chars = 0
+    for section in sections:
+        size = len(str(section.get("path") or "")) + len(
+            str(section.get("text") or "")
+        )
+        if current and current_chars + size > max_chars:
+            chunks.append(
+                {
+                    "chunk_id": f"CHUNK-{len(chunks) + 1:02d}",
+                    "section_paths": [
+                        str(item.get("path") or "") for item in current
+                    ],
+                    "characters": current_chars,
+                }
+            )
+            current = []
+            current_chars = 0
+        current.append(section)
+        current_chars += size
+    if current:
+        chunks.append(
+            {
+                "chunk_id": f"CHUNK-{len(chunks) + 1:02d}",
+                "section_paths": [str(item.get("path") or "") for item in current],
+                "characters": current_chars,
+            }
+        )
+
+    for index, chunk in enumerate(chunks):
+        paths = set(chunk["section_paths"])
+        chunk_context = {
+            "context_id": context.get("context_id"),
+            "documents": [
+                {
+                    "doc": document.get("doc"),
+                    "version": document.get("version"),
+                    "sections": [
+                        section
+                        for section in document.get("sections") or []
+                        if str(section.get("path") or "") in paths
+                    ],
+                }
+                for document in context.get("documents") or []
+            ],
+            "contract_model": context.get("contract_model") or {
+                "operations": [],
+                "gaps": [],
+            },
+            "images": context.get("images") or [],
+            "warnings": context.get("warnings") or [],
+        }
+        chunk["chunk_id"] = f"CHUNK-{index + 1:02d}"
+        chunk["oversized"] = chunk["characters"] > max_chars
+        reference = (SKILL_ROOT / "references" / "a1.md").read_text(encoding="utf-8")
+        _write_text(
+            workspace / "prompt" / "chunks" / f"{chunk['chunk_id']}.md",
+            reference
+            + "\n\n## 分块输入\n\n```json\n"
+            + json.dumps(chunk_context, ensure_ascii=False, indent=2)
+            + "\n```\n",
+        )
+
+    plan = {
+        "schema_version": 1,
+        "context_id": context.get("context_id"),
+        "max_chars": max_chars,
+        "total_sections": len(sections),
+        "chunks": chunks,
+    }
+    _write_json(workspace / "a1.chunks.json", plan)
+    manifest["chunks"] = {
+        "planned": len(chunks),
+        "merged": 0,
+        "max_chars": max_chars,
+    }
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "planned": True,
+            "chunks": len(chunks),
+            "sections": len(sections),
+        }
+    )
+    return 0
+
+
+def _merge_chunk_drafts(
+    drafts: list[dict[str, Any]],
+    context: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    errors: list[str] = []
+    rules: list[dict[str, Any]] = []
+    seen_rules: dict[tuple[str, str], str] = {}
+    id_maps: list[dict[str, str]] = []
+    questions: list[dict[str, Any]] = []
+    gaps: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+
+    for draft in drafts:
+        if draft.get("context_id") != context.get("context_id"):
+            errors.append("chunk context_id does not match collected context")
+            continue
+        local_map: dict[str, str] = {}
+        for raw in draft.get("rules") or []:
+            if not isinstance(raw, dict):
+                errors.append("chunk rule must be an object")
+                continue
+            source = raw.get("source") or {}
+            key = (
+                str(source.get("doc") or ""),
+                _normalize_text(raw.get("text")),
+            )
+            if key in seen_rules:
+                if raw.get("rule_id"):
+                    local_map[str(raw["rule_id"])] = seen_rules[key]
+                continue
+            new_id = f"BR-{len(rules) + 1:02d}"
+            cloned = json.loads(json.dumps(raw, ensure_ascii=False))
+            cloned["rule_id"] = new_id
+            rules.append(cloned)
+            seen_rules[key] = new_id
+            if raw.get("rule_id"):
+                local_map[str(raw["rule_id"])] = new_id
+        id_maps.append(local_map)
+        questions.extend(draft.get("questions") or [])
+        gaps.extend(draft.get("gaps") or [])
+        for item in draft.get("conflicts") or []:
+            cloned = json.loads(json.dumps(item, ensure_ascii=False))
+            cloned["rule_ids"] = [
+                local_map.get(str(value), str(value))
+                for value in item.get("rule_ids") or []
+            ]
+            conflicts.append(cloned)
+    for item in questions:
+        related: list[str] = []
+        for value in item.get("related_rule_ids") or []:
+            mapped = str(value)
+            for id_map in id_maps:
+                if str(value) in id_map:
+                    mapped = id_map[str(value)]
+                    break
+            related.append(mapped)
+        item["related_rule_ids"] = related
+    merged = {
+        "schema_version": 1,
+        "context_id": str(context.get("context_id") or ""),
+        "summary": "\uff1b".join(
+            str(draft.get("summary") or "").strip()
+            for draft in drafts
+            if str(draft.get("summary") or "").strip()
+        )[:8000],
+        "rules": rules,
+        "questions": questions,
+        "gaps": gaps,
+        "conflicts": conflicts,
+    }
+    return merged, errors
+
+
+def cmd_merge_a1_chunks(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        context = _load_json(workspace / "context.json")
+        drafts = [_load_json(Path(path).expanduser()) for path in args.input]
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    merged, errors = _merge_chunk_drafts(drafts, context)
+    normalized, evidence, normalize_errors, warnings = _normalize_a1(merged, context)
+    errors.extend(normalize_errors)
+    if errors:
+        _set_stage(manifest, "a1", "failed")
+        _save_manifest(manifest_path, manifest)
+        _print({"merged": False, "errors": errors})
+        return 2
+    _write_json(workspace / "a1.input.json", merged)
+    _write_json(workspace / "a1.draft.json", normalized)
+    _write_json(workspace / "evidence.json", evidence)
+    _write_json(
+        workspace / "diagnostics.json",
+        {
+            "valid": True,
+            "errors": [],
+            "warnings": warnings,
+            "stage": "a1-chunks",
+        },
+    )
+    manifest["chunks"] = {
+        **(manifest.get("chunks") or {}),
+        "merged": len(drafts),
+    }
+    _set_stage(manifest, "a1", "complete")
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "merged": True,
+            "chunks": len(drafts),
+            "rules": len(normalized.get("rules") or []),
+        }
+    )
+    return 0
+
+
+def _find_section(
+    context: dict[str, Any],
+    doc: str,
+    section_ref: str,
+) -> dict[str, Any] | None:
+    for document in context.get("documents") or []:
+        if str(document.get("doc")) != doc:
+            continue
+        for section in document.get("sections") or []:
+            if section_ref in {
+                str(section.get("path") or ""),
+                str(section.get("number") or ""),
+            }:
+                return section
+    return None
+
+
+def _sha_json(value: Any) -> str:
+    payload = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _rule_key(doc: str, section: str, text: str) -> str:
+    return "RK-" + _sha_json(
+        {
+            "doc": doc,
+            "section": section,
+            "text": _normalize_text(text),
+        }
+    )[:12]
+
+
+def _text_tokens(text: Any) -> list[str]:
+    value = str(text or "")
+    return [
+        *BACKTICK_RE.findall(value),
+        *NUMBER_RE.findall(value),
+        *ERROR_CODE_RE.findall(value),
+    ]
+
+
+def _relation_dynamic_kind(value: Any) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    keys = set(value)
+    if keys == {"$response"}:
+        return "response"
+    if keys == {"$request"}:
+        return "request"
+    if keys == {"$step"}:
+        return "step"
+    if keys == {"$op", "args"}:
+        return "op"
+    if keys & RELATION_KEYS:
+        return "invalid"
+    return None
+
+
+def _iter_relation_nodes(
+    value: Any,
+    *,
+    location: str = "value",
+) -> list[tuple[dict[str, Any], str]]:
+    nodes: list[tuple[dict[str, Any], str]] = []
+    stack: list[tuple[Any, str, int]] = [(value, location, 0)]
+    while stack:
+        node, where, depth = stack.pop()
+        if depth > 16 or len(nodes) > 128:
+            raise ValueError("relation expression is too complex")
+        kind = _relation_dynamic_kind(node)
+        if kind is not None:
+            nodes.append((node, where))
+            if kind == "op" and isinstance(node.get("args"), list):
+                for index, item in reversed(list(enumerate(node["args"]))):
+                    stack.append((item, f"{where}.args[{index}]", depth + 1))
+            continue
+        if isinstance(node, dict):
+            for key, item in reversed(list(node.items())):
+                stack.append((item, f"{where}.{key}", depth + 1))
+        elif isinstance(node, list):
+            for index, item in enumerate(reversed(node)):
+                stack.append((item, f"{where}[{index}]", depth + 1))
+    return nodes
+
+
+def _valid_path(value: str) -> bool:
+    if not value or len(value) > 256:
+        return False
+    parts = value.split(".")
+    return len(parts) <= 8 and all(
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) for part in parts
+    )
+
+
+def _relation_literal_tokens(value: Any) -> list[str]:
+    kind = _relation_dynamic_kind(value)
+    if kind in {"response", "request", "step"}:
+        return []
+    if kind == "op":
+        result: list[str] = []
+        for item in value.get("args") or []:
+            result.extend(_relation_literal_tokens(item))
+        return result
+    if kind == "invalid":
+        return []
+    if isinstance(value, dict):
+        result: list[str] = []
+        for item in value.values():
+            result.extend(_relation_literal_tokens(item))
+        return result
+    if isinstance(value, list):
+        result: list[str] = []
+        for item in value:
+            result.extend(_relation_literal_tokens(item))
+        return result
+    if value is None or isinstance(value, bool):
+        return []
+    return [str(value)]
+
+
+def _validate_relation(
+    relation: dict[str, Any],
+    *,
+    quote: str,
+    where: str,
+) -> list[str]:
+    errors: list[str] = []
+    kind = str(relation.get("assertion_kind") or "body_field")
+    target = str(relation.get("target") or "")
+    op = str(relation.get("op") or "")
+    if kind not in RELATION_KINDS:
+        errors.append(f"{where}.assertion_kind must be body_field or db_row")
+        return errors
+    if op not in (BODY_OPS if kind == "body_field" else DB_OPS):
+        errors.append(f"{where}.op is invalid for {kind}")
+    if kind == "body_field":
+        if not _valid_path(target) or "." in target:
+            errors.append(f"{where}.target must be a top-level response field")
+        if relation.get("where"):
+            errors.append(f"{where}.where is not allowed for body_field")
+        if relation.get("wait_ms"):
+            errors.append(f"{where}.wait_ms is not allowed for body_field")
+    elif not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_$]*\.[A-Za-z_][A-Za-z0-9_$]*",
+        target,
+    ):
+        errors.append(f"{where}.target must be table.column for db_row")
+    evidence = _normalize_text(relation.get("evidence"))
+    if not evidence or evidence not in quote:
+        errors.append(f"{where}.evidence must occur inside source.quote")
+    try:
+        nodes = _iter_relation_nodes(relation.get("expect"), location=f"{where}.expect")
+        nodes += _iter_relation_nodes(relation.get("where"), location=f"{where}.where")
+    except ValueError as exc:
+        errors.append(f"{where}: {exc}")
+        return errors
+    if not any(_relation_dynamic_kind(node) in {"response", "request", "step"} for node, _ in nodes):
+        errors.append(f"{where} must reference $response, $request, or $step")
+    for node, location in nodes:
+        node_kind = _relation_dynamic_kind(node)
+        if node_kind in {"response", "request"}:
+            path = node.get(f"${node_kind}")
+            if not isinstance(path, str) or not _valid_path(path):
+                errors.append(f"{location}.${node_kind} is not a valid field path")
+        elif node_kind == "step":
+            ref = node.get("$step")
+            if not isinstance(ref, str) or "." not in ref:
+                errors.append(f"{location}.$step must be <alias>.<field>")
+        elif node_kind == "op":
+            expression = node.get("$op")
+            args = node.get("args")
+            if expression not in OP_ARITY or not isinstance(args, list):
+                errors.append(f"{location} has an invalid $op expression")
+                continue
+            low, high = OP_ARITY[expression]
+            if not low <= len(args) <= high:
+                errors.append(f"{location}.{expression} has an invalid argument count")
+        elif node_kind == "invalid":
+            errors.append(f"{location} has an invalid relation expression shape")
+    return errors
+
+
+def _normalize_rules(
+    raw_rules: list[Any],
+    context: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
+    rules: list[dict[str, Any]] = []
+    evidence_rules: list[dict[str, Any]] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    used_ids: set[str] = set()
+    next_id = 1
+
+    for index, raw in enumerate(raw_rules):
+        where = f"rules[{index}]"
+        if not isinstance(raw, dict):
+            errors.append(f"{where} must be an object")
+            continue
+        source = raw.get("source")
+        if not isinstance(source, dict):
+            errors.append(f"{where}.source is required")
+            continue
+        doc = str(source.get("doc") or "")
+        section_ref = str(source.get("section") or source.get("number") or "")
+        section = _find_section(context, doc, section_ref)
+        if section is None:
+            errors.append(f"{where} references unknown section: {doc}#{section_ref}")
+            continue
+        quote = _normalize_text(source.get("quote"))
+        section_text = _normalize_text(section.get("text"))
+        if not quote or quote not in section_text:
+            errors.append(f"{where}.source.quote does not occur in section")
+            continue
+
+        rule_id = str(raw.get("rule_id") or "")
+        if not re.fullmatch(r"BR-\d{2,}", rule_id):
+            while f"BR-{next_id:02d}" in used_ids:
+                next_id += 1
+            rule_id = f"BR-{next_id:02d}"
+        elif rule_id in used_ids:
+            errors.append(f"{where}.rule_id is duplicated: {rule_id}")
+            continue
+        used_ids.add(rule_id)
+
+        rule_type = str(raw.get("type") or "business_constraint")
+        if rule_type in TYPE_ALIASES:
+            mapped = TYPE_ALIASES[rule_type]
+            warnings.append(
+                f"{where}: type={rule_type!r} normalized to {mapped!r}"
+            )
+            rule_type = mapped
+        if rule_type not in RULE_TYPES:
+            errors.append(f"{where}.type is unsupported: {rule_type!r}")
+            continue
+
+        source_kind = str(source.get("kind") or "explicit")
+        if source_kind in {"implied", "derived"}:
+            warnings.append(
+                f"{where}: source.kind={source_kind!r} normalized to inferred"
+            )
+            source_kind = "inferred"
+        if source_kind not in SOURCE_KINDS:
+            errors.append(f"{where}.source.kind is unsupported: {source_kind!r}")
+            continue
+
+        authority = str(raw.get("authority") or "B")
+        if authority not in {"A", "B"}:
+            warnings.append(f"{where}: authority={authority!r} downgraded to B")
+            authority = "B"
+        priority = str(raw.get("priority") or "P1")
+        if priority not in PRIORITIES:
+            warnings.append(f"{where}: priority={priority!r} normalized to P1")
+            priority = "P1"
+
+        constraints: list[dict[str, Any]] = []
+        for constraint_index, raw_constraint in enumerate(raw.get("constraints") or []):
+            if not isinstance(raw_constraint, dict):
+                errors.append(
+                    f"{where}.constraints[{constraint_index}] must be an object"
+                )
+                continue
+            operator = str(raw_constraint.get("operator") or "other")
+            if operator in OPERATOR_ALIASES:
+                mapped = OPERATOR_ALIASES[operator]
+                warnings.append(
+                    f"{where}.constraints[{constraint_index}]: "
+                    f"operator={operator!r} normalized to {mapped!r}"
+                )
+                operator = mapped
+            if operator not in RULE_OPERATORS:
+                errors.append(
+                    f"{where}.constraints[{constraint_index}].operator "
+                    f"is unsupported: {operator!r}"
+                )
+                continue
+            values = raw_constraint.get("values") or []
+            if not isinstance(values, list):
+                values = [values]
+            values = [str(value) for value in values]
+            if operator == "other" and values:
+                errors.append(
+                    f"{where}.constraints[{constraint_index}] "
+                    "must not contain values when operator=other"
+                )
+            exhaustive = raw_constraint.get("exhaustive")
+            if operator in {"in", "not_in"} and exhaustive is None:
+                warnings.append(
+                    f"{where}.constraints[{constraint_index}] "
+                    "does not declare exhaustive"
+                )
+            constraints.append(
+                {
+                    "field": str(raw_constraint.get("field") or ""),
+                    "operator": operator,
+                    "values": values,
+                    "condition": str(raw_constraint.get("condition") or ""),
+                    "error_code": str(raw_constraint.get("error_code") or ""),
+                    "exhaustive": exhaustive,
+                }
+            )
+
+        relations: list[dict[str, Any]] = []
+        for relation_index, raw_relation in enumerate(raw.get("relations") or []):
+            if not isinstance(raw_relation, dict):
+                errors.append(
+                    f"{where}.relations[{relation_index}] must be an object"
+                )
+                continue
+            relation_where = f"{where}.relations[{relation_index}]"
+            errors.extend(
+                _validate_relation(raw_relation, quote=quote, where=relation_where)
+            )
+            relation = {
+                "relation_id": str(
+                    raw_relation.get("relation_id")
+                    or f"RR-{relation_index + 1:02d}"
+                ),
+                "relation_key": "",
+                "assertion_kind": str(
+                    raw_relation.get("assertion_kind") or "body_field"
+                ),
+                "target": str(raw_relation.get("target") or ""),
+                "op": str(raw_relation.get("op") or ""),
+                "expect": raw_relation.get("expect"),
+                "where": raw_relation.get("where") or {},
+                "wait_ms": int(raw_relation.get("wait_ms") or 0),
+                "description": str(raw_relation.get("description") or ""),
+                "evidence": str(raw_relation.get("evidence") or ""),
+            }
+            relations.append(relation)
+
+        text = _normalize_text(raw.get("text"))
+        if not text:
+            errors.append(f"{where}.text is required")
+            continue
+        tokens = [
+            *_text_tokens(text),
+            *(
+                token
+                for constraint in constraints
+                for token in (
+                    _text_tokens(constraint["condition"])
+                    + constraint["values"]
+                    + ([constraint["error_code"]] if constraint["error_code"] else [])
+                )
+            ),
+            *(
+                token
+                for relation in relations
+                for token in (
+                    _text_tokens(relation["description"])
+                    + _text_tokens(relation["evidence"])
+                    + _relation_literal_tokens(relation["expect"])
+                    + _relation_literal_tokens(relation["where"])
+                )
+            ),
+        ]
+        for token in dict.fromkeys(tokens):
+            if token in quote:
+                continue
+            if token in section_text:
+                warnings.append(f"{where}: token {token!r} is not grounded in quote")
+                authority = "B"
+            else:
+                errors.append(f"{where}: token {token!r} appears fabricated")
+
+        key = _rule_key(doc, str(section.get("path") or section_ref), text)
+        rule = {
+            "rule_id": rule_id,
+            "text": text,
+            "type": rule_type,
+            "entities": [str(item) for item in raw.get("entities") or []],
+            "fields": [str(item) for item in raw.get("fields") or []],
+            "constraints": constraints,
+            "relations": relations,
+            "source": {
+                "doc": doc,
+                "section": section_ref,
+                "number": str(section.get("number") or "") or None,
+                "quote": str(source.get("quote") or ""),
+                "kind": source_kind,
+            },
+            "authority": authority,
+            "impact": str(raw.get("impact") or ""),
+            "priority": priority,
+            "reasoning": str(raw.get("reasoning") or ""),
+        }
+        for relation in relations:
+            relation["relation_key"] = "RR-" + _sha_json(
+                {"rule_key": key, **relation}
+            )[:12]
+        rules.append(rule)
+        evidence_rules.append(
+            {
+                "rule_id": rule_id,
+                "rule_key": key,
+                "image_id": str(raw.get("image_id") or ""),
+                "source_doc": doc,
+                "source_section": section_ref,
+                "quote_original": str(source.get("quote") or ""),
+                "quote_zh": str(source.get("quote_zh") or source.get("quote") or ""),
+                "authority": authority,
+            }
+        )
+    return rules, evidence_rules, errors, warnings
+
+
+def _framework_conflicts(
+    rules: list[dict[str, Any]],
+    evidence_rules: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    key_by_id = {item["rule_id"]: item["rule_key"] for item in evidence_rules}
+    groups: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for rule in rules:
+        for constraint in rule.get("constraints") or []:
+            field = str(constraint.get("field") or "").strip()
+            if not field:
+                continue
+            condition = str(constraint.get("condition") or "").strip()
+            groups.setdefault((field, condition), []).append((rule, constraint))
+
+    conflicts: list[dict[str, Any]] = []
+    for (field, condition), facts in sorted(groups.items()):
+        reasons: list[str] = []
+        rule_ids: set[str] = set()
+        for left_index, (left_rule, left) in enumerate(facts):
+            for right_rule, right in facts[left_index + 1 :]:
+                left_op = left.get("operator")
+                right_op = right.get("operator")
+                left_values = left.get("values") or []
+                right_values = right.get("values") or []
+                reason = ""
+                try:
+                    if (
+                        left_op == "min"
+                        and right_op == "max"
+                        and float(left_values[0]) > float(right_values[0])
+                    ):
+                        reason = f"min > max: {left_values[0]} > {right_values[0]}"
+                    elif (
+                        left_op == "max"
+                        and right_op == "min"
+                        and float(left_values[0]) < float(right_values[0])
+                    ):
+                        reason = f"max < min: {left_values[0]} < {right_values[0]}"
+                    elif (
+                        left_op == "eq"
+                        and right_op == "ne"
+                        and left_values
+                        and right_values
+                        and left_values[0] == right_values[0]
+                    ):
+                        reason = f"eq {left_values[0]!r} is excluded by ne"
+                    elif left_op == "in" and right_op == "in" and set(left_values).isdisjoint(right_values):
+                        reason = "IN sets do not overlap"
+                except (IndexError, TypeError, ValueError):
+                    reason = ""
+                if reason:
+                    rule_ids.update({left_rule["rule_id"], right_rule["rule_id"]})
+                    reasons.append(reason)
+        if reasons:
+            topic = f"constraint:{field}"
+            if condition:
+                topic += f"@{condition}"
+            conflicts.append(
+                {
+                    "topic": topic[:200],
+                    "kind": "value",
+                    "severity": None,
+                    "rule_keys": sorted(key_by_id[item] for item in rule_ids),
+                    "docs": [],
+                    "origin": "framework",
+                    "reason": "; ".join(dict.fromkeys(reasons))[:2000],
+                }
+            )
+    return conflicts
+
+
+def _normalize_a1(
+    draft: dict[str, Any],
+    context: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    if draft.get("schema_version") != 1:
+        errors.append("schema_version must be 1")
+    if str(draft.get("context_id") or "") != str(context.get("context_id") or ""):
+        errors.append("context_id does not match collected context")
+    raw_rules = draft.get("rules")
+    if not isinstance(raw_rules, list):
+        errors.append("rules must be an array")
+        raw_rules = []
+    if len(raw_rules) > MAX_RULES:
+        errors.append(f"rules exceeds limit: {len(raw_rules)} > {MAX_RULES}")
+
+    rules, evidence_rules, rule_errors, rule_warnings = _normalize_rules(
+        raw_rules,
+        context,
+    )
+    errors.extend(rule_errors)
+    warnings.extend(rule_warnings)
+    key_by_id = {item["rule_id"]: item["rule_key"] for item in evidence_rules}
+
+    normalized_conflicts: list[dict[str, Any]] = []
+    for index, item in enumerate(draft.get("conflicts") or []):
+        if not isinstance(item, dict):
+            errors.append(f"conflicts[{index}] must be an object")
+            continue
+        kind = str(item.get("kind") or "other")
+        if kind not in CONFLICT_KINDS:
+            errors.append(f"conflicts[{index}].kind is unsupported: {kind!r}")
+            continue
+        severity = item.get("severity")
+        if severity not in CONFLICT_SEVERITIES and severity is not None:
+            warnings.append(
+                f"conflicts[{index}].severity={severity!r} cleared"
+            )
+            severity = None
+        ids = [str(value) for value in item.get("rule_ids") or []]
+        unknown = [value for value in ids if value not in key_by_id]
+        if unknown:
+            warnings.append(f"conflicts[{index}] references unknown rules: {unknown}")
+        normalized_conflicts.append(
+            {
+                "topic": str(item.get("topic") or f"冲突 {index + 1}"),
+                "kind": kind,
+                "severity": severity,
+                "rule_ids": ids,
+                "rule_keys": [
+                    key_by_id[value] for value in ids if value in key_by_id
+                ],
+                "docs": [str(value) for value in item.get("docs") or []],
+                "decision": str(item.get("decision") or ""),
+            }
+        )
+
+    questions: list[dict[str, Any]] = []
+    for index, item in enumerate(draft.get("questions") or []):
+        if not isinstance(item, dict):
+            errors.append(f"questions[{index}] must be an object")
+            continue
+        questions.append(
+            {
+                "id": str(item.get("id") or f"Q-{index + 1:02d}"),
+                "text": str(item.get("text") or ""),
+                "reason": str(item.get("reason") or ""),
+                "impact": str(item.get("impact") or ""),
+                "source": str(item.get("source") or ""),
+                "related_rule_ids": [
+                    str(value) for value in item.get("related_rule_ids") or []
+                ],
+            }
+        )
+
+    gaps: list[dict[str, Any]] = []
+    for index, item in enumerate(draft.get("gaps") or []):
+        if not isinstance(item, dict):
+            errors.append(f"gaps[{index}] must be an object")
+            continue
+        dimension = item.get("check_dimension")
+        if dimension is not None and dimension not in CHECK_DIMENSIONS:
+            errors.append(
+                f"gaps[{index}].check_dimension is unsupported: {dimension!r}"
+            )
+        gaps.append(
+            {
+                "kind": str(item.get("kind") or "implicit"),
+                "desc": str(item.get("desc") or ""),
+                "reason": str(item.get("reason") or ""),
+                "related_interfaces": [
+                    str(value) for value in item.get("related_interfaces") or []
+                ],
+                "check_dimension": dimension,
+                "affected_rule_ids": [
+                    str(value) for value in item.get("affected_rule_ids") or []
+                ],
+            }
+        )
+
+    normalized = {
+        "schema_version": 1,
+        "context_id": str(context.get("context_id") or ""),
+        "summary": str(draft.get("summary") or ""),
+        "rules": rules,
+        "questions": questions,
+        "gaps": gaps,
+        "conflicts": normalized_conflicts,
+    }
+    evidence = {
+        "schema_version": 1,
+        "context_id": str(context.get("context_id") or ""),
+        "rules": evidence_rules,
+        "conflicts": _framework_conflicts(rules, evidence_rules),
+    }
+    return normalized, evidence, errors, warnings
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    if path.stat().st_size > MAX_A1_BYTES:
+        raise ValueError(f"JSON file is too large: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"JSON file must contain an object: {path}")
+    return payload
+
+
+def cmd_ingest_a1(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        context = _load_json(workspace / "context.json")
+        draft = _load_json(Path(args.input).expanduser())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    normalized, evidence, errors, warnings = _normalize_a1(draft, context)
+    _write_json(workspace / "a1.input.json", draft)
+    _write_json(
+        workspace / "diagnostics.json",
+        {
+            "valid": not errors,
+            "errors": errors,
+            "warnings": warnings,
+            "stage": "a1",
+        },
+    )
+    if errors:
+        _set_stage(manifest, "a1", "failed")
+        _save_manifest(manifest_path, manifest)
+        _print({"ingested": False, "errors": errors})
+        return 2
+
+    _write_json(workspace / "a1.draft.json", normalized)
+    _write_json(workspace / "evidence.json", evidence)
+    _set_stage(manifest, "a1", "complete")
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "ingested": True,
+            "rules": len(normalized.get("rules") or []),
+            "next_stage": _next_stage(manifest),
+        }
+    )
+    return 0
+
+
+def cmd_ingest_images(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        images = _load_json(workspace / "images.json")
+        observations = _load_json(Path(args.input).expanduser())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    errors: list[str] = []
+    if observations.get("schema_version") != 1:
+        errors.append("image observations schema_version must be 1")
+    if observations.get("context_id") != images.get("context_id"):
+        errors.append("image observations context_id does not match images")
+    expected = {
+        str(item.get("image_id")): item
+        for item in images.get("images") or []
+        if item.get("status") == "fetched"
+    }
+    observed: dict[str, dict[str, Any]] = {}
+    for item in observations.get("images") or []:
+        if not isinstance(item, dict):
+            errors.append("each image observation must be an object")
+            continue
+        image_id = str(item.get("image_id") or "")
+        if image_id not in expected:
+            errors.append(f"unknown image id: {image_id!r}")
+            continue
+        if item.get("sha256") != expected[image_id].get("sha256"):
+            errors.append(f"image hash mismatch: {image_id}")
+        observed[image_id] = item
+    missing = sorted(set(expected) - set(observed))
+    if missing:
+        errors.append(f"missing image observations: {', '.join(missing)}")
+
+    diagnostics_path = workspace / "image-diagnostics.json"
+    _write_json(
+        diagnostics_path,
+        {"valid": not errors, "errors": errors, "warnings": []},
+    )
+    if errors:
+        _set_stage(manifest, "images", "failed")
+        _save_manifest(manifest_path, manifest)
+        _print({"ingested": False, "errors": errors})
+        return 2
+
+    _write_json(workspace / "image-observations.json", observations)
+    review_template = {
+        "schema_version": 1,
+        "context_id": images.get("context_id"),
+        "reviewer": "",
+        "images": [
+            {
+                "image_id": item["image_id"],
+                "decision": "defer",
+                "confirmed_transcript_zh": "",
+                "notes": "",
+            }
+            for item in images.get("images") or []
+        ],
+    }
+    _write_json(workspace / "image-review.template.json", review_template)
+    _set_stage(manifest, "images", "complete")
+    _save_manifest(manifest_path, manifest)
+    incomplete = any(
+        not item.get("complete") or bool(item.get("uncertainty"))
+        for item in observed.values()
+    )
+    _print(
+        {
+            "ingested": True,
+            "images": len(observed),
+            "incomplete": incomplete,
+            "next_stage": _next_stage(manifest),
+        }
+    )
+    return 0
+
+
+def cmd_review_images(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        images = _load_json(workspace / "images.json")
+        review = _load_json(Path(args.input).expanduser())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    errors: list[str] = []
+    if review.get("schema_version") != 1:
+        errors.append("image review schema_version must be 1")
+    if review.get("context_id") != images.get("context_id"):
+        errors.append("image review context_id does not match images")
+    if not str(review.get("reviewer") or "").strip():
+        errors.append("image review reviewer is required")
+
+    expected = {
+        str(item.get("image_id")): item
+        for item in images.get("images") or []
+    }
+    decisions: dict[str, dict[str, Any]] = {}
+    for item in review.get("images") or []:
+        if not isinstance(item, dict):
+            errors.append("each image review decision must be an object")
+            continue
+        image_id = str(item.get("image_id") or "")
+        if image_id not in expected:
+            errors.append(f"unknown image id in review: {image_id!r}")
+            continue
+        decision = str(item.get("decision") or "")
+        if decision not in {"accept", "reject", "defer"}:
+            errors.append(f"invalid review decision for {image_id}: {decision!r}")
+            continue
+        transcript = str(item.get("confirmed_transcript_zh") or "").strip()
+        if decision == "accept" and not transcript:
+            errors.append(f"accepted image requires transcript: {image_id}")
+        decisions[image_id] = {
+            "image_id": image_id,
+            "decision": decision,
+            "confirmed_transcript_zh": transcript,
+            "notes": str(item.get("notes") or ""),
+        }
+    missing = sorted(set(expected) - set(decisions))
+    if missing:
+        errors.append(f"missing image review decisions: {', '.join(missing)}")
+
+    if errors:
+        _set_stage(manifest, "image_review", "failed")
+        _save_manifest(manifest_path, manifest)
+        _print({"reviewed": False, "errors": errors})
+        return 2
+
+    normalized_review = {
+        "schema_version": 1,
+        "context_id": images.get("context_id"),
+        "reviewer": str(review.get("reviewer")),
+        "reviewed_at": _now(),
+        "images": [decisions[key] for key in sorted(decisions)],
+    }
+    _write_json(workspace / "image-review.json", normalized_review)
+    _set_stage(manifest, "image_review", "complete")
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "reviewed": True,
+            "decisions": len(decisions),
+            "incomplete": any(
+                item["decision"] == "defer" for item in decisions.values()
+            ),
+        }
+    )
+    return 0
+
+
+def _a1b_input_hash(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _a1b_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, Any]:
+    source_value = rule.get("source")
+    source: dict[str, Any] = source_value if isinstance(source_value, dict) else {}
+    item = {
+        "rule_id": str(rule.get("rule_id") or ""),
+        "text": str(rule.get("text") or ""),
+        "type": str(rule.get("type") or ""),
+        "entities": [str(value) for value in rule.get("entities") or []],
+        "fields": [str(value) for value in rule.get("fields") or []],
+        "constraints": rule.get("constraints") or [],
+        "relations": rule.get("relations") or [],
+        "source_section": str(source.get("section") or ""),
+    }
+    if image_id:
+        item["image_id"] = image_id
+    return item
+
+
+def _build_initial_a1b_input(
+    workspace: Path,
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    draft = _load_json(workspace / "a1.input.json")
+    rules = [
+        _a1b_rule(rule)
+        for rule in draft.get("rules") or []
+        if isinstance(rule, dict)
+    ]
+    observations_path = workspace / "image-observations.json"
+    if observations_path.is_file():
+        observations = _load_json(observations_path)
+        for image in observations.get("images") or []:
+            image_id = str(image.get("image_id") or "")
+            for index, candidate in enumerate(image.get("candidate_rules") or [], start=1):
+                if not isinstance(candidate, dict):
+                    continue
+                item = _a1b_rule(candidate, image_id=image_id)
+                item["rule_id"] = f"{image_id}-C{index:02d}"
+                item["source_section"] = f"图片 {image_id}"
+                rules.append(item)
+    return {
+        "schema_version": 1,
+        "context_id": str(context.get("context_id") or ""),
+        "mode": "candidates",
+        "changed_rule_ids": [],
+        "rules": rules,
+        "questions": draft.get("questions") or [],
+    }
+
+
+def _build_final_a1b_input(
+    workspace: Path,
+    context: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    draft = _load_json(workspace / "a1.input.json")
+    merged, merged_context, _, errors = _merge_image_candidates(
+        draft,
+        context,
+        workspace,
+    )
+    normalized, _, normalize_errors, _ = _normalize_a1(merged, merged_context)
+    return (
+        {
+            "schema_version": 1,
+            "context_id": str(context.get("context_id") or ""),
+            "mode": "final",
+            "changed_rule_ids": [],
+            "rules": [_a1b_rule(rule) for rule in normalized.get("rules") or []],
+            "questions": normalized.get("questions") or [],
+        },
+        [*errors, *normalize_errors],
+    )
+
+
+def cmd_prepare_a1b(args: argparse.Namespace) -> int:
+    try:
+        _, _manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        context = _load_json(workspace / "context.json")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if args.final:
+        payload, errors = _build_final_a1b_input(workspace, context)
+        output_name = "a1b.final.input.json"
+    else:
+        payload = _build_initial_a1b_input(workspace, context)
+        errors = []
+    if errors:
+        _print({"prepared": False, "errors": errors})
+        return 2
+    payload["input_sha256"] = _a1b_input_hash(
+        {key: value for key, value in payload.items() if key != "input_sha256"}
+    )
+    _write_json(workspace / output_name, payload)
+    reference = SKILL_ROOT / "references" / "a1b.md"
+    adapter = SKILL_ROOT / "references" / "skill-a1b-adapter.md"
+    prompt = (
+        reference.read_text(encoding="utf-8")
+        + "\n\n"
+        + adapter.read_text(encoding="utf-8")
+        + "\n\n## 本次规则输入\n\n```json\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + "\n```\n"
+    )
+    _write_text(workspace / "prompt" / "a1b.md", prompt)
+    _print(
+        {
+            "prepared": True,
+            "mode": payload["mode"],
+            "rules": len(payload["rules"]),
+            "input": output_name,
+        }
+    )
+    return 0
+
+
+def _validate_a1b(
+    payload: dict[str, Any],
+    source: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    if payload.get("schema_version") != 1:
+        errors.append("schema_version must be 1")
+    if payload.get("context_id") != source.get("context_id"):
+        errors.append("A1b context_id does not match input")
+    for key in ("groups", "conflicts", "questions"):
+        if not isinstance(payload.get(key), list):
+            errors.append(f"{key} must be an array")
+    summary = str(payload.get("summary") or "").strip()
+    if not summary:
+        errors.append("summary must be a non-empty string")
+    known_ids = {
+        str(rule.get("rule_id"))
+        for rule in source.get("rules") or []
+        if isinstance(rule, dict) and rule.get("rule_id")
+    }
+    covered_ids: set[str] = set()
+    required_relations = {"mutual_exclusion", "redundancy", "gap", "mismatch"}
+    for index, group in enumerate(payload.get("groups") or []):
+        if not isinstance(group, dict):
+            errors.append(f"groups[{index}] must be an object")
+            continue
+        dimension = group.get("dimension")
+        if dimension not in {"field", "entity", "action", "metric"}:
+            errors.append(
+                f"groups[{index}].dimension is unsupported: {dimension!r}"
+            )
+        checks = group.get("relations_checked")
+        if not isinstance(checks, list):
+            errors.append(f"groups[{index}].relations_checked must be an array")
+        else:
+            missing_relations = sorted(
+                required_relations - {str(value) for value in checks}
+            )
+            if missing_relations:
+                errors.append(
+                    f"groups[{index}].relations_checked is missing: "
+                    f"{', '.join(missing_relations)}"
+                )
+        conclusion = group.get("conclusion")
+        if conclusion not in {"conflict", "question", "clean"}:
+            errors.append(
+                f"groups[{index}].conclusion is unsupported: {conclusion!r}"
+            )
+        group_ids = group.get("rule_ids")
+        if not isinstance(group_ids, list) or not group_ids:
+            errors.append(f"groups[{index}].rule_ids must be a non-empty array")
+            continue
+        normalized_group_ids = [str(value) for value in group_ids]
+        unknown_group_ids = [
+            value for value in normalized_group_ids if value not in known_ids
+        ]
+        if unknown_group_ids:
+            errors.append(
+                f"groups[{index}] has unknown rule ids: {unknown_group_ids}"
+            )
+        covered_ids.update(
+            value for value in normalized_group_ids if value in known_ids
+        )
+    explained_isolated_ids = set(re.findall(r"BR-\d{2,}", summary))
+    missing_coverage = sorted(
+        known_ids - covered_ids - explained_isolated_ids
+    )
+    if missing_coverage:
+        errors.append(
+            "groups do not cover all input rule ids: "
+            + ", ".join(missing_coverage)
+        )
+    for index, conflict in enumerate(payload.get("conflicts") or []):
+        if not isinstance(conflict, dict):
+            errors.append(f"conflicts[{index}] must be an object")
+            continue
+        kind = str(conflict.get("kind") or "")
+        if kind not in CONFLICT_KINDS:
+            errors.append(
+                f"conflicts[{index}].kind is unsupported: {kind!r}"
+            )
+        severity = str(conflict.get("severity") or "")
+        if severity not in CONFLICT_SEVERITIES:
+            errors.append(
+                f"conflicts[{index}].severity is unsupported: {severity!r}"
+            )
+        raw_ids = conflict.get("rule_ids")
+        if not isinstance(raw_ids, list):
+            errors.append(f"conflicts[{index}].rule_ids must be an array")
+            continue
+        ids = [str(value) for value in raw_ids]
+        unknown = [value for value in ids if value not in known_ids]
+        if unknown:
+            errors.append(f"conflicts[{index}] has unknown rule ids: {unknown}")
+        if kind != "unreachable" and len(ids) < 2:
+            errors.append(f"conflicts[{index}] must reference at least two rules")
+    for index, question in enumerate(payload.get("questions") or []):
+        if not isinstance(question, dict):
+            errors.append(f"questions[{index}] must be an object")
+            continue
+        raw_ids = question.get("related_rule_ids")
+        if not isinstance(raw_ids, list):
+            errors.append(
+                f"questions[{index}].related_rule_ids must be an array"
+            )
+            continue
+        unknown = [
+            str(value)
+            for value in raw_ids
+            if str(value) not in known_ids
+        ]
+        if unknown:
+            errors.append(
+                f"questions[{index}] references unknown rule ids: {unknown}"
+            )
+    return errors
+
+
+def cmd_ingest_a1b(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    input_name = "a1b.final.input.json" if args.final else "a1b.input.json"
+    try:
+        source = _load_json(workspace / input_name)
+        payload = _load_json(Path(args.input).expanduser())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    errors = _validate_a1b(payload, source)
+    if errors:
+        _set_stage(manifest, "a1b", "failed")
+        _save_manifest(manifest_path, manifest)
+        _print({"ingested": False, "errors": errors})
+        return 2
+    payload["input_sha256"] = str(source.get("input_sha256") or "")
+    output_name = "a1b.final.scan.json" if args.final else "a1b.scan.json"
+    _write_json(workspace / output_name, payload)
+    _set_stage(manifest, "a1b", "complete")
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "ingested": True,
+            "mode": source.get("mode"),
+            "conflicts": len(payload.get("conflicts") or []),
+        }
+    )
+    return 0
+
+
+def _merge_image_candidates(
+    draft: dict[str, Any],
+    context: dict[str, Any],
+    workspace: Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[str]]:
+    merged = json.loads(json.dumps(draft, ensure_ascii=False))
+    merged_context = json.loads(json.dumps(context, ensure_ascii=False))
+    evidence: dict[str, Any] = {
+        "schema_version": 1,
+        "context_id": str(context.get("context_id") or ""),
+        "images": [],
+    }
+    images_path = workspace / "images.json"
+    if not images_path.is_file():
+        return merged, merged_context, evidence, []
+    images = _load_json(images_path)
+    image_items = images.get("images") or []
+    if not image_items:
+        return merged, merged_context, evidence, []
+
+    errors: list[str] = []
+    try:
+        observations = _load_json(workspace / "image-observations.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        observations = {"images": []}
+        errors.append("image observations are required before finalize")
+    try:
+        review = _load_json(workspace / "image-review.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        review = {"images": []}
+        errors.append("human image review is required before finalize")
+
+    observation_by_id = {
+        str(item.get("image_id")): item
+        for item in observations.get("images") or []
+    }
+    review_by_id = {
+        str(item.get("image_id")): item
+        for item in review.get("images") or []
+    }
+    document = (merged_context.get("documents") or [{}])[0]
+    doc_url = str(document.get("doc") or "")
+    sections = document.setdefault("sections", [])
+
+    for image in image_items:
+        image_id = str(image.get("image_id") or "")
+        observation = observation_by_id.get(image_id, {})
+        decision = review_by_id.get(image_id, {})
+        item_evidence: dict[str, Any] = {
+            "image": image,
+            "observation": observation,
+            "review": decision,
+            "derived_rule_ids": [],
+        }
+        if decision.get("decision") == "accept":
+            transcript = _normalize_text(decision.get("confirmed_transcript_zh"))
+            section_path = f"图片 {image_id}\uff08视觉转写\uff09"
+            if transcript and not any(
+                section.get("path") == section_path for section in sections
+            ):
+                sections.append(
+                    {
+                        "path": section_path,
+                        "number": image_id,
+                        "text": transcript,
+                        "include": True,
+                    }
+                )
+            for candidate in observation.get("candidate_rules") or []:
+                if not isinstance(candidate, dict):
+                    continue
+                merged_rule = json.loads(json.dumps(candidate, ensure_ascii=False))
+                merged_rule["source"] = {
+                    "doc": doc_url,
+                    "section": section_path,
+                    "number": image_id,
+                    "quote": transcript,
+                    "quote_zh": transcript,
+                    "kind": "inferred",
+                }
+                merged_rule["image_id"] = image_id
+                merged.setdefault("rules", []).append(merged_rule)
+        evidence["images"].append(item_evidence)
+    return merged, merged_context, evidence, errors
+
+
+def _render_review(
+    draft: dict[str, Any],
+    evidence: dict[str, Any],
+    status: str,
+    warnings: list[str],
+) -> str:
+    lines = [
+        "# A1 规则草稿评审",
+        "",
+        f"状态\uff1a{status}",
+        "",
+    ]
+    if warnings:
+        lines.extend(["## 校验警告", ""])
+        lines.extend(f"- {item}" for item in warnings)
+        lines.append("")
+    evidence_by_id = {
+        str(item.get("rule_id") or ""): item
+        for item in evidence.get("rules") or []
+    }
+    lines.extend(
+        [
+        "## 输入摘要",
+        "",
+        str(draft.get("summary") or "无摘要"),
+        "",
+        "## 规则",
+        "",
+        ]
+    )
+    rules = draft.get("rules") or []
+    if not rules:
+        lines.append("无。")
+    for rule in rules:
+        source = rule.get("source") or {}
+        evidence_item = evidence_by_id.get(str(rule.get("rule_id") or ""), {})
+        lines.extend(
+            [
+                f"### {rule.get('rule_id') or '未编号'}\uff1a{rule.get('text') or ''}",
+                "",
+                f"- 类型\uff1a{rule.get('type') or ''}",
+                f"- 权威等级\uff1a{rule.get('authority') or ''}",
+                f"- 来源\uff1a{source.get('doc') or ''} / {source.get('section') or ''}",
+                "",
+                "> 原文证据\uff1a" + str(source.get("quote") or ""),
+                ">",
+                "> 中文证据\uff1a" + str(evidence_item.get("quote_zh") or source.get("quote") or ""),
+                "",
+            ]
+        )
+    for heading, key in (
+        ("冲突", "conflicts"),
+        ("待确认问题", "questions"),
+        ("缺口", "gaps"),
+    ):
+        lines.extend([f"## {heading}", ""])
+        items = draft.get(key) or []
+        if not items:
+            lines.append("无。")
+        else:
+            for item in items:
+                lines.append(f"- {item.get('text') or item.get('topic') or item.get('desc') or item}")
+        lines.append("")
+    framework_conflicts = evidence.get("conflicts") or []
+    if framework_conflicts:
+        lines.extend(["## 框架级约束冲突", ""])
+        lines.extend(
+            f"- {item.get('topic')}\uff1a{item.get('reason')}"
+            for item in framework_conflicts
+        )
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def cmd_finalize(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        context = _load_json(workspace / "context.json")
+        draft = _load_json(workspace / "a1.input.json")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    merged_draft, merged_context, image_evidence, image_errors = (
+        _merge_image_candidates(draft, context, workspace)
+    )
+    normalized, evidence, errors, warnings = _normalize_a1(
+        merged_draft,
+        merged_context,
+    )
+    errors.extend(image_errors)
+    evidence_by_image: dict[str, list[str]] = {}
+    for item in evidence.get("rules") or []:
+        image_id = str(item.get("image_id") or "")
+        if image_id:
+            evidence_by_image.setdefault(image_id, []).append(
+                str(item.get("rule_id") or "")
+            )
+    for item in image_evidence.get("images") or []:
+        image_id = str((item.get("image") or {}).get("image_id") or "")
+        item["derived_rule_ids"] = evidence_by_image.get(image_id, [])
+    image_incomplete = False
+    for item in image_evidence.get("images") or []:
+        image = item.get("image") or {}
+        observation = item.get("observation") or {}
+        review = item.get("review") or {}
+        if (
+            image.get("status") != "fetched"
+            or not observation.get("complete")
+            or bool(observation.get("uncertainty"))
+            or review.get("decision") == "defer"
+        ):
+            image_incomplete = True
+    current_a1b = {
+        "schema_version": 1,
+        "context_id": str(context.get("context_id") or ""),
+        "mode": "final",
+        "changed_rule_ids": [],
+        "rules": [_a1b_rule(rule) for rule in normalized.get("rules") or []],
+        "questions": normalized.get("questions") or [],
+    }
+    current_a1b_hash = _a1b_input_hash(current_a1b)
+    try:
+        prepared_a1b = _load_json(workspace / "a1b.final.input.json")
+        a1b_scan = _load_json(workspace / "a1b.final.scan.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        prepared_a1b = {}
+        a1b_scan = {}
+        errors.append("final A1b scan is required before finalize")
+    if prepared_a1b and prepared_a1b.get("input_sha256") != current_a1b_hash:
+        errors.append("final A1b scan is stale for the current rule set")
+    if a1b_scan and a1b_scan.get("input_sha256") != current_a1b_hash:
+        errors.append("final A1b scan hash does not match the current rule set")
+    diagnostics = {
+        "valid": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "stage": "finalize",
+    }
+    _write_json(workspace / "diagnostics.json", diagnostics)
+    _write_json(workspace / "context.merged.json", merged_context)
+    _write_json(workspace / "image-evidence.json", image_evidence)
+    _set_stage(manifest, "image_review", "complete")
+    _set_stage(manifest, "validate", "complete" if not errors else "failed")
+
+    if errors:
+        manifest["package_status"] = "invalid"
+        _set_stage(manifest, "finalize", "failed")
+        _save_manifest(manifest_path, manifest)
+        _print({"finalized": False, "errors": errors})
+        return 2
+
+    _write_json(workspace / "rules.draft.json", normalized)
+    evidence["a1b"] = a1b_scan
+    _write_json(workspace / "evidence.json", evidence)
+    package_status = "incomplete" if image_incomplete else "complete"
+    _write_text(
+        workspace / "rules.draft.md",
+        _render_review(normalized, evidence, package_status, warnings),
+    )
+    manifest["package_status"] = package_status
+    _set_stage(manifest, "finalize", "complete")
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "finalized": True,
+            "package_status": package_status,
+            "workspace": str(workspace),
+        }
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="a1_skill",
+        description="Portable AstSight A1 rule-analysis Skill",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    install = commands.add_parser("install", help="install the portable Skill")
+    install.add_argument(
+        "--target",
+        required=True,
+        help="target skills root; creates requirement-to-rules-v2 below it",
+    )
+    install.add_argument(
+        "--agent",
+        choices=("generic", "claude", "codex"),
+        default="generic",
+        help="installation adapter; all adapters use the same implementation",
+    )
+    install.set_defaults(handler=cmd_install)
+
+    init = commands.add_parser("init", help="initialize an analysis workspace")
+    init.add_argument("--project", required=True, help="project root")
+    init.add_argument("--input", required=True, help="document URL or local path")
+    init.add_argument("--analysis-id", help="stable analysis identifier")
+    init.set_defaults(handler=cmd_init)
+
+    status = commands.add_parser("status", help="show analysis workspace status")
+    status.add_argument("--workspace", required=True, help="analysis workspace")
+    status.set_defaults(handler=cmd_status)
+
+    resume = commands.add_parser("resume", help="resume an existing analysis")
+    resume.add_argument("--workspace", required=True, help="analysis workspace")
+    resume.set_defaults(handler=cmd_resume)
+
+    collect = commands.add_parser("collect", help="collect document and A1 context")
+    collect.add_argument("--workspace", required=True, help="analysis workspace")
+    collect.set_defaults(handler=cmd_collect)
+
+    plan_chunks = commands.add_parser(
+        "plan-a1-chunks",
+        help="plan deterministic A1 chunks",
+    )
+    plan_chunks.add_argument("--workspace", required=True, help="analysis workspace")
+    plan_chunks.add_argument("--max-chars", type=int, default=12_000)
+    plan_chunks.set_defaults(handler=cmd_plan_a1_chunks)
+
+    merge_chunks = commands.add_parser(
+        "merge-a1-chunks",
+        help="merge host Agent chunk results",
+    )
+    merge_chunks.add_argument("--workspace", required=True, help="analysis workspace")
+    merge_chunks.add_argument(
+        "--input",
+        action="append",
+        required=True,
+        help="chunk A1 JSON; repeat for each chunk",
+    )
+    merge_chunks.set_defaults(handler=cmd_merge_a1_chunks)
+
+    ingest = commands.add_parser("ingest-a1", help="ingest host Agent A1 output")
+    ingest.add_argument("--workspace", required=True, help="analysis workspace")
+    ingest.add_argument("--input", required=True, help="A1 JSON file")
+    ingest.set_defaults(handler=cmd_ingest_a1)
+
+    ingest_images = commands.add_parser(
+        "ingest-images",
+        help="ingest host Agent image observations",
+    )
+    ingest_images.add_argument("--workspace", required=True, help="analysis workspace")
+    ingest_images.add_argument("--input", required=True, help="image observations JSON")
+    ingest_images.set_defaults(handler=cmd_ingest_images)
+
+    prepare_a1b = commands.add_parser(
+        "prepare-a1b",
+        help="prepare no-source A1b consistency input",
+    )
+    prepare_a1b.add_argument("--workspace", required=True, help="analysis workspace")
+    prepare_a1b.add_argument("--final", action="store_true")
+    prepare_a1b.set_defaults(handler=cmd_prepare_a1b)
+
+    ingest_a1b = commands.add_parser(
+        "ingest-a1b",
+        help="ingest host Agent A1b scan",
+    )
+    ingest_a1b.add_argument("--workspace", required=True, help="analysis workspace")
+    ingest_a1b.add_argument("--input", required=True, help="A1b JSON file")
+    ingest_a1b.add_argument("--final", action="store_true")
+    ingest_a1b.set_defaults(handler=cmd_ingest_a1b)
+
+    review_images = commands.add_parser(
+        "review-images",
+        help="apply human image review decisions",
+    )
+    review_images.add_argument("--workspace", required=True, help="analysis workspace")
+    review_images.add_argument("--input", required=True, help="image review JSON")
+    review_images.set_defaults(handler=cmd_review_images)
+
+    finalize = commands.add_parser("finalize", help="render review package")
+    finalize.add_argument("--workspace", required=True, help="analysis workspace")
+    finalize.set_defaults(handler=cmd_finalize)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.handler(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
