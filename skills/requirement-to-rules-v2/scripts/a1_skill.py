@@ -6,12 +6,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html as html_lib
+import io
 import json
 import re
 import shutil
 import sys
 import urllib.parse
 import urllib.request
+from contextlib import redirect_stdout
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -19,6 +21,7 @@ from typing import Any
 
 SKILL_NAME = "requirement-to-rules-v2"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE_ROOT = Path(".requirement-rules") / "a1"
 STAGES = (
     "collect",
     "images",
@@ -33,6 +36,8 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 MAX_A1_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_RULES = 500
+AUTO_IGNORE_CONFIDENCE = 0.9
+IMAGE_RELEVANCE = {"rule_bearing", "contextual", "decorative"}
 RULE_TYPES = {
     "business_constraint",
     "validation",
@@ -156,6 +161,23 @@ def _print(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
+def _capture_handler(
+    handler: Any,
+    args: argparse.Namespace,
+) -> tuple[int, dict[str, Any]]:
+    output = io.StringIO()
+    with redirect_stdout(output):
+        code = int(handler(args))
+    text = output.getvalue().strip()
+    if not text:
+        return code, {}
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = {"output": text}
+    return code, payload
+
+
 def _ignore_install(path: str, names: list[str]) -> set[str]:
     ignored = {
         "__pycache__",
@@ -220,7 +242,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 2
 
     project = Path(args.project).expanduser().resolve()
-    analysis_dir = project / ".astsight" / "a1" / analysis_id
+    analysis_dir = project / WORKSPACE_ROOT / analysis_id
     manifest_path = analysis_dir / "manifest.json"
     if manifest_path.is_file():
         existing = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -375,13 +397,49 @@ def _status_payload(
     workspace: str,
     manifest: dict[str, Any],
 ) -> dict[str, Any]:
+    workspace_path = Path(workspace).expanduser().resolve()
+    next_stage = _next_stage(manifest)
+    prompts = {
+        "a1": "prompt/a1.md",
+        "a1b": "prompt/a1b.md",
+    }
+    actions = {
+        "collect": ("Run `start` or `collect` to snapshot the source.", "collect"),
+        "images": (
+            "Read context.images and submit image observations.",
+            "images",
+        ),
+        "a1": ("Read the A1 prompt and submit the A1 JSON.", "a1"),
+        "a1b": ("Read the A1b prompt and submit the scan JSON.", "a1b"),
+        "image_review": (
+            "Run `review` with a reviewer decision.",
+            "review",
+        ),
+        "validate": ("Run `finish` after the final A1b scan.", "finish"),
+        "finalize": ("Run `finish` to render the review package.", "finish"),
+    }
+    action = None
+    if next_stage:
+        description, kind = actions.get(
+            next_stage,
+            (f"Advance stage {next_stage}.", next_stage),
+        )
+        action = {
+            "stage": next_stage,
+            "kind": kind,
+            "description": description,
+        }
+        prompt = prompts.get(next_stage)
+        if prompt:
+            action["prompt"] = prompt
     return {
         "analysis_id": manifest.get("analysis_id"),
         "input": manifest.get("input"),
         "package_status": manifest.get("package_status"),
-        "next_stage": _next_stage(manifest),
+        "next_stage": next_stage,
+        "next_action": action,
         "stages": manifest.get("stages") or {},
-        "workspace": str(Path(workspace).expanduser().resolve()),
+        "workspace": str(workspace_path),
     }
 
 
@@ -410,6 +468,200 @@ def cmd_resume(args: argparse.Namespace) -> int:
     payload["resumed"] = True
     _print(payload)
     return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    init_code, init_payload = _capture_handler(
+        cmd_init,
+        argparse.Namespace(
+            project=args.project,
+            input=args.input,
+            analysis_id=args.analysis_id,
+        ),
+    )
+    if init_code != 0:
+        _print(init_payload)
+        return init_code
+    workspace = str(init_payload["workspace"])
+    collect_code, collect_payload = _capture_handler(
+        cmd_collect,
+        argparse.Namespace(workspace=workspace, force=args.force),
+    )
+    _, manifest = _load_manifest(workspace)
+    status = _status_payload(workspace, manifest)
+    _print(
+        {
+            **init_payload,
+            "collect": collect_payload,
+            "package_status": status["package_status"],
+            "next_stage": status["next_stage"],
+            "next_action": status["next_action"],
+        }
+    )
+    return collect_code
+
+
+def _detect_submission_kind(payload: dict[str, Any]) -> str:
+    if isinstance(payload.get("a1"), dict) and isinstance(
+        payload.get("image_observations"),
+        dict,
+    ):
+        return "combined"
+    if "chunk_id" in payload:
+        return "chunks"
+    if isinstance(payload.get("images"), list):
+        if any(
+            isinstance(item, dict) and item.get("decision")
+            for item in payload["images"]
+        ):
+            return "review"
+        return "images"
+    if "groups" in payload:
+        return "a1b"
+    if isinstance(payload.get("rules"), list):
+        return "a1"
+    raise ValueError("cannot detect submission kind; pass --kind explicitly")
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    paths = [Path(path).expanduser() for path in args.input]
+    try:
+        payloads = [_load_json(path) for path in paths]
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    try:
+        kind = (
+            args.kind
+            if args.kind != "auto"
+            else _detect_submission_kind(payloads[0])
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if kind == "combined":
+        if len(paths) != 1:
+            print("combined submission requires exactly one input", file=sys.stderr)
+            return 2
+        combined = payloads[0]
+        if combined.get("schema_version") != 1:
+            print("combined schema_version must be 1", file=sys.stderr)
+            return 2
+        try:
+            context = _load_json(
+                Path(args.workspace).expanduser().resolve() / "context.json"
+            )
+            workspace_images = _load_json(
+                Path(args.workspace).expanduser().resolve() / "images.json"
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if combined.get("context_id") != context.get("context_id"):
+            print("combined context_id does not match workspace", file=sys.stderr)
+            return 2
+        a1_payload = combined.get("a1")
+        image_payload = combined.get("image_observations")
+        if not isinstance(a1_payload, dict) or not isinstance(image_payload, dict):
+            print(
+                "combined submission requires object a1 and image_observations",
+                file=sys.stderr,
+            )
+            return 2
+        workspace_path = Path(args.workspace).expanduser().resolve()
+        image_temp = workspace_path / ".combined-image-observations.json"
+        a1_temp = workspace_path / ".combined-a1.json"
+        image_result: dict[str, Any] = {"ingested": False, "skipped": True}
+        a1_code = 2
+        a1_result: dict[str, Any] = {}
+        try:
+            if workspace_images.get("images"):
+                _write_json(image_temp, image_payload)
+                image_code, image_result = _capture_handler(
+                    cmd_ingest_images,
+                    argparse.Namespace(
+                        workspace=args.workspace,
+                        input=str(image_temp),
+                    ),
+                )
+                if image_code != 0:
+                    _print(
+                        {
+                            "submitted": False,
+                            "kind": "combined",
+                            "result": {"images": image_result},
+                        }
+                    )
+                    return image_code
+            _write_json(a1_temp, a1_payload)
+            a1_code, a1_result = _capture_handler(
+                cmd_ingest_a1,
+                argparse.Namespace(
+                    workspace=args.workspace,
+                    input=str(a1_temp),
+                ),
+            )
+        finally:
+            _remove_files(
+                workspace_path,
+                (".combined-image-observations.json", ".combined-a1.json"),
+            )
+        _print(
+            {
+                "submitted": a1_code == 0,
+                "kind": "combined",
+                "result": {
+                    "images": image_result,
+                    "a1": a1_result,
+                },
+            }
+        )
+        return a1_code
+    if kind == "chunks":
+        handler = cmd_merge_a1_chunks
+        handler_args = argparse.Namespace(
+            workspace=args.workspace,
+            input=[str(path) for path in paths],
+        )
+    else:
+        if len(paths) != 1:
+            print(f"{kind} submission requires exactly one input", file=sys.stderr)
+            return 2
+        input_path = str(paths[0])
+        if kind == "a1":
+            handler = cmd_ingest_a1
+            handler_args = argparse.Namespace(
+                workspace=args.workspace,
+                input=input_path,
+            )
+        elif kind == "images":
+            handler = cmd_ingest_images
+            handler_args = argparse.Namespace(
+                workspace=args.workspace,
+                input=input_path,
+            )
+        elif kind == "a1b":
+            handler = cmd_ingest_a1b
+            handler_args = argparse.Namespace(
+                workspace=args.workspace,
+                input=input_path,
+                final=args.final,
+            )
+        elif kind == "review":
+            handler = cmd_review_images
+            handler_args = argparse.Namespace(
+                workspace=args.workspace,
+                input=input_path,
+                reviewer=None,
+                decision=None,
+                policy=None,
+            )
+        else:
+            print(f"unsupported submission kind: {kind}", file=sys.stderr)
+            return 2
+    code, result = _capture_handler(handler, handler_args)
+    _print({"submitted": code == 0, "kind": kind, "result": result})
+    return code
 
 
 def _normalize_text(value: Any) -> str:
@@ -653,6 +905,8 @@ def _image_schema() -> dict[str, Any]:
                         "image_id",
                         "sha256",
                         "content_kind",
+                        "relevance",
+                        "confidence",
                         "observations_zh",
                         "candidate_rules",
                         "complete",
@@ -662,6 +916,15 @@ def _image_schema() -> dict[str, Any]:
                         "image_id": {"type": "string"},
                         "sha256": {"type": "string"},
                         "content_kind": {"type": "string"},
+                        "relevance": {
+                            "type": "string",
+                            "enum": sorted(IMAGE_RELEVANCE),
+                        },
+                        "confidence": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1,
+                        },
                         "observations_zh": {"type": "string"},
                         "candidate_rules": {"type": "array"},
                         "complete": {"type": "boolean"},
@@ -674,6 +937,36 @@ def _image_schema() -> dict[str, Any]:
             },
         },
     }
+
+
+def _auto_ignore_image(
+    observation: dict[str, Any],
+) -> tuple[bool, str]:
+    relevance = str(observation.get("relevance") or "rule_bearing")
+    confidence = float(observation.get("confidence") or 0)
+    candidate_rules = observation.get("candidate_rules") or []
+    uncertainty = [
+        str(value)
+        for value in observation.get("uncertainty") or []
+        if str(value).strip()
+    ]
+    if relevance not in {"contextual", "decorative"}:
+        return False, "image may contain business rules"
+    if candidate_rules:
+        return False, "image produced rule candidates"
+    if not observation.get("complete"):
+        return False, "image observation is incomplete"
+    if uncertainty:
+        return False, "image observation has uncertainty"
+    if confidence < AUTO_IGNORE_CONFIDENCE:
+        return False, "image relevance confidence is too low"
+    return (
+        True,
+        (
+            f"{relevance} image with no rule candidates and "
+            f"confidence {confidence:.2f}"
+        ),
+    )
 
 
 def _strip_frontmatter(text: str) -> str:
@@ -902,6 +1195,29 @@ def _a1_schema() -> dict[str, Any]:
     }
 
 
+def _combined_schema(
+    rule_schema: dict[str, Any],
+    image_schema: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "title": "CombinedAnalysis",
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "schema_version",
+            "context_id",
+            "a1",
+            "image_observations",
+        ],
+        "properties": {
+            "schema_version": {"type": "integer", "const": 1},
+            "context_id": {"type": "string"},
+            "a1": rule_schema,
+            "image_observations": image_schema,
+        },
+    }
+
+
 def _prompt_markdown(
     context: dict[str, Any],
     schema: dict[str, Any],
@@ -914,8 +1230,16 @@ def _prompt_markdown(
         + "\n\n"
         + adapter.read_text(encoding="utf-8")
     )
+    combined_schema = _combined_schema(schema, image_schema)
     return (
         f"{instructions}\n\n"
+        "## 一次性组合输出（推荐）\n\n"
+        "宿主 Agent 可以同时分析正文和图片，只返回一个组合 JSON，"
+        "然后在提交时直接使用 `submit`。图片观察放在 `image_observations`，"
+        "正文规则放在 `a1`。\n\n"
+        "```json\n"
+        f"{json.dumps(combined_schema, ensure_ascii=False, indent=2)}\n"
+        "```\n\n"
         "## 输出格式\n\n"
         "只输出一个 JSON object\uff0c并严格满足以下 schema\uff1a\n\n"
         "```json\n"
@@ -1056,7 +1380,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             for item in image_entries
         ],
         "notes": [
-            "本 Skill 只生成 BR\uff1b接口相关信息未经 ContractModel 验证。"
+            "本 Skill 只生成需求业务规则；不解析或验证接口契约。"
         ],
     }
     schema = _a1_schema()
@@ -1088,6 +1412,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
         workspace / "schema" / "image-observations.schema.json",
         image_schema,
     )
+    _write_json(
+        workspace / "schema" / "combined-analysis.schema.json",
+        _combined_schema(schema, image_schema),
+    )
     _write_text(
         workspace / "prompt" / "a1.md",
         _prompt_markdown(context, schema, image_schema),
@@ -1107,6 +1435,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             "prompt/a1.md",
             "schema/rule-draft.schema.json",
             "schema/image-observations.schema.json",
+            "schema/combined-analysis.schema.json",
         ),
     )
     _set_stage(manifest, "collect", "complete")
@@ -1120,6 +1449,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             ("images.json",),
         )
         _set_stage(manifest, "images", "complete")
+        _set_stage(manifest, "image_review", "complete")
     _save_manifest(manifest_path, manifest)
     _print(
         {
@@ -2194,11 +2524,23 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
         stages=("a1b", "validate", "finalize"),
     )
     _set_stage(manifest, "a1", "complete")
+    a1b_input_prepared = False
+    if (
+        (manifest.get("stages", {}).get("images") or {}).get("status")
+        == "complete"
+    ):
+        _write_a1b_input(
+            workspace,
+            "a1b.input.json",
+            _build_initial_a1b_input(workspace, context),
+        )
+        a1b_input_prepared = True
     _save_manifest(manifest_path, manifest)
     _print(
         {
             "ingested": True,
             "rules": len(normalized.get("rules") or []),
+            "a1b_input_prepared": a1b_input_prepared,
             "next_stage": _next_stage(manifest),
         }
     )
@@ -2215,6 +2557,7 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
     try:
         images = _load_json(workspace / "images.json")
         observations = _load_json(Path(args.input).expanduser())
+        context = _load_json(workspace / "context.json")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -2240,6 +2583,24 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
             continue
         if item.get("sha256") != expected[image_id].get("sha256"):
             errors.append(f"image hash mismatch: {image_id}")
+        relevance = item.get("relevance")
+        if relevance not in IMAGE_RELEVANCE:
+            errors.append(
+                f"image relevance is unsupported for {image_id}: {relevance!r}"
+            )
+        confidence = item.get("confidence")
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, (int, float))
+            or not 0 <= float(confidence) <= 1
+        ):
+            errors.append(f"image confidence is invalid for {image_id}")
+        if not isinstance(item.get("candidate_rules"), list):
+            errors.append(f"image candidate_rules must be an array: {image_id}")
+        if not isinstance(item.get("complete"), bool):
+            errors.append(f"image complete must be boolean: {image_id}")
+        if not isinstance(item.get("uncertainty"), list):
+            errors.append(f"image uncertainty must be an array: {image_id}")
         observed[image_id] = item
     missing = sorted(set(expected) - set(observed))
     if missing:
@@ -2294,6 +2655,17 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
         stages=("image_review", "a1b", "validate", "finalize"),
     )
     _set_stage(manifest, "images", "complete")
+    a1b_input_prepared = False
+    if (
+        (manifest.get("stages", {}).get("a1") or {}).get("status")
+        == "complete"
+    ):
+        _write_a1b_input(
+            workspace,
+            "a1b.input.json",
+            _build_initial_a1b_input(workspace, context),
+        )
+        a1b_input_prepared = True
     _save_manifest(manifest_path, manifest)
     incomplete = any(
         not item.get("complete") or bool(item.get("uncertainty"))
@@ -2304,6 +2676,7 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
             "ingested": True,
             "images": len(observed),
             "incomplete": incomplete,
+            "a1b_input_prepared": a1b_input_prepared,
             "next_stage": _next_stage(manifest),
         }
     )
@@ -2319,8 +2692,71 @@ def cmd_review_images(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).expanduser().resolve()
     try:
         images = _load_json(workspace / "images.json")
-        review = _load_json(Path(args.input).expanduser())
         observations = _load_json(workspace / "image-observations.json")
+        context = _load_json(workspace / "context.json")
+        if args.input:
+            review = _load_json(Path(args.input).expanduser())
+        else:
+            reviewer = str(args.reviewer or "").strip()
+            decision = str(args.decision or "")
+            if not reviewer:
+                raise ValueError("--reviewer is required in batch review mode")
+            if decision not in {"accept", "reject", "defer"}:
+                raise ValueError(
+                    "--decision must be accept, reject, or defer"
+                )
+            observation_by_id = {
+                str(item.get("image_id") or ""): item
+                for item in observations.get("images") or []
+            }
+            review = {
+                "schema_version": 1,
+                "context_id": images.get("context_id"),
+                "reviewer": reviewer,
+                "policy": args.policy or "manual",
+                "images": [
+                    {
+                        "image_id": item.get("image_id"),
+                        "decision": decision,
+                        "confirmed_transcript_zh": (
+                            str(
+                                observation_by_id.get(
+                                    str(item.get("image_id") or ""),
+                                    {},
+                                ).get("observations_zh")
+                                or ""
+                            )
+                            if decision == "accept"
+                            else ""
+                        ),
+                        "notes": "",
+                    }
+                    for item in images.get("images") or []
+                ],
+            }
+            if args.policy == "rule-bearing-only":
+                for item in review["images"]:
+                    observation = observation_by_id.get(
+                        str(item["image_id"]),
+                        {},
+                    )
+                    auto_ignore, reason = _auto_ignore_image(observation)
+                    item.update(
+                        {
+                            "relevance": observation.get("relevance"),
+                            "confidence": observation.get("confidence"),
+                            "decided_by": "reviewer",
+                        }
+                    )
+                    if auto_ignore:
+                        item.update(
+                            {
+                                "decision": "ignore",
+                                "confirmed_transcript_zh": "",
+                                "decided_by": "system:image-triage",
+                                "reason": reason,
+                            }
+                        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -2349,8 +2785,16 @@ def cmd_review_images(args: argparse.Namespace) -> int:
             errors.append(f"unknown image id in review: {image_id!r}")
             continue
         decision = str(item.get("decision") or "")
-        if decision not in {"accept", "reject", "defer"}:
+        if decision not in {"accept", "reject", "defer", "ignore"}:
             errors.append(f"invalid review decision for {image_id}: {decision!r}")
+            continue
+        if decision == "ignore" and not (
+            not args.input
+            and
+            args.policy == "rule-bearing-only"
+            and item.get("decided_by") == "system:image-triage"
+        ):
+            errors.append(f"ignore is reserved for automated triage: {image_id}")
             continue
         transcript = str(item.get("confirmed_transcript_zh") or "").strip()
         if decision == "accept" and not transcript:
@@ -2360,6 +2804,10 @@ def cmd_review_images(args: argparse.Namespace) -> int:
             "decision": decision,
             "confirmed_transcript_zh": transcript,
             "notes": str(item.get("notes") or ""),
+            "relevance": str(item.get("relevance") or ""),
+            "confidence": item.get("confidence"),
+            "decided_by": str(item.get("decided_by") or "reviewer"),
+            "reason": str(item.get("reason") or ""),
         }
     missing = sorted(set(expected) - set(decisions))
     if missing:
@@ -2383,6 +2831,7 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         "context_id": images.get("context_id"),
         "reviewer": str(review.get("reviewer")),
         "reviewed_at": _now(),
+        "policy": str(review.get("policy") or "manual"),
         "observations_sha256": _sha_json(observations),
         "images": [decisions[key] for key in sorted(decisions)],
     }
@@ -2399,6 +2848,17 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         stages=("a1b", "validate", "finalize"),
         keep_initial_a1b=True,
     )
+    final_payload, final_prepare_errors = _build_final_a1b_input(
+        workspace,
+        context,
+    )
+    a1b_input_prepared = not final_prepare_errors
+    if a1b_input_prepared:
+        _write_a1b_input(
+            workspace,
+            "a1b.final.input.json",
+            final_payload,
+        )
     _set_stage(manifest, "image_review", "complete")
     _save_manifest(manifest_path, manifest)
     _print(
@@ -2407,6 +2867,12 @@ def cmd_review_images(args: argparse.Namespace) -> int:
             "decisions": len(decisions),
             "incomplete": any(
                 item["decision"] == "defer" for item in decisions.values()
+            ),
+            "a1b_input_prepared": a1b_input_prepared,
+            "a1b_prepare_errors": final_prepare_errors,
+            "auto_ignored": sum(
+                item["decision"] == "ignore"
+                for item in decisions.values()
             ),
         }
     )
@@ -2558,6 +3024,28 @@ def _build_final_a1b_input(
     )
 
 
+def _write_a1b_input(
+    workspace: Path,
+    output_name: str,
+    payload: dict[str, Any],
+) -> None:
+    payload["input_sha256"] = _a1b_input_hash(
+        {key: value for key, value in payload.items() if key != "input_sha256"}
+    )
+    _write_json(workspace / output_name, payload)
+    reference = SKILL_ROOT / "references" / "a1b.md"
+    adapter = SKILL_ROOT / "references" / "skill-a1b-adapter.md"
+    prompt = (
+        reference.read_text(encoding="utf-8")
+        + "\n\n"
+        + adapter.read_text(encoding="utf-8")
+        + "\n\n## 本次规则输入\n\n```json\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + "\n```\n"
+    )
+    _write_text(workspace / "prompt" / "a1b.md", prompt)
+
+
 def cmd_prepare_a1b(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
@@ -2602,21 +3090,7 @@ def cmd_prepare_a1b(args: argparse.Namespace) -> int:
         _save_manifest(manifest_path, manifest)
         _print({"prepared": False, "errors": errors})
         return 2
-    payload["input_sha256"] = _a1b_input_hash(
-        {key: value for key, value in payload.items() if key != "input_sha256"}
-    )
-    _write_json(workspace / output_name, payload)
-    reference = SKILL_ROOT / "references" / "a1b.md"
-    adapter = SKILL_ROOT / "references" / "skill-a1b-adapter.md"
-    prompt = (
-        reference.read_text(encoding="utf-8")
-        + "\n\n"
-        + adapter.read_text(encoding="utf-8")
-        + "\n\n## 本次规则输入\n\n```json\n"
-        + json.dumps(payload, ensure_ascii=False, indent=2)
-        + "\n```\n"
-    )
-    _write_text(workspace / "prompt" / "a1b.md", prompt)
+    _write_a1b_input(workspace, output_name, payload)
     _print(
         {
             "prepared": True,
@@ -2793,12 +3267,31 @@ def cmd_ingest_a1b(args: argparse.Namespace) -> int:
     _set_stage(manifest, "validate", "pending")
     _set_stage(manifest, "finalize", "pending")
     _set_stage(manifest, "a1b", "complete")
+    final_input_prepared = False
+    if not args.final:
+        images = _load_json(workspace / "images.json")
+        if not images.get("images"):
+            context = _load_json(workspace / "context.json")
+            final_payload, final_errors = _build_final_a1b_input(
+                workspace,
+                context,
+            )
+            if not final_errors:
+                _write_a1b_input(
+                    workspace,
+                    "a1b.final.input.json",
+                    final_payload,
+                )
+                _set_stage(manifest, "a1b", "pending")
+                final_input_prepared = True
     _save_manifest(manifest_path, manifest)
     _print(
         {
             "ingested": True,
             "mode": source.get("mode"),
             "conflicts": len(payload.get("conflicts") or []),
+            "final_input_prepared": final_input_prepared,
+            "next_stage": _next_stage(manifest),
         }
     )
     return 0
@@ -2940,6 +3433,19 @@ def _render_review(
         lines.extend(["## 未决图片", ""])
         for image_id, reasons in unresolved_images:
             lines.append(f"- {image_id}\uff1a{'；'.join(reasons)}")
+        lines.append("")
+    auto_ignored_images = [
+        (
+            str((item.get("image") or {}).get("image_id") or ""),
+            str((item.get("review") or {}).get("reason") or ""),
+        )
+        for item in image_evidence.get("images") or []
+        if (item.get("review") or {}).get("decision") == "ignore"
+    ]
+    if auto_ignored_images:
+        lines.extend(["## 自动忽略图片", ""])
+        for image_id, reason in auto_ignored_images:
+            lines.append(f"- {image_id}\uff1a{reason or '非规则图片'}")
         lines.append("")
     if warnings:
         lines.extend(["## 校验警告", ""])
@@ -3174,9 +3680,13 @@ def cmd_finalize(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="a1_skill",
-        description="Portable AstSight A1 rule-analysis Skill",
+        description="Portable requirement rule-analysis Skill",
     )
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(
+        dest="command",
+        required=True,
+        metavar="{install,start,status,submit,review,finish}",
+    )
 
     install = commands.add_parser("install", help="install the portable Skill")
     install.add_argument(
@@ -3192,7 +3702,53 @@ def build_parser() -> argparse.ArgumentParser:
     )
     install.set_defaults(handler=cmd_install)
 
-    init = commands.add_parser("init", help="initialize an analysis workspace")
+    start = commands.add_parser(
+        "start",
+        help="initialize and collect a new analysis in one step",
+    )
+    start.add_argument("--project", required=True, help="project root")
+    start.add_argument("--input", required=True, help="document URL or local path")
+    start.add_argument("--analysis-id", help="stable analysis identifier")
+    start.add_argument(
+        "--force",
+        action="store_true",
+        help="re-collect an existing analysis",
+    )
+    start.set_defaults(handler=cmd_start)
+
+    submit = commands.add_parser(
+        "submit",
+        help="submit an A1, images, A1b, chunk, or review JSON",
+    )
+    submit.add_argument("--workspace", required=True, help="analysis workspace")
+    submit.add_argument(
+        "--input",
+        action="append",
+        required=True,
+        help="submission JSON; repeat for chunk results",
+    )
+    submit.add_argument(
+        "--kind",
+        choices=(
+            "auto",
+            "combined",
+            "a1",
+            "images",
+            "a1b",
+            "chunks",
+            "review",
+        ),
+        default="auto",
+        help="submission kind; auto detects from JSON",
+    )
+    submit.add_argument(
+        "--final",
+        action="store_true",
+        help="mark A1b submission as the final scan",
+    )
+    submit.set_defaults(handler=cmd_submit)
+
+    init = commands.add_parser("init")
     init.add_argument("--project", required=True, help="project root")
     init.add_argument("--input", required=True, help="document URL or local path")
     init.add_argument("--analysis-id", help="stable analysis identifier")
@@ -3202,11 +3758,11 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--workspace", required=True, help="analysis workspace")
     status.set_defaults(handler=cmd_status)
 
-    resume = commands.add_parser("resume", help="resume an existing analysis")
+    resume = commands.add_parser("resume")
     resume.add_argument("--workspace", required=True, help="analysis workspace")
     resume.set_defaults(handler=cmd_resume)
 
-    collect = commands.add_parser("collect", help="collect document and A1 context")
+    collect = commands.add_parser("collect")
     collect.add_argument("--workspace", required=True, help="analysis workspace")
     collect.add_argument(
         "--force",
@@ -3217,7 +3773,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     plan_chunks = commands.add_parser(
         "plan-a1-chunks",
-        help="plan deterministic A1 chunks",
     )
     plan_chunks.add_argument("--workspace", required=True, help="analysis workspace")
     plan_chunks.add_argument("--max-chars", type=int, default=12_000)
@@ -3230,7 +3785,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     merge_chunks = commands.add_parser(
         "merge-a1-chunks",
-        help="merge host Agent chunk results",
     )
     merge_chunks.add_argument("--workspace", required=True, help="analysis workspace")
     merge_chunks.add_argument(
@@ -3241,14 +3795,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     merge_chunks.set_defaults(handler=cmd_merge_a1_chunks)
 
-    ingest = commands.add_parser("ingest-a1", help="ingest host Agent A1 output")
+    ingest = commands.add_parser("ingest-a1")
     ingest.add_argument("--workspace", required=True, help="analysis workspace")
     ingest.add_argument("--input", required=True, help="A1 JSON file")
     ingest.set_defaults(handler=cmd_ingest_a1)
 
     ingest_images = commands.add_parser(
         "ingest-images",
-        help="ingest host Agent image observations",
     )
     ingest_images.add_argument("--workspace", required=True, help="analysis workspace")
     ingest_images.add_argument("--input", required=True, help="image observations JSON")
@@ -3256,7 +3809,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     prepare_a1b = commands.add_parser(
         "prepare-a1b",
-        help="prepare no-source A1b consistency input",
     )
     prepare_a1b.add_argument("--workspace", required=True, help="analysis workspace")
     prepare_a1b.add_argument("--final", action="store_true")
@@ -3264,7 +3816,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     ingest_a1b = commands.add_parser(
         "ingest-a1b",
-        help="ingest host Agent A1b scan",
     )
     ingest_a1b.add_argument("--workspace", required=True, help="analysis workspace")
     ingest_a1b.add_argument("--input", required=True, help="A1b JSON file")
@@ -3273,15 +3824,51 @@ def build_parser() -> argparse.ArgumentParser:
 
     review_images = commands.add_parser(
         "review-images",
-        help="apply human image review decisions",
     )
     review_images.add_argument("--workspace", required=True, help="analysis workspace")
-    review_images.add_argument("--input", required=True, help="image review JSON")
+    review_images.add_argument("--input", help="image review JSON")
+    review_images.add_argument("--reviewer", help="reviewer name for batch mode")
+    review_images.add_argument(
+        "--decision",
+        choices=("accept", "reject", "defer"),
+        help="apply one decision to every image",
+    )
+    review_images.add_argument(
+        "--policy",
+        choices=("manual", "rule-bearing-only"),
+        help="rule-bearing-only auto-ignores confident non-rule images",
+    )
     review_images.set_defaults(handler=cmd_review_images)
 
-    finalize = commands.add_parser("finalize", help="render review package")
+    review = commands.add_parser(
+        "review",
+        help="review images (shortcut for review-images)",
+    )
+    review.add_argument("--workspace", required=True, help="analysis workspace")
+    review.add_argument("--input", help="image review JSON")
+    review.add_argument("--reviewer", help="reviewer name for batch mode")
+    review.add_argument(
+        "--decision",
+        choices=("accept", "reject", "defer"),
+        help="apply one decision to every review-required image",
+    )
+    review.add_argument(
+        "--policy",
+        choices=("manual", "rule-bearing-only"),
+        help="rule-bearing-only auto-ignores confident non-rule images",
+    )
+    review.set_defaults(handler=cmd_review_images)
+
+    finalize = commands.add_parser("finalize")
     finalize.add_argument("--workspace", required=True, help="analysis workspace")
     finalize.set_defaults(handler=cmd_finalize)
+
+    finish = commands.add_parser(
+        "finish",
+        help="render the review package (shortcut for finalize)",
+    )
+    finish.add_argument("--workspace", required=True, help="analysis workspace")
+    finish.set_defaults(handler=cmd_finalize)
     return parser
 
 

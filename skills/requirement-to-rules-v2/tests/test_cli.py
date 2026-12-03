@@ -94,11 +94,13 @@ def finish_a1b(
         ingest_args = [
             sys.executable,
             str(installed_cli),
-            "ingest-a1b",
+            "submit",
             "--workspace",
             str(workspace),
             "--input",
             str(scan_path),
+            "--kind",
+            "a1b",
         ]
         if final:
             ingest_args.append("--final")
@@ -282,7 +284,7 @@ def test_installed_skill_can_initialize_analysis_workspace(tmp_path: Path) -> No
     )
     assert init.returncode == 0, init.stderr
 
-    manifest_path = project / ".astsight" / "a1" / "analysis-01" / "manifest.json"
+    manifest_path = project / ".requirement-rules" / "a1" / "analysis-01" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["analysis_id"] == "analysis-01"
     assert manifest["input"] == "https://example.test/requirements"
@@ -319,7 +321,7 @@ def test_status_and_resume_recognize_existing_workspace(tmp_path: Path) -> None:
     )
     assert init.returncode == 0, init.stderr
 
-    workspace = project / ".astsight" / "a1" / "resume-01"
+    workspace = project / ".requirement-rules" / "a1" / "resume-01"
     status = subprocess.run(
         [
             sys.executable,
@@ -413,7 +415,7 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
             check=False,
         )
         assert init.returncode == 0, init.stderr
-        workspace = project / ".astsight" / "a1" / "markdown-01"
+        workspace = project / ".requirement-rules" / "a1" / "markdown-01"
 
         collect = subprocess.run(
             [
@@ -495,6 +497,7 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
             check=False,
         )
         assert ingest.returncode == 0, ingest.stderr
+        assert (workspace / "a1b.input.json").is_file()
 
         finish_a1b(installed_cli, workspace, tmp_path)
         finalize = subprocess.run(
@@ -580,7 +583,7 @@ def test_complete_a1_contract_creates_bilingual_evidence_and_conflicts(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "complete-01"
+    workspace = project / ".requirement-rules" / "a1" / "complete-01"
 
     collect = subprocess.run(
         [
@@ -777,7 +780,7 @@ def test_complete_a1_contract_creates_bilingual_evidence_and_conflicts(
         [
             sys.executable,
             str(installed_cli),
-            "finalize",
+            "finish",
             "--workspace",
             str(workspace),
         ],
@@ -879,7 +882,7 @@ def test_html_images_are_snapshotted_and_observed_by_host_model(
             check=False,
         )
         assert init.returncode == 0, init.stderr
-        workspace = project / ".astsight" / "a1" / "html-01"
+        workspace = project / ".requirement-rules" / "a1" / "html-01"
         collect = subprocess.run(
             [
                 sys.executable,
@@ -917,6 +920,8 @@ def test_html_images_are_snapshotted_and_observed_by_host_model(
                     "image_id": image["image_id"],
                     "sha256": image["sha256"],
                     "content_kind": "flow_diagram",
+                    "relevance": "rule_bearing",
+                    "confidence": 0.98,
                     "observations_zh": "流程图显示待支付订单可以取消。",
                     "candidate_rules": [],
                     "complete": True,
@@ -1013,7 +1018,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
             check=False,
         )
         assert init.returncode == 0, init.stderr
-        workspace = project / ".astsight" / "a1" / "image-review-01"
+        workspace = project / ".requirement-rules" / "a1" / "image-review-01"
         collect = subprocess.run(
             [
                 sys.executable,
@@ -1041,6 +1046,8 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
                     "image_id": image["image_id"],
                     "sha256": image["sha256"],
                     "content_kind": "flow_diagram",
+                    "relevance": "rule_bearing",
+                    "confidence": 0.98,
                     "observations_zh": "流程图显示待支付订单可以取消。",
                     "candidate_rules": [
                         {
@@ -1120,21 +1127,6 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         )
         assert ingest_a1.returncode == 0, ingest_a1.stderr
 
-        review = {
-            "schema_version": 1,
-            "context_id": context["context_id"],
-            "reviewer": "测试评审人",
-            "images": [
-                {
-                    "image_id": image["image_id"],
-                    "decision": "accept",
-                    "confirmed_transcript_zh": "流程图显示待支付订单可以取消。",
-                    "notes": "",
-                }
-            ],
-        }
-        review_path = tmp_path / "image-review.json"
-        review_path.write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
         ingest_review = subprocess.run(
             [
                 sys.executable,
@@ -1142,8 +1134,10 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
                 "review-images",
                 "--workspace",
                 str(workspace),
-                "--input",
-                str(review_path),
+                "--reviewer",
+                "测试评审人",
+                "--decision",
+                "accept",
             ],
             text=True,
             encoding="utf-8",
@@ -1181,6 +1175,10 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         merged = main_draft["rules"][0]
         assert merged["source"]["section"] == "图片 IMG-001（视觉转写）"
         assert merged["source"]["kind"] == "inferred"
+        assert (
+            merged["source"]["quote"]
+            == "流程图显示待支付订单可以取消。"
+        )
         assert image_evidence["images"][0]["review"]["decision"] == "accept"
         assert image_evidence["images"][0]["derived_rule_ids"] == [
             merged["rule_id"]
@@ -1240,7 +1238,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "long-01"
+    workspace = project / ".requirement-rules" / "a1" / "long-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -1483,7 +1481,7 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "stale-output-01"
+    workspace = project / ".requirement-rules" / "a1" / "stale-output-01"
 
     collect = subprocess.run(
         [
@@ -1637,7 +1635,7 @@ def test_a1b_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "a1b-source-01"
+    workspace = project / ".requirement-rules" / "a1" / "a1b-source-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -1767,7 +1765,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "image-stale-01"
+    workspace = project / ".requirement-rules" / "a1" / "image-stale-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -1826,6 +1824,8 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
                     "image_id": image["image_id"],
                     "sha256": image["sha256"],
                     "content_kind": "flow_diagram",
+                    "relevance": "rule_bearing",
+                    "confidence": 0.98,
                     "observations_zh": observation,
                     "candidate_rules": [],
                     "complete": True,
@@ -1854,6 +1854,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         assert result.returncode == 0, result.stderr
 
     ingest_observations("流程图显示待支付订单可以取消。", "observations-1.json")
+    assert (workspace / "a1b.input.json").is_file()
     review = {
         "schema_version": 1,
         "context_id": context["context_id"],
@@ -1876,7 +1877,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         [
             sys.executable,
             str(installed_cli),
-            "review-images",
+            "review",
             "--workspace",
             str(workspace),
             "--input",
@@ -1995,7 +1996,7 @@ def test_merge_a1_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "chunk-coverage-01"
+    workspace = project / ".requirement-rules" / "a1" / "chunk-coverage-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2117,7 +2118,7 @@ def test_plan_a1_chunks_splits_oversized_section_without_truncation(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "oversized-01"
+    workspace = project / ".requirement-rules" / "a1" / "oversized-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2200,7 +2201,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "review-output-01"
+    workspace = project / ".requirement-rules" / "a1" / "review-output-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2231,6 +2232,8 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
                 "image_id": image["image_id"],
                 "sha256": image["sha256"],
                 "content_kind": "flow_diagram",
+                "relevance": "rule_bearing",
+                "confidence": 0.95,
                 "observations_zh": "流程图不够清晰。",
                 "candidate_rules": [],
                 "complete": False,
@@ -2261,21 +2264,6 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
     )
     assert ingest_images.returncode == 0, ingest_images.stderr
 
-    review = {
-        "schema_version": 1,
-        "context_id": context["context_id"],
-        "reviewer": "测试评审人",
-        "images": [
-            {
-                "image_id": image["image_id"],
-                "decision": "defer",
-                "confirmed_transcript_zh": "",
-                "notes": "",
-            }
-        ],
-    }
-    review_path = tmp_path / "review.json"
-    review_path.write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
     reviewed = subprocess.run(
         [
             sys.executable,
@@ -2283,8 +2271,10 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
             "review-images",
             "--workspace",
             str(workspace),
-            "--input",
-            str(review_path),
+            "--reviewer",
+            "测试评审人",
+            "--decision",
+            "defer",
         ],
         cwd=tmp_path,
         text=True,
@@ -2478,7 +2468,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         [
             sys.executable,
             str(installed_cli),
-            "finalize",
+            "finish",
             "--workspace",
             str(workspace),
         ],
@@ -2532,7 +2522,7 @@ def test_collect_is_cached_and_force_invalidates_downstream(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "collect-cache-01"
+    workspace = project / ".requirement-rules" / "a1" / "collect-cache-01"
     first = subprocess.run(
         [
             sys.executable,
@@ -2646,7 +2636,7 @@ def test_local_directory_with_single_document_collects_relative_images(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "local-directory-01"
+    workspace = project / ".requirement-rules" / "a1" / "local-directory-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2719,7 +2709,7 @@ def test_html_collection_preserves_tables_code_and_responsive_images(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "html-structure-01"
+    workspace = project / ".requirement-rules" / "a1" / "html-structure-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2782,7 +2772,7 @@ def test_rule_tokens_outside_quote_are_hard_errors(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "grounding-01"
+    workspace = project / ".requirement-rules" / "a1" / "grounding-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2899,7 +2889,7 @@ def test_remote_html_cannot_exfiltrate_local_file_images(tmp_path: Path) -> None
             check=False,
         )
         assert init.returncode == 0, init.stderr
-        workspace = project / ".astsight" / "a1" / "image-scheme-01"
+        workspace = project / ".requirement-rules" / "a1" / "image-scheme-01"
         collect = subprocess.run(
             [
                 sys.executable,
@@ -2961,7 +2951,7 @@ def test_final_a1b_requires_initial_scan(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "a1b-required-01"
+    workspace = project / ".requirement-rules" / "a1" / "a1b-required-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -3073,7 +3063,7 @@ def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "constraint-shape-01"
+    workspace = project / ".requirement-rules" / "a1" / "constraint-shape-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -3176,7 +3166,7 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".astsight" / "a1" / "initial-preserve-01"
+    workspace = project / ".requirement-rules" / "a1" / "initial-preserve-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -3205,6 +3195,8 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
                 "image_id": image["image_id"],
                 "sha256": image["sha256"],
                 "content_kind": "flow_diagram",
+                "relevance": "rule_bearing",
+                "confidence": 0.98,
                 "observations_zh": "流程图。",
                 "candidate_rules": [],
                 "complete": True,
@@ -3343,3 +3335,478 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
     assert reviewed.returncode == 0, reviewed.stderr
     assert (workspace / "a1b.input.json").is_file()
     assert (workspace / "a1b.scan.json").is_file()
+    assert (workspace / "a1b.final.input.json").is_file()
+    saved_review = json.loads(
+        (workspace / "image-review.json").read_text(encoding="utf-8")
+    )
+    assert saved_review["reviewer"] == "测试评审人"
+    assert saved_review["images"][0]["decision"] == "defer"
+
+
+def test_review_policy_auto_ignores_only_confident_non_rule_images(
+    tmp_path: Path,
+) -> None:
+    install_root = tmp_path / "agent-skills"
+    project = tmp_path / "project"
+    requirements = project / "requirements.md"
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text(
+        "# 需求\n\n![Logo](logo.png)\n\n![流程图](flow.png)\n",
+        encoding="utf-8",
+    )
+    (project / "logo.png").write_bytes(b"logo")
+    (project / "flow.png").write_bytes(b"flow")
+
+    install = run_cli("install", "--target", str(install_root))
+    assert install.returncode == 0, install.stderr
+    installed_cli = (
+        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+    )
+    init = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "init",
+            "--project",
+            str(project),
+            "--input",
+            str(requirements),
+            "--analysis-id",
+            "image-policy-01",
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert init.returncode == 0, init.stderr
+    workspace = project / ".requirement-rules" / "a1" / "image-policy-01"
+    collect = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "collect",
+            "--workspace",
+            str(workspace),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert collect.returncode == 0, collect.stderr
+    context = json.loads((workspace / "context.json").read_text(encoding="utf-8"))
+    images = json.loads((workspace / "images.json").read_text(encoding="utf-8"))[
+        "images"
+    ]
+    logo = next(item for item in images if item["source_url"].endswith("/logo.png"))
+    flow = next(item for item in images if item["source_url"].endswith("/flow.png"))
+    observations = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "images": [
+            {
+                "image_id": logo["image_id"],
+                "sha256": logo["sha256"],
+                "content_kind": "logo",
+                "relevance": "decorative",
+                "confidence": 0.99,
+                "observations_zh": "页面 Logo。",
+                "candidate_rules": [],
+                "complete": True,
+                "uncertainty": [],
+            },
+            {
+                "image_id": flow["image_id"],
+                "sha256": flow["sha256"],
+                "content_kind": "flow_diagram",
+                "relevance": "rule_bearing",
+                "confidence": 0.97,
+                "observations_zh": "流程图显示待支付订单可以取消。",
+                "candidate_rules": [
+                    {
+                        "text": "待支付订单可以取消。",
+                        "type": "state_transition",
+                        "entities": ["订单"],
+                        "fields": ["status"],
+                        "constraints": [],
+                        "relations": [],
+                    }
+                ],
+                "complete": True,
+                "uncertainty": [],
+            },
+        ],
+    }
+    observations_path = tmp_path / "observations.json"
+    observations_path.write_text(
+        json.dumps(observations, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    ingest = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "ingest-images",
+            "--workspace",
+            str(workspace),
+            "--input",
+            str(observations_path),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert ingest.returncode == 0, ingest.stderr
+
+    reviewed = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "review",
+            "--workspace",
+            str(workspace),
+            "--reviewer",
+            "测试评审人",
+            "--decision",
+            "accept",
+            "--policy",
+            "rule-bearing-only",
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert reviewed.returncode == 0, reviewed.stderr
+    review = json.loads(
+        (workspace / "image-review.json").read_text(encoding="utf-8")
+    )
+    decisions = {
+        item["image_id"]: item
+        for item in review["images"]
+    }
+    assert decisions[logo["image_id"]]["decision"] == "ignore"
+    assert decisions[logo["image_id"]]["decided_by"] == "system:image-triage"
+    assert decisions[flow["image_id"]]["decision"] == "accept"
+    assert decisions[flow["image_id"]]["decided_by"] == "reviewer"
+
+
+def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
+    install_root = tmp_path / "agent-skills"
+    project = tmp_path / "project"
+    requirements = project / "requirements.md"
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text(
+        "# 需求\n\n订单状态只能是 `paid`。\n",
+        encoding="utf-8",
+    )
+
+    install = run_cli("install", "--target", str(install_root))
+    assert install.returncode == 0, install.stderr
+    installed_cli = (
+        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+    )
+    started = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "start",
+            "--project",
+            str(project),
+            "--input",
+            str(requirements),
+            "--analysis-id",
+            "start-01",
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert started.returncode == 0, started.stderr
+    payload = json.loads(started.stdout)
+    workspace = project / ".requirement-rules" / "a1" / "start-01"
+    assert payload["workspace"] == str(workspace.resolve())
+    assert payload["collect"]["collected"] is True
+    assert payload["next_stage"] == "a1"
+    assert payload["next_action"]["prompt"] == "prompt/a1.md"
+    assert (workspace / "context.json").is_file()
+
+    context = json.loads((workspace / "context.json").read_text(encoding="utf-8"))
+    document = context["documents"][0]
+    draft = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "一条状态规则。",
+        "rules": [
+            {
+                "text": "订单状态只能是 `paid`。",
+                "source": {
+                    "doc": document["doc"],
+                    "section": document["sections"][0]["path"],
+                    "quote": "订单状态只能是 `paid`。",
+                    "kind": "explicit",
+                },
+            }
+        ],
+        "questions": [],
+        "gaps": [],
+        "conflicts": [],
+    }
+    draft_path = tmp_path / "a1.json"
+    draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
+    submitted = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "submit",
+            "--workspace",
+            str(workspace),
+            "--input",
+            str(draft_path),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    submitted_payload = json.loads(submitted.stdout)
+    assert submitted_payload["kind"] == "a1"
+    assert submitted_payload["result"]["ingested"] is True
+    assert (workspace / "a1b.input.json").is_file()
+
+    initial_a1b = json.loads(
+        (workspace / "a1b.input.json").read_text(encoding="utf-8")
+    )
+    rule_id = initial_a1b["rules"][0]["rule_id"]
+    initial_scan = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "初始扫描无冲突。",
+        "groups": [
+            {
+                "key": "order.status",
+                "dimension": "field",
+                "rule_ids": [rule_id],
+                "relations_checked": [
+                    "mutual_exclusion",
+                    "redundancy",
+                    "gap",
+                    "mismatch",
+                ],
+                "conclusion": "clean",
+                "note": "单条规则。",
+            }
+        ],
+        "conflicts": [],
+        "questions": [],
+    }
+    initial_scan_path = tmp_path / "initial-a1b.json"
+    initial_scan_path.write_text(
+        json.dumps(initial_scan, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted_initial = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "submit",
+            "--workspace",
+            str(workspace),
+            "--input",
+            str(initial_scan_path),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert submitted_initial.returncode == 0, submitted_initial.stderr
+    assert (workspace / "a1b.final.input.json").is_file()
+    manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["stages"]["images"]["status"] == "complete"
+    assert manifest["stages"]["image_review"]["status"] == "complete"
+    assert manifest["stages"]["a1b"]["status"] == "pending"
+
+    status = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "status",
+            "--workspace",
+            str(workspace),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert status.returncode == 0, status.stderr
+    status_payload = json.loads(status.stdout)
+    assert status_payload["next_stage"] == "a1b"
+    assert status_payload["next_action"]["prompt"] == "prompt/a1b.md"
+
+    final_scan_path = tmp_path / "final-a1b.json"
+    final_scan_path.write_text(
+        json.dumps(initial_scan, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted_final = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "submit",
+            "--workspace",
+            str(workspace),
+            "--input",
+            str(final_scan_path),
+            "--final",
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert submitted_final.returncode == 0, submitted_final.stderr
+    finished = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "finish",
+            "--workspace",
+            str(workspace),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert finished.returncode == 0, finished.stderr
+    manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["package_status"] == "complete"
+
+
+def test_submit_combined_analysis_ingests_images_before_a1(
+    tmp_path: Path,
+) -> None:
+    install_root = tmp_path / "agent-skills"
+    project = tmp_path / "project"
+    requirements = project / "requirements.md"
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text(
+        "# 订单\n\n![流程图](flow.png)\n",
+        encoding="utf-8",
+    )
+    (project / "flow.png").write_bytes(b"flow-image")
+
+    install = run_cli("install", "--target", str(install_root))
+    assert install.returncode == 0, install.stderr
+    installed_cli = (
+        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+    )
+    started = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "start",
+            "--project",
+            str(project),
+            "--input",
+            str(requirements),
+            "--analysis-id",
+            "combined-01",
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = project / ".requirement-rules" / "a1" / "combined-01"
+    context = json.loads((workspace / "context.json").read_text(encoding="utf-8"))
+    image = json.loads((workspace / "images.json").read_text(encoding="utf-8"))[
+        "images"
+    ][0]
+    combined = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "a1": {
+            "schema_version": 1,
+            "context_id": context["context_id"],
+            "summary": "正文没有额外规则。",
+            "rules": [],
+            "questions": [],
+            "gaps": [],
+            "conflicts": [],
+        },
+        "image_observations": {
+            "schema_version": 1,
+            "context_id": context["context_id"],
+            "images": [
+                {
+                    "image_id": image["image_id"],
+                    "sha256": image["sha256"],
+                    "content_kind": "flow_diagram",
+                    "relevance": "rule_bearing",
+                    "confidence": 0.98,
+                    "observations_zh": "流程图显示待支付订单可以取消。",
+                    "candidate_rules": [
+                        {
+                            "text": "待支付订单可以取消。",
+                            "type": "state_transition",
+                            "entities": ["订单"],
+                            "fields": ["status"],
+                            "constraints": [],
+                            "relations": [],
+                        }
+                    ],
+                    "complete": True,
+                    "uncertainty": [],
+                }
+            ],
+        },
+    }
+    combined_path = tmp_path / "combined.json"
+    combined_path.write_text(
+        json.dumps(combined, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "submit",
+            "--workspace",
+            str(workspace),
+            "--input",
+            str(combined_path),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    payload = json.loads(submitted.stdout)
+    assert payload["kind"] == "combined"
+    assert (workspace / "image-observations.json").is_file()
+    assert (workspace / "a1.input.json").is_file()
+    a1b_input = json.loads(
+        (workspace / "a1b.input.json").read_text(encoding="utf-8")
+    )
+    assert a1b_input["rules"][0]["image_id"] == image["image_id"]
