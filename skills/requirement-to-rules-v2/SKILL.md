@@ -12,7 +12,7 @@ description: 从需求文档 URL 或本地文档生成可评审的业务规则�
 - 宿主 Agent 的大模型负责 A1、A1b 语义分析和图片理解。
 - Skill 不调用大模型、视觉 API 或 OCR，不读取任何外部模型配置。
 - Skill 只生成需求业务规则，不解析接口契约、代码事实或测试资产。
-- 不自动批准规则，不写入任何外部规则库。
+- 图片评审默认自动执行；结果只进入本地评审草稿，不写入任何外部规则库。
 
 ## 所需宿主能力
 
@@ -32,7 +32,7 @@ description: 从需求文档 URL 或本地文档生成可评审的业务规则�
 - `start`：一次完成初始化和文档采集。
 - `status`：查看当前阶段、Prompt 文件和下一步动作。
 - `submit`：提交 A1、图片观察、A1b、分块或 review JSON；默认自动识别类型。
-- `review`：批量或逐图完成图片评审。
+- `review`：可选的人工覆盖入口，默认自动评审不需要执行。
 - `finish`：生成最终规则草稿和中文评审文件。
 
 ```bash
@@ -46,12 +46,7 @@ python scripts/a1_skill.py submit --workspace <workspace> --input <artifact.json
 python scripts/a1_skill.py submit \
   --workspace <workspace> --input <a1b.json> --kind a1b --final
 
-# 4. 图片评审
-python scripts/a1_skill.py review \
-  --workspace <workspace> --reviewer <name> \
-  --decision accept --policy rule-bearing-only
-
-# 5. 输出最终评审包
+# 4. 输出最终评审包
 python scripts/a1_skill.py finish --workspace <workspace>
 ```
 
@@ -68,7 +63,7 @@ python scripts/a1_skill.py finish --workspace <workspace>
 
 组合分析是推荐的主路径：宿主 Agent 同时读取正文和图片，只返回一份
 `CombinedAnalysis` JSON；`submit` 会先接收图片观察，再接收 A1，确保初始 A1b
-包含图片候选规则。
+包含图片候选规则，并自动完成图片分级评审。
 
 ## 兼容与高级入口
 
@@ -89,10 +84,12 @@ finish
 所有命令都以 JSON 输出，并可通过 manifest 恢复已有任务。
 
 A1b 必须先完成一次初始扫描；图片评审后再次生成最终输入并复扫。最终化要求初始扫描与最终扫描都存在。
-`submit` 在图片阶段完成后自动准备初始 A1b；`review` 成功后自动准备最终 A1b。批量评审可用 `--reviewer` 和 `--decision`，逐图文件模式仍支持 `--input`。
+`submit` 在图片阶段完成后自动准备初始 A1b；初始 A1b 扫描后，如果自动图片评审已完成，会继续准备最终 A1b。
 
 图片观察需标注 `relevance=rule_bearing|contextual|decorative` 和 `confidence=0..1`。使用
-`review --policy rule-bearing-only` 时，只自动忽略高置信、完整、无候选规则的
-contextual/decorative 图片；rule-bearing 图片和任何有候选规则的图片仍需人工决定。
+默认自动策略时，高置信、完整、无候选规则的 contextual/decorative 图片自动忽略；
+完整高置信的规则图片自动接受；不完整、低置信或不确定图片自动暂缓，最终包为
+`incomplete`。需要人工覆盖时可执行 `review --policy manual` 或
+`review --policy rule-bearing-only`。
 
 安装时可用 `--agent generic|claude|codex` 标记目标 Agent；所有适配器共享同一份代码。

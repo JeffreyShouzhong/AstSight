@@ -1844,6 +1844,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
                 str(workspace),
                 "--input",
                 str(path),
+                "--no-auto-review",
             ],
             cwd=tmp_path,
             text=True,
@@ -3632,7 +3633,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
         check=False,
     )
     assert submitted_initial.returncode == 0, submitted_initial.stderr
-    assert (workspace / "a1b.final.input.json").is_file()
+    assert (workspace / "a1b.final.input.json").is_file(), submitted_initial.stdout
     manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["stages"]["images"]["status"] == "complete"
     assert manifest["stages"]["image_review"]["status"] == "complete"
@@ -3805,8 +3806,64 @@ def test_submit_combined_analysis_ingests_images_before_a1(
     payload = json.loads(submitted.stdout)
     assert payload["kind"] == "combined"
     assert (workspace / "image-observations.json").is_file()
+    assert (workspace / "image-review.json").is_file()
     assert (workspace / "a1.input.json").is_file()
+    auto_review = json.loads(
+        (workspace / "image-review.json").read_text(encoding="utf-8")
+    )
+    assert auto_review["images"][0]["decision"] == "accept"
+    assert auto_review["images"][0]["decided_by"] == "system:image-auto-review"
+    assert (
+        auto_review["images"][0]["confirmed_transcript_zh"]
+        == "流程图显示待支付订单可以取消。"
+    )
     a1b_input = json.loads(
         (workspace / "a1b.input.json").read_text(encoding="utf-8")
     )
     assert a1b_input["rules"][0]["image_id"] == image["image_id"]
+    candidate_rule_id = a1b_input["rules"][0]["rule_id"]
+    initial_scan = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "组合分析初始扫描。",
+        "groups": [
+            {
+                "key": "order.status",
+                "dimension": "entity",
+                "rule_ids": [candidate_rule_id],
+                "relations_checked": [
+                    "mutual_exclusion",
+                    "redundancy",
+                    "gap",
+                    "mismatch",
+                ],
+                "conclusion": "clean",
+                "note": "单条图片候选。",
+            }
+        ],
+        "conflicts": [],
+        "questions": [],
+    }
+    initial_scan_path = tmp_path / "combined-initial-a1b.json"
+    initial_scan_path.write_text(
+        json.dumps(initial_scan, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted_initial = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "submit",
+            "--workspace",
+            str(workspace),
+            "--input",
+            str(initial_scan_path),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert submitted_initial.returncode == 0, submitted_initial.stderr
+    assert (workspace / "a1b.final.input.json").is_file()

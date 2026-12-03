@@ -19,15 +19,11 @@ python skills/requirement-to-rules-v2/scripts/a1_skill.py install \
 1. `start` 一次完成初始化和文档采集。
 2. `status` 查看下一阶段和 Prompt。
 3. `submit` 提交 A1、图片观察、A1b 或分块结果，默认自动识别类型。
-4. `review` 完成图片批量或逐图评审。
-5. `finish` 生成最终评审包。
+4. `finish` 生成最终评审包。
 
 ```bash
 python scripts/a1_skill.py start --project <project> --input <url-or-path>
 python scripts/a1_skill.py submit --workspace <workspace> --input combined.json
-python scripts/a1_skill.py review \
-  --workspace <workspace> --reviewer <name> --decision accept \
-  --policy rule-bearing-only
 python scripts/a1_skill.py finish --workspace <workspace>
 ```
 
@@ -42,7 +38,7 @@ python scripts/a1_skill.py finish --workspace <workspace>
 }
 ```
 
-`submit` 会先处理 `image_observations`，再处理 `a1`。
+`submit` 会先处理 `image_observations`，再处理 `a1`，并默认自动完成图片评审。
 
 标准阶段如下，高层命令会自动组合对应低层操作：
 
@@ -50,7 +46,7 @@ python scripts/a1_skill.py finish --workspace <workspace>
 2. 宿主 Agent 阅读 `prompt/a1.md`，写入 A1 JSON，再执行 `submit`。
 3. 有图片时，宿主 Agent 阅读图片并输出 `image-observations.json`，执行 `submit`。
 4. 图片阶段完成后会自动生成初始 `a1b.input.json`；宿主 Agent 扫描后执行 `submit`。
-5. 评审人可一次批量评审全部图片，不再需要手写 JSON：
+5. 默认无需人工评审图片。需要人工覆盖时可显式执行：
 
    ```bash
    python scripts/a1_skill.py review \
@@ -58,9 +54,9 @@ python scripts/a1_skill.py finish --workspace <workspace>
    ```
 
    `--decision` 支持 `accept`、`reject`、`defer`；仍可用 `--input` 提交逐图决定。
-   对大量无关图片，可增加 `--policy rule-bearing-only`：仅审核可能包含业务规则的图片，
+   使用 `--policy rule-bearing-only` 时只人工处理可能包含业务规则的图片，
    高置信、完整、无候选规则的 `contextual`/`decorative` 图片由系统记录为自动忽略。
-6. `review` 成功后会自动生成 `a1b.final.input.json`；宿主 Agent 扫描后执行
+6. 图片自动评审完成后，初始 A1b 扫描完成会自动生成 `a1b.final.input.json`；宿主 Agent 扫描后执行
    `submit --kind a1b --final`。
 7. `finish` 输出规则草稿和中文评审文件。
 

@@ -178,6 +178,16 @@ def _capture_handler(
     return code, payload
 
 
+def _auto_review_enabled(args: argparse.Namespace) -> bool:
+    return bool(
+        getattr(
+            args,
+            "auto_review",
+            not getattr(args, "no_auto_review", False),
+        )
+    )
+
+
 def _ignore_install(path: str, names: list[str]) -> set[str]:
     ignored = {
         "__pycache__",
@@ -572,6 +582,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         image_temp = workspace_path / ".combined-image-observations.json"
         a1_temp = workspace_path / ".combined-a1.json"
         image_result: dict[str, Any] = {"ingested": False, "skipped": True}
+        review_result: dict[str, Any] = {"reviewed": False, "skipped": True}
         a1_code = 2
         a1_result: dict[str, Any] = {}
         try:
@@ -582,6 +593,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
                     argparse.Namespace(
                         workspace=args.workspace,
                         input=str(image_temp),
+                        auto_review=not args.no_auto_review,
                     ),
                 )
                 if image_code != 0:
@@ -599,8 +611,14 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 argparse.Namespace(
                     workspace=args.workspace,
                     input=str(a1_temp),
+                    auto_review=not args.no_auto_review,
                 ),
             )
+            if a1_code == 0:
+                review_result = a1_result.get(
+                    "auto_review",
+                    review_result,
+                )
         finally:
             _remove_files(
                 workspace_path,
@@ -613,6 +631,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 "result": {
                     "images": image_result,
                     "a1": a1_result,
+                    "review": review_result,
                 },
             }
         )
@@ -633,12 +652,14 @@ def cmd_submit(args: argparse.Namespace) -> int:
             handler_args = argparse.Namespace(
                 workspace=args.workspace,
                 input=input_path,
+                auto_review=not args.no_auto_review,
             )
         elif kind == "images":
             handler = cmd_ingest_images
             handler_args = argparse.Namespace(
                 workspace=args.workspace,
                 input=input_path,
+                auto_review=not args.no_auto_review,
             )
         elif kind == "a1b":
             handler = cmd_ingest_a1b
@@ -967,6 +988,65 @@ def _auto_ignore_image(
             f"confidence {confidence:.2f}"
         ),
     )
+
+
+def _automatic_image_decision(
+    observation: dict[str, Any],
+) -> dict[str, Any]:
+    auto_ignore, reason = _auto_ignore_image(observation)
+    confidence = float(observation.get("confidence") or 0)
+    uncertainty = [
+        str(value)
+        for value in observation.get("uncertainty") or []
+        if str(value).strip()
+    ]
+    if auto_ignore:
+        return {
+            "decision": "ignore",
+            "confirmed_transcript_zh": "",
+            "decided_by": "system:image-triage",
+            "reason": reason,
+        }
+    if (
+        observation.get("complete")
+        and not uncertainty
+        and confidence >= AUTO_IGNORE_CONFIDENCE
+    ):
+        return {
+            "decision": "accept",
+            "confirmed_transcript_zh": str(
+                observation.get("observations_zh") or ""
+            ),
+            "decided_by": "system:image-auto-review",
+            "reason": (
+                "complete high-confidence image: "
+                f"relevance={observation.get('relevance')}, "
+                f"confidence={confidence:.2f}"
+            ),
+        }
+    reasons = [
+        reason
+        for reason in (
+            "" if observation.get("complete") else "observation is incomplete",
+            (
+                "observation has uncertainty"
+                if uncertainty
+                else ""
+            ),
+            (
+                "confidence is too low"
+                if confidence < AUTO_IGNORE_CONFIDENCE
+                else ""
+            ),
+        )
+        if reason
+    ]
+    return {
+        "decision": "defer",
+        "confirmed_transcript_zh": "",
+        "decided_by": "system:image-auto-review",
+        "reason": "；".join(reasons) or "automatic review could not decide",
+    }
 
 
 def _strip_frontmatter(text: str) -> str:
@@ -2536,11 +2616,38 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
         )
         a1b_input_prepared = True
     _save_manifest(manifest_path, manifest)
+    auto_review_result: dict[str, Any] = {
+        "reviewed": False,
+        "skipped": True,
+    }
+    if (
+        _auto_review_enabled(args)
+        and a1b_input_prepared
+        and (manifest.get("stages", {}).get("image_review") or {}).get("status")
+        != "complete"
+    ):
+        review_code, auto_review_result = _capture_handler(
+            cmd_review_images,
+            argparse.Namespace(
+                workspace=args.workspace,
+                input=None,
+                reviewer=None,
+                decision=None,
+                policy="auto",
+            ),
+        )
+        if review_code != 0:
+            auto_review_result = {
+                "reviewed": False,
+                "errors": auto_review_result,
+            }
+    _, manifest = _load_manifest(args.workspace)
     _print(
         {
             "ingested": True,
             "rules": len(normalized.get("rules") or []),
             "a1b_input_prepared": a1b_input_prepared,
+            "auto_review": auto_review_result,
             "next_stage": _next_stage(manifest),
         }
     )
@@ -2554,10 +2661,24 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
+    manual_review_present = False
+    manual_review_valid = False
     try:
         images = _load_json(workspace / "images.json")
         observations = _load_json(Path(args.input).expanduser())
         context = _load_json(workspace / "context.json")
+        review_path = workspace / "image-review.json"
+        if review_path.is_file():
+            existing_review = _load_json(review_path)
+            manual_review_present = (
+                existing_review.get("policy")
+                in {"manual", "rule-bearing-only"}
+            )
+            manual_review_valid = (
+                manual_review_present
+                and existing_review.get("observations_sha256")
+                == _sha_json(observations)
+            )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -2667,6 +2788,42 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
         )
         a1b_input_prepared = True
     _save_manifest(manifest_path, manifest)
+    auto_review_result: dict[str, Any] = {
+        "reviewed": False,
+        "skipped": True,
+    }
+    if _auto_review_enabled(args) and a1b_input_prepared:
+        if manual_review_valid:
+            _set_stage(manifest, "image_review", "complete")
+            auto_review_result = {
+                "reviewed": True,
+                "cached": True,
+                "policy": "manual",
+            }
+        elif manual_review_present:
+            auto_review_result = {
+                "reviewed": False,
+                "skipped": True,
+                "manual_review_required": True,
+                "reason": "existing manual review is stale",
+            }
+        else:
+            review_code, auto_review_result = _capture_handler(
+                cmd_review_images,
+                argparse.Namespace(
+                    workspace=args.workspace,
+                    input=None,
+                    reviewer=None,
+                    decision=None,
+                    policy="auto",
+                ),
+            )
+            if review_code != 0:
+                auto_review_result = {
+                    "reviewed": False,
+                    "errors": auto_review_result,
+                }
+    _, manifest = _load_manifest(args.workspace)
     incomplete = any(
         not item.get("complete") or bool(item.get("uncertainty"))
         for item in observed.values()
@@ -2677,6 +2834,7 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
             "images": len(observed),
             "incomplete": incomplete,
             "a1b_input_prepared": a1b_input_prepared,
+            "auto_review": auto_review_result,
             "next_stage": _next_stage(manifest),
         }
     )
@@ -2697,44 +2855,76 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         if args.input:
             review = _load_json(Path(args.input).expanduser())
         else:
+            policy = str(
+                args.policy
+                or ("manual" if args.decision else "auto")
+            )
             reviewer = str(args.reviewer or "").strip()
             decision = str(args.decision or "")
-            if not reviewer:
-                raise ValueError("--reviewer is required in batch review mode")
-            if decision not in {"accept", "reject", "defer"}:
-                raise ValueError(
-                    "--decision must be accept, reject, or defer"
-                )
             observation_by_id = {
                 str(item.get("image_id") or ""): item
                 for item in observations.get("images") or []
             }
-            review = {
-                "schema_version": 1,
-                "context_id": images.get("context_id"),
-                "reviewer": reviewer,
-                "policy": args.policy or "manual",
-                "images": [
-                    {
-                        "image_id": item.get("image_id"),
-                        "decision": decision,
-                        "confirmed_transcript_zh": (
-                            str(
-                                observation_by_id.get(
-                                    str(item.get("image_id") or ""),
-                                    {},
-                                ).get("observations_zh")
-                                or ""
-                            )
-                            if decision == "accept"
-                            else ""
-                        ),
-                        "notes": "",
-                    }
-                    for item in images.get("images") or []
-                ],
-            }
-            if args.policy == "rule-bearing-only":
+            if policy == "auto":
+                reviewer = reviewer or "system:image-auto-review"
+                review = {
+                    "schema_version": 1,
+                    "context_id": images.get("context_id"),
+                    "reviewer": reviewer,
+                    "policy": policy,
+                    "images": [],
+                }
+                for image in images.get("images") or []:
+                    observation = observation_by_id.get(
+                        str(image.get("image_id") or ""),
+                        {},
+                    )
+                    automatic = _automatic_image_decision(observation)
+                    review["images"].append(
+                        {
+                            "image_id": image.get("image_id"),
+                            "relevance": observation.get("relevance"),
+                            "confidence": observation.get("confidence"),
+                            "notes": "",
+                            **automatic,
+                        }
+                    )
+            else:
+                if not reviewer:
+                    raise ValueError(
+                        "--reviewer is required in batch review mode"
+                    )
+                if decision not in {"accept", "reject", "defer"}:
+                    raise ValueError(
+                        "--decision must be accept, reject, or defer"
+                    )
+                review = {
+                    "schema_version": 1,
+                    "context_id": images.get("context_id"),
+                    "reviewer": reviewer,
+                    "policy": policy,
+                    "images": [
+                        {
+                            "image_id": item.get("image_id"),
+                            "decision": decision,
+                            "confirmed_transcript_zh": (
+                                str(
+                                    observation_by_id.get(
+                                        str(item.get("image_id") or ""),
+                                        {},
+                                    ).get("observations_zh")
+                                    or ""
+                                )
+                                if decision == "accept"
+                                else ""
+                            ),
+                            "notes": "",
+                            "decided_by": "reviewer",
+                        }
+                        for item in images.get("images") or []
+                    ],
+                }
+            if policy == "rule-bearing-only":
                 for item in review["images"]:
                     observation = observation_by_id.get(
                         str(item["image_id"]),
@@ -2745,7 +2935,6 @@ def cmd_review_images(args: argparse.Namespace) -> int:
                         {
                             "relevance": observation.get("relevance"),
                             "confidence": observation.get("confidence"),
-                            "decided_by": "reviewer",
                         }
                     )
                     if auto_ignore:
@@ -2791,7 +2980,7 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         if decision == "ignore" and not (
             not args.input
             and
-            args.policy == "rule-bearing-only"
+            review.get("policy") in {"auto", "rule-bearing-only"}
             and item.get("decided_by") == "system:image-triage"
         ):
             errors.append(f"ignore is reserved for automated triage: {image_id}")
@@ -3270,7 +3459,11 @@ def cmd_ingest_a1b(args: argparse.Namespace) -> int:
     final_input_prepared = False
     if not args.final:
         images = _load_json(workspace / "images.json")
-        if not images.get("images"):
+        image_review_complete = (
+            (manifest.get("stages", {}).get("image_review") or {}).get("status")
+            == "complete"
+        )
+        if not images.get("images") or image_review_complete:
             context = _load_json(workspace / "context.json")
             final_payload, final_errors = _build_final_a1b_input(
                 workspace,
@@ -3746,6 +3939,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="mark A1b submission as the final scan",
     )
+    submit.add_argument(
+        "--no-auto-review",
+        action="store_true",
+        help="disable automatic image review after A1/images ingestion",
+    )
     submit.set_defaults(handler=cmd_submit)
 
     init = commands.add_parser("init")
@@ -3798,6 +3996,11 @@ def build_parser() -> argparse.ArgumentParser:
     ingest = commands.add_parser("ingest-a1")
     ingest.add_argument("--workspace", required=True, help="analysis workspace")
     ingest.add_argument("--input", required=True, help="A1 JSON file")
+    ingest.add_argument(
+        "--no-auto-review",
+        action="store_true",
+        help="disable automatic image review",
+    )
     ingest.set_defaults(handler=cmd_ingest_a1)
 
     ingest_images = commands.add_parser(
@@ -3805,6 +4008,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ingest_images.add_argument("--workspace", required=True, help="analysis workspace")
     ingest_images.add_argument("--input", required=True, help="image observations JSON")
+    ingest_images.add_argument(
+        "--no-auto-review",
+        action="store_true",
+        help="disable automatic image review",
+    )
     ingest_images.set_defaults(handler=cmd_ingest_images)
 
     prepare_a1b = commands.add_parser(
@@ -3835,8 +4043,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     review_images.add_argument(
         "--policy",
-        choices=("manual", "rule-bearing-only"),
-        help="rule-bearing-only auto-ignores confident non-rule images",
+        choices=("auto", "manual", "rule-bearing-only"),
+        help="auto reviews images; manual requires decisions",
     )
     review_images.set_defaults(handler=cmd_review_images)
 
@@ -3854,8 +4062,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     review.add_argument(
         "--policy",
-        choices=("manual", "rule-bearing-only"),
-        help="rule-bearing-only auto-ignores confident non-rule images",
+        choices=("auto", "manual", "rule-bearing-only"),
+        help="auto reviews images; manual requires decisions",
     )
     review.set_defaults(handler=cmd_review_images)
 
