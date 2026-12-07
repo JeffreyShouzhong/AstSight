@@ -1503,7 +1503,7 @@ def _automatic_image_decision(
         "decision": "defer",
         "confirmed_transcript_zh": "",
         "decided_by": "system:image-auto-review",
-        "reason": "；".join(reasons) or "automatic review could not decide",
+        "reason": "\uff1b".join(reasons) or "automatic review could not decide",
     }
 
 
@@ -1771,9 +1771,9 @@ def _prompt_markdown(
     combined_schema = _combined_schema(schema, image_schema)
     return (
         f"{instructions}\n\n"
-        "## 一次性组合输出（推荐）\n\n"
-        "宿主 Agent 可以同时分析正文和图片，只返回一个组合 JSON，"
-        "然后在提交时直接使用 `submit`。图片观察放在 `image_observations`，"
+        "## 一次性组合输出\uff08推荐\uff09\n\n"
+        "宿主 Agent 可以同时分析正文和图片\uff0c只返回一个组合 JSON\uff0c"
+        "然后在提交时直接使用 `submit`。图片观察放在 `image_observations`\uff0c"
         "正文规则放在 `rule_analysis`。\n\n"
         "```json\n"
         f"{json.dumps(combined_schema, ensure_ascii=False, indent=2)}\n"
@@ -1919,7 +1919,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             for item in image_entries
         ],
         "notes": [
-            "本 Skill 只生成需求业务规则；不解析或验证接口契约。"
+            "本 Skill 只生成需求业务规则\uff1b不解析或验证接口契约。"
         ],
     }
     schema = _rule_analysis_schema()
@@ -2009,7 +2009,15 @@ def _split_text_to_limit(text: str, limit: int) -> list[str]:
         return [text]
     pieces: list[str] = []
     remaining = text
-    separators = ("\n\n", "\n", "。", "；", "！", "？", " ")
+    separators = (
+        "\n\n",
+        "\n",
+        "\u3002",
+        "\uff1b",
+        "\uff01",
+        "\uff1f",
+        " ",
+    )
     while len(remaining) > limit:
         window = remaining[:limit]
         cut = 0
@@ -2153,7 +2161,7 @@ def cmd_plan_rule_analysis_chunks(args: argparse.Namespace) -> int:
             + "\n\n## 分块输入\n\n```json\n"
             + json.dumps(chunk_context, ensure_ascii=False, indent=2)
             + "\n```\n\n"
-            + '输出 rule-analysis JSON 时，顶层必须包含 "chunk_id": '
+            + '输出 rule-analysis JSON 时\uff0c顶层必须包含 "chunk_id": '
             + f"\"{chunk['chunk_id']}\"。\n",
         )
 
@@ -3313,6 +3321,7 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         images = _load_json(workspace / "images.json")
         observations = _load_json(workspace / "image-observations.json")
         context = _load_json(workspace / "context.json")
+        review: dict[str, Any]
         if args.input:
             review = _load_json(Path(args.input).expanduser())
         else:
@@ -3340,7 +3349,9 @@ def cmd_review_images(args: argparse.Namespace) -> int:
                         str(image.get("image_id") or ""),
                         {},
                     )
-                    automatic = _automatic_image_decision(observation)
+                    automatic: dict[str, Any] = _automatic_image_decision(
+                        observation
+                    )
                     review["images"].append(
                         {
                             "image_id": image.get("image_id"),
@@ -4065,7 +4076,7 @@ def _unresolved_image_reasons(image_evidence: dict[str, Any]) -> list[tuple[str,
             if str(value).strip()
         ]
         if uncertainty:
-            reasons.append("存在不确定性：" + "；".join(uncertainty))
+            reasons.append("存在不确定性\uff1a" + "\uff1b".join(uncertainty))
         if review.get("decision") == "defer":
             reasons.append("人工评审暂缓")
         elif not review.get("decision"):
@@ -4094,7 +4105,8 @@ def _render_review(
     if unresolved_images:
         lines.extend(["## 未决图片", ""])
         for image_id, reasons in unresolved_images:
-            lines.append(f"- {image_id}\uff1a{'；'.join(reasons)}")
+            reasons_text = "\uff1b".join(reasons)
+            lines.append(f"- {image_id}\uff1a{reasons_text}")
         lines.append("")
     auto_ignored_images = [
         (
@@ -4399,7 +4411,7 @@ def _collect_question_issues(
             {
                 "kind": "image",
                 "text": text,
-                "reason": "；".join(reasons),
+                "reason": "\uff1b".join(reasons),
                 "impact": "可能遗漏图片中的业务规则",
                 "source": source,
                 "related_rule_ids": [],
@@ -4461,9 +4473,9 @@ def _write_question_bundle(
     lines = [
         "# 需求问题清单",
         "",
-        f"- 需求版本：{payload['version_label'] or '未版本化'}",
-        f"- 问题数量：{len(issues)}",
-        f"- 阻塞问题：{sum(1 for item in issues if item['blocking'])}",
+        f"- 需求版本\uff1a{payload['version_label'] or '未版本化'}",
+        f"- 问题数量\uff1a{len(issues)}",
+        f"- 阻塞问题\uff1a{sum(1 for item in issues if item['blocking'])}",
         "",
         "| 编号 | 类别 | 问题 | 影响/原因 | 关联规则 | 来源 | 阻塞 |",
         "|---|---|---|---|---|---|---|",
@@ -4569,7 +4581,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     archive_reviewer = str(getattr(args, "reviewer", "") or "").strip()
     archive_note = str(
         getattr(args, "note", "")
-        or "确认问题后按现状归档，不修改需求文档。"
+        or "确认问题后按现状归档\uff0c不修改需求文档。"
     ).strip()
     _remove_files(workspace, ("rules.draft.json", "rules.draft.md"))
     try:
@@ -4709,9 +4721,9 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     if archive_record:
         review_text += (
             "\n## 归档决定\n\n"
-            f"- 归档人：{archive_reviewer}\n"
-            f"- 归档说明：{archive_note}\n"
-            f"- 未改版需求文档，保留未决问题 {len(archive_record['open_issues'])} 项\n"
+            f"- 归档人\uff1a{archive_reviewer}\n"
+            f"- 归档说明\uff1a{archive_note}\n"
+            f"- 未改版需求文档\uff0c保留未决问题 {len(archive_record['open_issues'])} 项\n"
         )
     _write_text(
         workspace / "rules.draft.md",
