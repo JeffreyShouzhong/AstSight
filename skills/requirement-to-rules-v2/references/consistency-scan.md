@@ -1,6 +1,6 @@
-# A1b 规则一致性扫描 · 提示词
+# 规则一致性扫描 · 提示词
 
-> 独立于 A1 的第二次调用。输入**只有规则列表，没有原文**。
+> 独立于规则抽取 的第二次调用。输入**只有规则列表，没有原文**。
 > 这不是省事，是设计：手里有原文时，模型会用原文把矛盾「解释掉」；
 > 只剩规则时，它唯一能做的就是让规则互相印证。
 
@@ -171,7 +171,7 @@
 | `groups[].dimension` | `field` / `entity` / `action` / `metric` |
 | `groups[].relations_checked` | 四类关系的英文名，**四个都要在** |
 | `groups[].conclusion` | `conflict` / `question` / `clean` |
-| `conflicts[].kind` | 与 A1 一致：`semantic` / `cross_section` / `value` / `enumeration_closed` / `unreachable` / `bidirectional` / `self_trigger` / `other` |
+| `conflicts[].kind` | 与规则抽取 一致：`semantic` / `cross_section` / `value` / `enumeration_closed` / `unreachable` / `bidirectional` / `self_trigger` / `other` |
 | `conflicts[].severity` | `loss` / `silent` / `rights` / `untestable` / `minor` |
 | `conflicts[].rule_ids` | 必须能对应到输入里的规则，至少两条（`unreachable` 例外，可一条） |
 | `questions[].related_rule_ids` | 阻塞哪些规则 |

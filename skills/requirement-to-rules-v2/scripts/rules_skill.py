@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable command entry for the requirement-to-rules-v2 Agent Skill."""
+"""Portable command entry for the requirement rule-analysis Skill."""
 
 from __future__ import annotations
 
@@ -21,19 +21,19 @@ from typing import Any
 
 SKILL_NAME = "requirement-to-rules-v2"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-WORKSPACE_ROOT = Path(".requirement-rules") / "a1"
+WORKSPACE_ROOT = Path(".requirement-rules") / "runs"
 STAGES = (
     "collect",
     "images",
-    "a1",
-    "a1b",
+    "rule_analysis",
+    "consistency",
     "image_review",
     "validate",
     "finalize",
 )
 ANALYSIS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
-MAX_A1_BYTES = 5 * 1024 * 1024
+MAX_RULE_ANALYSIS_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_RULES = 500
 AUTO_IGNORE_CONFIDENCE = 0.9
@@ -132,7 +132,7 @@ def _now() -> str:
 
 def _stable_analysis_id(source: str) -> str:
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
-    return f"a1-{digest}"
+    return f"rule_analysis-{digest}"
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -353,13 +353,13 @@ def _invalidate_downstream(
     _remove_files(
         workspace,
         (
-            "a1.input.json",
-            "a1.draft.json",
-            "a1.chunks.json",
-            "a1b.input.json",
-            "a1b.scan.json",
-            "a1b.final.input.json",
-            "a1b.final.scan.json",
+            "rule-analysis.input.json",
+            "rule-analysis.json",
+            "rule-analysis.chunks.json",
+            "consistency.input.json",
+            "consistency.scan.json",
+            "consistency.final.input.json",
+            "consistency.final.scan.json",
             "context.merged.json",
             "diagnostics.json",
             "evidence.json",
@@ -382,21 +382,21 @@ def _invalidate_rule_results(
     manifest: dict[str, Any],
     *,
     stages: tuple[str, ...],
-    remove_a1_evidence: bool = False,
-    keep_initial_a1b: bool = False,
+    remove_rule_analysis_evidence: bool = False,
+    keep_initial_consistency: bool = False,
 ) -> None:
     names = [
-        "a1b.final.input.json",
-        "a1b.final.scan.json",
+        "consistency.final.input.json",
+        "consistency.final.scan.json",
         "context.merged.json",
         "image-evidence.json",
         "rules.draft.json",
         "rules.draft.md",
     ]
-    if not keep_initial_a1b:
-        names.extend(("a1b.input.json", "a1b.scan.json"))
-    if remove_a1_evidence:
-        names.extend(("a1.draft.json", "evidence.json"))
+    if not keep_initial_consistency:
+        names.extend(("consistency.input.json", "consistency.scan.json"))
+    if remove_rule_analysis_evidence:
+        names.extend(("rule-analysis.json", "evidence.json"))
     _remove_files(workspace, tuple(names))
     manifest["package_status"] = "incomplete"
     for stage in stages:
@@ -410,8 +410,8 @@ def _status_payload(
     workspace_path = Path(workspace).expanduser().resolve()
     next_stage = _next_stage(manifest)
     prompts = {
-        "a1": "prompt/a1.md",
-        "a1b": "prompt/a1b.md",
+        "rule_analysis": "prompt/rule-analysis.md",
+        "consistency": "prompt/consistency.md",
     }
     actions = {
         "collect": ("Run `start` or `collect` to snapshot the source.", "collect"),
@@ -419,13 +419,13 @@ def _status_payload(
             "Read context.images and submit image observations.",
             "images",
         ),
-        "a1": ("Read the A1 prompt and submit the A1 JSON.", "a1"),
-        "a1b": ("Read the A1b prompt and submit the scan JSON.", "a1b"),
+        "rule_analysis": ("Read the rule-analysis prompt and submit the rule-analysis JSON.", "rule_analysis"),
+        "consistency": ("Read the consistency scan prompt and submit the scan JSON.", "consistency"),
         "image_review": (
             "Run `review` with a reviewer decision.",
             "review",
         ),
-        "validate": ("Run `finish` after the final A1b scan.", "finish"),
+        "validate": ("Run `finish` after the final consistency scan.", "finish"),
         "finalize": ("Run `finish` to render the review package.", "finish"),
     }
     action = None
@@ -512,7 +512,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def _detect_submission_kind(payload: dict[str, Any]) -> str:
-    if isinstance(payload.get("a1"), dict) and isinstance(
+    if isinstance(payload.get("rule_analysis"), dict) and isinstance(
         payload.get("image_observations"),
         dict,
     ):
@@ -527,9 +527,9 @@ def _detect_submission_kind(payload: dict[str, Any]) -> str:
             return "review"
         return "images"
     if "groups" in payload:
-        return "a1b"
+        return "consistency"
     if isinstance(payload.get("rules"), list):
-        return "a1"
+        return "rule_analysis"
     raise ValueError("cannot detect submission kind; pass --kind explicitly")
 
 
@@ -570,21 +570,21 @@ def cmd_submit(args: argparse.Namespace) -> int:
         if combined.get("context_id") != context.get("context_id"):
             print("combined context_id does not match workspace", file=sys.stderr)
             return 2
-        a1_payload = combined.get("a1")
+        rule_analysis_payload = combined.get("rule_analysis")
         image_payload = combined.get("image_observations")
-        if not isinstance(a1_payload, dict) or not isinstance(image_payload, dict):
+        if not isinstance(rule_analysis_payload, dict) or not isinstance(image_payload, dict):
             print(
-                "combined submission requires object a1 and image_observations",
+                "combined submission requires object rule_analysis and image_observations",
                 file=sys.stderr,
             )
             return 2
         workspace_path = Path(args.workspace).expanduser().resolve()
         image_temp = workspace_path / ".combined-image-observations.json"
-        a1_temp = workspace_path / ".combined-a1.json"
+        rule_analysis_temp = workspace_path / ".combined-rules.json"
         image_result: dict[str, Any] = {"ingested": False, "skipped": True}
         review_result: dict[str, Any] = {"reviewed": False, "skipped": True}
-        a1_code = 2
-        a1_result: dict[str, Any] = {}
+        rule_analysis_code = 2
+        rule_analysis_result: dict[str, Any] = {}
         try:
             if workspace_images.get("images"):
                 _write_json(image_temp, image_payload)
@@ -605,39 +605,39 @@ def cmd_submit(args: argparse.Namespace) -> int:
                         }
                     )
                     return image_code
-            _write_json(a1_temp, a1_payload)
-            a1_code, a1_result = _capture_handler(
-                cmd_ingest_a1,
+            _write_json(rule_analysis_temp, rule_analysis_payload)
+            rule_analysis_code, rule_analysis_result = _capture_handler(
+                cmd_ingest_rule_analysis,
                 argparse.Namespace(
                     workspace=args.workspace,
-                    input=str(a1_temp),
+                    input=str(rule_analysis_temp),
                     auto_review=not args.no_auto_review,
                 ),
             )
-            if a1_code == 0:
-                review_result = a1_result.get(
+            if rule_analysis_code == 0:
+                review_result = rule_analysis_result.get(
                     "auto_review",
                     review_result,
                 )
         finally:
             _remove_files(
                 workspace_path,
-                (".combined-image-observations.json", ".combined-a1.json"),
+                (".combined-image-observations.json", ".combined-rules.json"),
             )
         _print(
             {
-                "submitted": a1_code == 0,
+                "submitted": rule_analysis_code == 0,
                 "kind": "combined",
                 "result": {
                     "images": image_result,
-                    "a1": a1_result,
+                    "rule_analysis": rule_analysis_result,
                     "review": review_result,
                 },
             }
         )
-        return a1_code
+        return rule_analysis_code
     if kind == "chunks":
-        handler = cmd_merge_a1_chunks
+        handler = cmd_merge_rule_analysis_chunks
         handler_args = argparse.Namespace(
             workspace=args.workspace,
             input=[str(path) for path in paths],
@@ -647,8 +647,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
             print(f"{kind} submission requires exactly one input", file=sys.stderr)
             return 2
         input_path = str(paths[0])
-        if kind == "a1":
-            handler = cmd_ingest_a1
+        if kind == "rule_analysis":
+            handler = cmd_ingest_rule_analysis
             handler_args = argparse.Namespace(
                 workspace=args.workspace,
                 input=input_path,
@@ -661,8 +661,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 input=input_path,
                 auto_review=not args.no_auto_review,
             )
-        elif kind == "a1b":
-            handler = cmd_ingest_a1b
+        elif kind == "consistency":
+            handler = cmd_ingest_consistency
             handler_args = argparse.Namespace(
                 workspace=args.workspace,
                 input=input_path,
@@ -1099,7 +1099,7 @@ def _split_sections(text: str, doc: str) -> list[dict[str, Any]]:
     return sections
 
 
-def _a1_schema() -> dict[str, Any]:
+def _rule_analysis_schema() -> dict[str, Any]:
     return {
         "title": "RuleDraft",
         "type": "object",
@@ -1286,13 +1286,13 @@ def _combined_schema(
         "required": [
             "schema_version",
             "context_id",
-            "a1",
+            "rule_analysis",
             "image_observations",
         ],
         "properties": {
             "schema_version": {"type": "integer", "const": 1},
             "context_id": {"type": "string"},
-            "a1": rule_schema,
+            "rule_analysis": rule_schema,
             "image_observations": image_schema,
         },
     }
@@ -1303,8 +1303,8 @@ def _prompt_markdown(
     schema: dict[str, Any],
     image_schema: dict[str, Any],
 ) -> str:
-    reference = SKILL_ROOT / "references" / "a1.md"
-    adapter = SKILL_ROOT / "references" / "skill-a1-adapter.md"
+    reference = SKILL_ROOT / "references" / "rule-analysis.md"
+    adapter = SKILL_ROOT / "references" / "skill-rule-analysis-adapter.md"
     instructions = (
         reference.read_text(encoding="utf-8")
         + "\n\n"
@@ -1316,7 +1316,7 @@ def _prompt_markdown(
         "## 一次性组合输出（推荐）\n\n"
         "宿主 Agent 可以同时分析正文和图片，只返回一个组合 JSON，"
         "然后在提交时直接使用 `submit`。图片观察放在 `image_observations`，"
-        "正文规则放在 `a1`。\n\n"
+        "正文规则放在 `rule_analysis`。\n\n"
         "```json\n"
         f"{json.dumps(combined_schema, ensure_ascii=False, indent=2)}\n"
         "```\n\n"
@@ -1370,7 +1370,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     _invalidate_downstream(
         workspace,
         manifest,
-        stages=("images", "a1", "a1b", "image_review", "validate", "finalize"),
+        stages=("images", "rule_analysis", "consistency", "image_review", "validate", "finalize"),
     )
     try:
         text, final_url, content_type = _read_source(str(manifest.get("input") or ""))
@@ -1463,7 +1463,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             "本 Skill 只生成需求业务规则；不解析或验证接口契约。"
         ],
     }
-    schema = _a1_schema()
+    schema = _rule_analysis_schema()
     image_schema = _image_schema()
     metadata = {
         "input": manifest.get("input"),
@@ -1497,7 +1497,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         _combined_schema(schema, image_schema),
     )
     _write_text(
-        workspace / "prompt" / "a1.md",
+        workspace / "prompt" / "rule-analysis.md",
         _prompt_markdown(context, schema, image_schema),
     )
     manifest["context_id"] = context_id
@@ -1512,7 +1512,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             f"source/{raw_name}",
             "context.json",
             "images.json",
-            "prompt/a1.md",
+            "prompt/rule-analysis.md",
             "schema/rule-draft.schema.json",
             "schema/image-observations.schema.json",
             "schema/combined-analysis.schema.json",
@@ -1567,7 +1567,7 @@ def _split_text_to_limit(text: str, limit: int) -> list[str]:
     return pieces or [""]
 
 
-def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
+def cmd_plan_rule_analysis_chunks(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
@@ -1581,7 +1581,7 @@ def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
         return 2
 
     max_chars = max(50, int(args.max_chars))
-    plan_path = workspace / "a1.chunks.json"
+    plan_path = workspace / "rule-analysis.chunks.json"
     if plan_path.is_file() and not args.force:
         existing_plan = _load_json(plan_path)
         if existing_plan.get("max_chars") == max_chars:
@@ -1594,12 +1594,12 @@ def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
                 }
             )
             return 0
-    _remove_files(workspace, ("a1.chunks.json",))
+    _remove_files(workspace, ("rule-analysis.chunks.json",))
     _invalidate_rule_results(
         workspace,
         manifest,
-        stages=("a1", "a1b", "image_review", "validate", "finalize"),
-        remove_a1_evidence=True,
+        stages=("rule_analysis", "consistency", "image_review", "validate", "finalize"),
+        remove_rule_analysis_evidence=True,
     )
     units: list[dict[str, Any]] = []
     documents = context.get("documents") or []
@@ -1685,14 +1685,14 @@ def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
             "images": context.get("images") or [],
             "warnings": context.get("warnings") or [],
         }
-        reference = (SKILL_ROOT / "references" / "a1.md").read_text(encoding="utf-8")
+        reference = (SKILL_ROOT / "references" / "rule-analysis.md").read_text(encoding="utf-8")
         _write_text(
             workspace / "prompt" / "chunks" / f"{chunk['chunk_id']}.md",
             reference
             + "\n\n## 分块输入\n\n```json\n"
             + json.dumps(chunk_context, ensure_ascii=False, indent=2)
             + "\n```\n\n"
-            + "输出 A1 JSON 时，顶层必须包含 \"chunk_id\": "
+            + "输出 rule-analysis JSON 时，顶层必须包含 \"chunk_id\": "
             + f"\"{chunk['chunk_id']}\"。\n",
         )
 
@@ -1705,12 +1705,12 @@ def cmd_plan_a1_chunks(args: argparse.Namespace) -> int:
         ),
         "chunks": chunks,
     }
-    _write_json(workspace / "a1.chunks.json", plan)
+    _write_json(workspace / "rule-analysis.chunks.json", plan)
     _record_stage_artifacts(
         manifest,
-        "a1",
+        "rule_analysis",
         workspace,
-        ("a1.chunks.json", "prompt/chunks/*.md"),
+        ("rule-analysis.chunks.json", "prompt/chunks/*.md"),
     )
     manifest["chunks"] = {
         "planned": len(chunks),
@@ -1829,7 +1829,7 @@ def _merge_chunk_drafts(
     return merged, errors
 
 
-def cmd_merge_a1_chunks(args: argparse.Namespace) -> int:
+def cmd_merge_rule_analysis_chunks(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
@@ -1838,7 +1838,7 @@ def cmd_merge_a1_chunks(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).expanduser().resolve()
     try:
         context = _load_json(workspace / "context.json")
-        chunk_plan = _load_json(workspace / "a1.chunks.json")
+        chunk_plan = _load_json(workspace / "rule-analysis.chunks.json")
         drafts = [_load_json(Path(path).expanduser()) for path in args.input]
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
@@ -1853,21 +1853,21 @@ def cmd_merge_a1_chunks(args: argparse.Namespace) -> int:
         context,
         planned_chunk_ids,
     )
-    normalized, evidence, normalize_errors, warnings = _normalize_a1(merged, context)
+    normalized, evidence, normalize_errors, warnings = _normalize_rule_analysis(merged, context)
     errors.extend(normalize_errors)
     if errors:
         _invalidate_rule_results(
             workspace,
             manifest,
-            stages=("a1b", "validate", "finalize"),
-            remove_a1_evidence=True,
+            stages=("consistency", "validate", "finalize"),
+            remove_rule_analysis_evidence=True,
         )
-        _set_stage(manifest, "a1", "failed")
+        _set_stage(manifest, "rule_analysis", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"merged": False, "errors": errors})
         return 2
-    _write_json(workspace / "a1.input.json", merged)
-    _write_json(workspace / "a1.draft.json", normalized)
+    _write_json(workspace / "rule-analysis.input.json", merged)
+    _write_json(workspace / "rule-analysis.json", normalized)
     _write_json(workspace / "evidence.json", evidence)
     _write_json(
         workspace / "diagnostics.json",
@@ -1875,17 +1875,17 @@ def cmd_merge_a1_chunks(args: argparse.Namespace) -> int:
             "valid": True,
             "errors": [],
             "warnings": warnings,
-            "stage": "a1-chunks",
+            "stage": "rule_analysis-chunks",
         },
     )
     _record_stage_artifacts(
         manifest,
-        "a1",
+        "rule_analysis",
         workspace,
         (
-            "a1.chunks.json",
-            "a1.input.json",
-            "a1.draft.json",
+            "rule-analysis.chunks.json",
+            "rule-analysis.input.json",
+            "rule-analysis.json",
             "evidence.json",
             "diagnostics.json",
             "prompt/chunks/*.md",
@@ -1898,9 +1898,9 @@ def cmd_merge_a1_chunks(args: argparse.Namespace) -> int:
     _invalidate_rule_results(
         workspace,
         manifest,
-        stages=("a1b", "validate", "finalize"),
+        stages=("consistency", "validate", "finalize"),
     )
-    _set_stage(manifest, "a1", "complete")
+    _set_stage(manifest, "rule_analysis", "complete")
     _save_manifest(manifest_path, manifest)
     _print(
         {
@@ -2416,7 +2416,7 @@ def _framework_conflicts(
     return conflicts
 
 
-def _normalize_a1(
+def _normalize_rule_analysis(
     draft: dict[str, Any],
     context: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], list[str], list[str]]:
@@ -2536,7 +2536,7 @@ def _normalize_a1(
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    if path.stat().st_size > MAX_A1_BYTES:
+    if path.stat().st_size > MAX_RULE_ANALYSIS_BYTES:
         raise ValueError(f"JSON file is too large: {path}")
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict):
@@ -2544,7 +2544,7 @@ def _load_json(path: Path) -> dict[str, Any]:
     return payload
 
 
-def cmd_ingest_a1(args: argparse.Namespace) -> int:
+def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
@@ -2553,7 +2553,7 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).expanduser().resolve()
     _remove_files(
         workspace,
-        ("a1.draft.json", "evidence.json", "rules.draft.json", "rules.draft.md"),
+        ("rule-analysis.json", "evidence.json", "rules.draft.json", "rules.draft.md"),
     )
     try:
         context = _load_json(workspace / "context.json")
@@ -2562,38 +2562,38 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
-    normalized, evidence, errors, warnings = _normalize_a1(draft, context)
-    _write_json(workspace / "a1.input.json", draft)
+    normalized, evidence, errors, warnings = _normalize_rule_analysis(draft, context)
+    _write_json(workspace / "rule-analysis.input.json", draft)
     _write_json(
         workspace / "diagnostics.json",
         {
             "valid": not errors,
             "errors": errors,
             "warnings": warnings,
-            "stage": "a1",
+            "stage": "rule_analysis",
         },
     )
     if errors:
         _invalidate_rule_results(
             workspace,
             manifest,
-            stages=("a1b", "validate", "finalize"),
-            remove_a1_evidence=True,
+            stages=("consistency", "validate", "finalize"),
+            remove_rule_analysis_evidence=True,
         )
-        _set_stage(manifest, "a1", "failed")
+        _set_stage(manifest, "rule_analysis", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"ingested": False, "errors": errors})
         return 2
 
-    _write_json(workspace / "a1.draft.json", normalized)
+    _write_json(workspace / "rule-analysis.json", normalized)
     _write_json(workspace / "evidence.json", evidence)
     _record_stage_artifacts(
         manifest,
-        "a1",
+        "rule_analysis",
         workspace,
         (
-            "a1.input.json",
-            "a1.draft.json",
+            "rule-analysis.input.json",
+            "rule-analysis.json",
             "evidence.json",
             "diagnostics.json",
         ),
@@ -2601,20 +2601,20 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
     _invalidate_rule_results(
         workspace,
         manifest,
-        stages=("a1b", "validate", "finalize"),
+        stages=("consistency", "validate", "finalize"),
     )
-    _set_stage(manifest, "a1", "complete")
-    a1b_input_prepared = False
+    _set_stage(manifest, "rule_analysis", "complete")
+    consistency_input_prepared = False
     if (
         (manifest.get("stages", {}).get("images") or {}).get("status")
         == "complete"
     ):
-        _write_a1b_input(
+        _write_consistency_input(
             workspace,
-            "a1b.input.json",
-            _build_initial_a1b_input(workspace, context),
+            "consistency.input.json",
+            _build_initial_consistency_input(workspace, context),
         )
-        a1b_input_prepared = True
+        consistency_input_prepared = True
     _save_manifest(manifest_path, manifest)
     auto_review_result: dict[str, Any] = {
         "reviewed": False,
@@ -2622,7 +2622,7 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
     }
     if (
         _auto_review_enabled(args)
-        and a1b_input_prepared
+        and consistency_input_prepared
         and (manifest.get("stages", {}).get("image_review") or {}).get("status")
         != "complete"
     ):
@@ -2646,7 +2646,7 @@ def cmd_ingest_a1(args: argparse.Namespace) -> int:
         {
             "ingested": True,
             "rules": len(normalized.get("rules") or []),
-            "a1b_input_prepared": a1b_input_prepared,
+            "consistency_input_prepared": consistency_input_prepared,
             "auto_review": auto_review_result,
             "next_stage": _next_stage(manifest),
         }
@@ -2736,7 +2736,7 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
         _invalidate_rule_results(
             workspace,
             manifest,
-            stages=("image_review", "a1b", "validate", "finalize"),
+            stages=("image_review", "consistency", "validate", "finalize"),
         )
         _set_stage(manifest, "images", "failed")
         _save_manifest(manifest_path, manifest)
@@ -2773,26 +2773,26 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
     _invalidate_rule_results(
         workspace,
         manifest,
-        stages=("image_review", "a1b", "validate", "finalize"),
+        stages=("image_review", "consistency", "validate", "finalize"),
     )
     _set_stage(manifest, "images", "complete")
-    a1b_input_prepared = False
+    consistency_input_prepared = False
     if (
-        (manifest.get("stages", {}).get("a1") or {}).get("status")
+        (manifest.get("stages", {}).get("rule_analysis") or {}).get("status")
         == "complete"
     ):
-        _write_a1b_input(
+        _write_consistency_input(
             workspace,
-            "a1b.input.json",
-            _build_initial_a1b_input(workspace, context),
+            "consistency.input.json",
+            _build_initial_consistency_input(workspace, context),
         )
-        a1b_input_prepared = True
+        consistency_input_prepared = True
     _save_manifest(manifest_path, manifest)
     auto_review_result: dict[str, Any] = {
         "reviewed": False,
         "skipped": True,
     }
-    if _auto_review_enabled(args) and a1b_input_prepared:
+    if _auto_review_enabled(args) and consistency_input_prepared:
         if manual_review_valid:
             _set_stage(manifest, "image_review", "complete")
             auto_review_result = {
@@ -2833,7 +2833,7 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
             "ingested": True,
             "images": len(observed),
             "incomplete": incomplete,
-            "a1b_input_prepared": a1b_input_prepared,
+            "consistency_input_prepared": consistency_input_prepared,
             "auto_review": auto_review_result,
             "next_stage": _next_stage(manifest),
         }
@@ -3007,8 +3007,8 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         _invalidate_rule_results(
             workspace,
             manifest,
-            stages=("a1b", "validate", "finalize"),
-            keep_initial_a1b=True,
+            stages=("consistency", "validate", "finalize"),
+            keep_initial_consistency=True,
         )
         _set_stage(manifest, "image_review", "failed")
         _save_manifest(manifest_path, manifest)
@@ -3034,18 +3034,18 @@ def cmd_review_images(args: argparse.Namespace) -> int:
     _invalidate_rule_results(
         workspace,
         manifest,
-        stages=("a1b", "validate", "finalize"),
-        keep_initial_a1b=True,
+        stages=("consistency", "validate", "finalize"),
+        keep_initial_consistency=True,
     )
-    final_payload, final_prepare_errors = _build_final_a1b_input(
+    final_payload, final_prepare_errors = _build_final_consistency_input(
         workspace,
         context,
     )
-    a1b_input_prepared = not final_prepare_errors
-    if a1b_input_prepared:
-        _write_a1b_input(
+    consistency_input_prepared = not final_prepare_errors
+    if consistency_input_prepared:
+        _write_consistency_input(
             workspace,
-            "a1b.final.input.json",
+            "consistency.final.input.json",
             final_payload,
         )
     _set_stage(manifest, "image_review", "complete")
@@ -3057,8 +3057,8 @@ def cmd_review_images(args: argparse.Namespace) -> int:
             "incomplete": any(
                 item["decision"] == "defer" for item in decisions.values()
             ),
-            "a1b_input_prepared": a1b_input_prepared,
-            "a1b_prepare_errors": final_prepare_errors,
+            "consistency_input_prepared": consistency_input_prepared,
+            "consistency_prepare_errors": final_prepare_errors,
             "auto_ignored": sum(
                 item["decision"] == "ignore"
                 for item in decisions.values()
@@ -3068,7 +3068,7 @@ def cmd_review_images(args: argparse.Namespace) -> int:
     return 0
 
 
-def _a1b_input_hash(payload: dict[str, Any]) -> str:
+def _consistency_input_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(
             payload,
@@ -3079,7 +3079,7 @@ def _a1b_input_hash(payload: dict[str, Any]) -> str:
     ).hexdigest()
 
 
-def _a1b_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, Any]:
+def _consistency_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, Any]:
     source_value = rule.get("source")
     source: dict[str, Any] = source_value if isinstance(source_value, dict) else {}
     relations = [
@@ -3106,16 +3106,16 @@ def _a1b_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, Any]:
     return item
 
 
-def _build_initial_a1b_input(
+def _build_initial_consistency_input(
     workspace: Path,
     context: dict[str, Any],
 ) -> dict[str, Any]:
-    draft_path = workspace / "a1.draft.json"
+    draft_path = workspace / "rule-analysis.json"
     if not draft_path.is_file():
-        draft_path = workspace / "a1.input.json"
+        draft_path = workspace / "rule-analysis.input.json"
     draft = _load_json(draft_path)
     rules = [
-        _a1b_rule(rule)
+        _consistency_rule(rule)
         for rule in draft.get("rules") or []
         if isinstance(rule, dict)
     ]
@@ -3127,7 +3127,7 @@ def _build_initial_a1b_input(
             for index, candidate in enumerate(image.get("candidate_rules") or [], start=1):
                 if not isinstance(candidate, dict):
                     continue
-                item = _a1b_rule(candidate, image_id=image_id)
+                item = _consistency_rule(candidate, image_id=image_id)
                 item["rule_id"] = f"{image_id}-C{index:02d}"
                 item["source_section"] = f"图片 {image_id}"
                 rules.append(item)
@@ -3142,16 +3142,16 @@ def _build_initial_a1b_input(
     }
 
 
-def _changed_a1b_rule_ids(
+def _changed_consistency_rule_ids(
     workspace: Path,
     rules: list[dict[str, Any]],
 ) -> list[str]:
-    initial_input = _load_json(workspace / "a1b.input.json")
+    initial_input = _load_json(workspace / "consistency.input.json")
     initial_signatures = {
-        _a1b_input_hash(
+        _consistency_input_hash(
             {
                 key: value
-                for key, value in _a1b_rule(rule).items()
+                for key, value in _consistency_rule(rule).items()
                 if key != "rule_id"
             }
         )
@@ -3161,7 +3161,7 @@ def _changed_a1b_rule_ids(
     return [
         str(rule.get("rule_id") or "")
         for rule in rules
-        if _a1b_input_hash(
+        if _consistency_input_hash(
             {
                 key: value
                 for key, value in rule.items()
@@ -3172,33 +3172,33 @@ def _changed_a1b_rule_ids(
     ]
 
 
-def _build_final_a1b_input(
+def _build_final_consistency_input(
     workspace: Path,
     context: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str]]:
-    initial_input_path = workspace / "a1b.input.json"
-    initial_scan_path = workspace / "a1b.scan.json"
+    initial_input_path = workspace / "consistency.input.json"
+    initial_scan_path = workspace / "consistency.scan.json"
     if not initial_input_path.is_file() or not initial_scan_path.is_file():
         return (
             {},
-            ["initial A1b scan is required before preparing the final scan"],
+            ["initial consistency scan is required before preparing the final scan"],
         )
     initial_input = _load_json(initial_input_path)
     initial_scan = _load_json(initial_scan_path)
     if initial_input.get("input_sha256") != initial_scan.get("input_sha256"):
         return (
             {},
-            ["initial A1b scan is stale for its prepared input"],
+            ["initial consistency scan is stale for its prepared input"],
         )
-    draft = _load_json(workspace / "a1.input.json")
+    draft = _load_json(workspace / "rule-analysis.input.json")
     merged, merged_context, _, errors = _merge_image_candidates(
         draft,
         context,
         workspace,
     )
-    normalized, _, normalize_errors, _ = _normalize_a1(merged, merged_context)
-    rules = [_a1b_rule(rule) for rule in normalized.get("rules") or []]
-    changed_rule_ids = _changed_a1b_rule_ids(workspace, rules)
+    normalized, _, normalize_errors, _ = _normalize_rule_analysis(merged, merged_context)
+    rules = [_consistency_rule(rule) for rule in normalized.get("rules") or []]
+    changed_rule_ids = _changed_consistency_rule_ids(workspace, rules)
     return (
         {
             "schema_version": 1,
@@ -3213,17 +3213,17 @@ def _build_final_a1b_input(
     )
 
 
-def _write_a1b_input(
+def _write_consistency_input(
     workspace: Path,
     output_name: str,
     payload: dict[str, Any],
 ) -> None:
-    payload["input_sha256"] = _a1b_input_hash(
+    payload["input_sha256"] = _consistency_input_hash(
         {key: value for key, value in payload.items() if key != "input_sha256"}
     )
     _write_json(workspace / output_name, payload)
-    reference = SKILL_ROOT / "references" / "a1b.md"
-    adapter = SKILL_ROOT / "references" / "skill-a1b-adapter.md"
+    reference = SKILL_ROOT / "references" / "consistency-scan.md"
+    adapter = SKILL_ROOT / "references" / "skill-consistency-adapter.md"
     prompt = (
         reference.read_text(encoding="utf-8")
         + "\n\n"
@@ -3232,10 +3232,10 @@ def _write_a1b_input(
         + json.dumps(payload, ensure_ascii=False, indent=2)
         + "\n```\n"
     )
-    _write_text(workspace / "prompt" / "a1b.md", prompt)
+    _write_text(workspace / "prompt" / "consistency.md", prompt)
 
 
-def cmd_prepare_a1b(args: argparse.Namespace) -> int:
+def cmd_prepare_consistency(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
@@ -3245,20 +3245,20 @@ def cmd_prepare_a1b(args: argparse.Namespace) -> int:
     if args.final:
         _remove_files(
             workspace,
-            ("a1b.final.input.json", "a1b.final.scan.json"),
+            ("consistency.final.input.json", "consistency.final.scan.json"),
         )
     else:
         _remove_files(
             workspace,
             (
-                "a1b.input.json",
-                "a1b.scan.json",
-                "a1b.final.input.json",
-                "a1b.final.scan.json",
+                "consistency.input.json",
+                "consistency.scan.json",
+                "consistency.final.input.json",
+                "consistency.final.scan.json",
             ),
         )
     manifest["package_status"] = "incomplete"
-    _set_stage(manifest, "a1b", "pending")
+    _set_stage(manifest, "consistency", "pending")
     _set_stage(manifest, "validate", "pending")
     _set_stage(manifest, "finalize", "pending")
     _save_manifest(manifest_path, manifest)
@@ -3268,18 +3268,18 @@ def cmd_prepare_a1b(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     if args.final:
-        payload, errors = _build_final_a1b_input(workspace, context)
-        output_name = "a1b.final.input.json"
+        payload, errors = _build_final_consistency_input(workspace, context)
+        output_name = "consistency.final.input.json"
     else:
-        payload = _build_initial_a1b_input(workspace, context)
+        payload = _build_initial_consistency_input(workspace, context)
         errors = []
-        output_name = "a1b.input.json"
+        output_name = "consistency.input.json"
     if errors:
-        _set_stage(manifest, "a1b", "failed")
+        _set_stage(manifest, "consistency", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"prepared": False, "errors": errors})
         return 2
-    _write_a1b_input(workspace, output_name, payload)
+    _write_consistency_input(workspace, output_name, payload)
     _print(
         {
             "prepared": True,
@@ -3291,7 +3291,7 @@ def cmd_prepare_a1b(args: argparse.Namespace) -> int:
     return 0
 
 
-def _validate_a1b(
+def _validate_consistency(
     payload: dict[str, Any],
     source: dict[str, Any],
 ) -> list[str]:
@@ -3299,7 +3299,7 @@ def _validate_a1b(
     if payload.get("schema_version") != 1:
         errors.append("schema_version must be 1")
     if payload.get("context_id") != source.get("context_id"):
-        errors.append("A1b context_id does not match input")
+        errors.append("consistency scan context_id does not match input")
     for key in ("groups", "conflicts", "questions"):
         if not isinstance(payload.get(key), list):
             errors.append(f"{key} must be an array")
@@ -3409,53 +3409,53 @@ def _validate_a1b(
     return errors
 
 
-def cmd_ingest_a1b(args: argparse.Namespace) -> int:
+def cmd_ingest_consistency(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
-    input_name = "a1b.final.input.json" if args.final else "a1b.input.json"
+    input_name = "consistency.final.input.json" if args.final else "consistency.input.json"
     try:
         source = _load_json(workspace / input_name)
         payload = _load_json(Path(args.input).expanduser())
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    errors = _validate_a1b(payload, source)
+    errors = _validate_consistency(payload, source)
     if errors:
         _remove_files(
             workspace,
             (
                 "rules.draft.json",
                 "rules.draft.md",
-                "a1b.scan.json"
+                "consistency.scan.json"
                 if not args.final
-                else "a1b.final.scan.json",
+                else "consistency.final.scan.json",
             ),
         )
         manifest["package_status"] = "incomplete"
         _set_stage(manifest, "validate", "pending")
         _set_stage(manifest, "finalize", "pending")
-        _set_stage(manifest, "a1b", "failed")
+        _set_stage(manifest, "consistency", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"ingested": False, "errors": errors})
         return 2
     payload["input_sha256"] = str(source.get("input_sha256") or "")
-    output_name = "a1b.final.scan.json" if args.final else "a1b.scan.json"
+    output_name = "consistency.final.scan.json" if args.final else "consistency.scan.json"
     _write_json(workspace / output_name, payload)
     _record_stage_artifacts(
         manifest,
-        "a1b",
+        "consistency",
         workspace,
-        (input_name, output_name, "prompt/a1b.md"),
+        (input_name, output_name, "prompt/consistency.md"),
     )
     _remove_files(workspace, ("rules.draft.json", "rules.draft.md"))
     manifest["package_status"] = "incomplete"
     _set_stage(manifest, "validate", "pending")
     _set_stage(manifest, "finalize", "pending")
-    _set_stage(manifest, "a1b", "complete")
+    _set_stage(manifest, "consistency", "complete")
     final_input_prepared = False
     if not args.final:
         images = _load_json(workspace / "images.json")
@@ -3465,17 +3465,17 @@ def cmd_ingest_a1b(args: argparse.Namespace) -> int:
         )
         if not images.get("images") or image_review_complete:
             context = _load_json(workspace / "context.json")
-            final_payload, final_errors = _build_final_a1b_input(
+            final_payload, final_errors = _build_final_consistency_input(
                 workspace,
                 context,
             )
             if not final_errors:
-                _write_a1b_input(
+                _write_consistency_input(
                     workspace,
-                    "a1b.final.input.json",
+                    "consistency.final.input.json",
                     final_payload,
                 )
-                _set_stage(manifest, "a1b", "pending")
+                _set_stage(manifest, "consistency", "pending")
                 final_input_prepared = True
     _save_manifest(manifest_path, manifest)
     _print(
@@ -3616,7 +3616,7 @@ def _render_review(
     image_evidence: dict[str, Any],
 ) -> str:
     lines = [
-        "# A1 规则草稿评审",
+        "# rule-analysis 规则草稿评审",
         "",
         f"状态\uff1a{status}",
         "",
@@ -3656,17 +3656,17 @@ def _render_review(
         "",
         ]
     )
-    a1b = evidence.get("a1b") or {}
-    if a1b:
+    consistency = evidence.get("consistency") or {}
+    if consistency:
         lines.extend(
             [
-                "## A1b 一致性扫描",
+                "## 一致性扫描",
                 "",
-                str(a1b.get("summary") or "无摘要"),
+                str(consistency.get("summary") or "无摘要"),
                 "",
             ]
         )
-        for conflict in a1b.get("conflicts") or []:
+        for conflict in consistency.get("conflicts") or []:
             lines.append(
                 "- "
                 + str(conflict.get("topic") or "未命名冲突")
@@ -3674,13 +3674,13 @@ def _render_review(
                 + f"/{conflict.get('severity') or ''}\uff09"
                 + f"\uff1a{conflict.get('reason') or ''}"
             )
-        for question in a1b.get("questions") or []:
+        for question in consistency.get("questions") or []:
             lines.append(
                 "- "
                 + str(question.get("text") or "未命名问题")
                 + f"\uff1a{question.get('impact') or question.get('reason') or ''}"
             )
-        if not a1b.get("conflicts") and not a1b.get("questions"):
+        if not consistency.get("conflicts") and not consistency.get("questions"):
             lines.append("无冲突或待确认问题。")
         lines.append("")
     lines.extend(["## 规则", ""])
@@ -3738,7 +3738,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     _remove_files(workspace, ("rules.draft.json", "rules.draft.md"))
     try:
         context = _load_json(workspace / "context.json")
-        draft = _load_json(workspace / "a1.input.json")
+        draft = _load_json(workspace / "rule-analysis.input.json")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         manifest["package_status"] = "incomplete"
         _set_stage(manifest, "validate", "failed")
@@ -3750,7 +3750,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     merged_draft, merged_context, image_evidence, image_errors = (
         _merge_image_candidates(draft, context, workspace)
     )
-    normalized, evidence, errors, warnings = _normalize_a1(
+    normalized, evidence, errors, warnings = _normalize_rule_analysis(
         merged_draft,
         merged_context,
     )
@@ -3766,45 +3766,45 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         image_id = str((item.get("image") or {}).get("image_id") or "")
         item["derived_rule_ids"] = evidence_by_image.get(image_id, [])
     image_incomplete = bool(_unresolved_image_reasons(image_evidence))
-    current_rules = [_a1b_rule(rule) for rule in normalized.get("rules") or []]
+    current_rules = [_consistency_rule(rule) for rule in normalized.get("rules") or []]
     try:
-        initial_a1b_input = _load_json(workspace / "a1b.input.json")
-        initial_a1b_scan = _load_json(workspace / "a1b.scan.json")
+        initial_consistency_input = _load_json(workspace / "consistency.input.json")
+        initial_consistency_scan = _load_json(workspace / "consistency.scan.json")
     except (OSError, ValueError, json.JSONDecodeError):
-        initial_a1b_input = {}
-        initial_a1b_scan = {}
-        errors.append("initial A1b scan is required before finalize")
+        initial_consistency_input = {}
+        initial_consistency_scan = {}
+        errors.append("initial consistency scan is required before finalize")
     if (
-        initial_a1b_input
-        and initial_a1b_input.get("input_sha256")
-        != initial_a1b_scan.get("input_sha256")
+        initial_consistency_input
+        and initial_consistency_input.get("input_sha256")
+        != initial_consistency_scan.get("input_sha256")
     ):
-        errors.append("initial A1b scan is stale for its prepared input")
-    current_a1b = {
+        errors.append("initial consistency scan is stale for its prepared input")
+    current_consistency = {
         "schema_version": 1,
         "context_id": str(context.get("context_id") or ""),
         "mode": "final",
         "changed_rule_ids": (
-            _changed_a1b_rule_ids(workspace, current_rules)
-            if initial_a1b_input
+            _changed_consistency_rule_ids(workspace, current_rules)
+            if initial_consistency_input
             else []
         ),
         "rules": current_rules,
         "questions": normalized.get("questions") or [],
         "gaps": normalized.get("gaps") or [],
     }
-    current_a1b_hash = _a1b_input_hash(current_a1b)
+    current_consistency_hash = _consistency_input_hash(current_consistency)
     try:
-        prepared_a1b = _load_json(workspace / "a1b.final.input.json")
-        a1b_scan = _load_json(workspace / "a1b.final.scan.json")
+        prepared_consistency = _load_json(workspace / "consistency.final.input.json")
+        consistency_scan = _load_json(workspace / "consistency.final.scan.json")
     except (OSError, ValueError, json.JSONDecodeError):
-        prepared_a1b = {}
-        a1b_scan = {}
-        errors.append("final A1b scan is required before finalize")
-    if prepared_a1b and prepared_a1b.get("input_sha256") != current_a1b_hash:
-        errors.append("final A1b scan is stale for the current rule set")
-    if a1b_scan and a1b_scan.get("input_sha256") != current_a1b_hash:
-        errors.append("final A1b scan hash does not match the current rule set")
+        prepared_consistency = {}
+        consistency_scan = {}
+        errors.append("final consistency scan is required before finalize")
+    if prepared_consistency and prepared_consistency.get("input_sha256") != current_consistency_hash:
+        errors.append("final consistency scan is stale for the current rule set")
+    if consistency_scan and consistency_scan.get("input_sha256") != current_consistency_hash:
+        errors.append("final consistency scan hash does not match the current rule set")
     diagnostics = {
         "valid": not errors,
         "errors": errors,
@@ -3825,7 +3825,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         return 2
 
     _write_json(workspace / "rules.draft.json", normalized)
-    evidence["a1b"] = a1b_scan
+    evidence["consistency"] = consistency_scan
     _write_json(workspace / "evidence.json", evidence)
     package_status = "incomplete" if image_incomplete else "complete"
     _write_text(
@@ -3872,7 +3872,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="a1_skill",
+        prog="rules_skill",
         description="Portable requirement rule-analysis Skill",
     )
     commands = parser.add_subparsers(
@@ -3911,7 +3911,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     submit = commands.add_parser(
         "submit",
-        help="submit an A1, images, A1b, chunk, or review JSON",
+        help="submit rule-analysis, images, consistency scan, chunk, or review JSON",
     )
     submit.add_argument("--workspace", required=True, help="analysis workspace")
     submit.add_argument(
@@ -3925,9 +3925,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(
             "auto",
             "combined",
-            "a1",
+            "rule_analysis",
             "images",
-            "a1b",
+            "consistency",
             "chunks",
             "review",
         ),
@@ -3937,12 +3937,12 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument(
         "--final",
         action="store_true",
-        help="mark A1b submission as the final scan",
+        help="mark consistency scan submission as the final scan",
     )
     submit.add_argument(
         "--no-auto-review",
         action="store_true",
-        help="disable automatic image review after A1/images ingestion",
+        help="disable automatic image review after rule-analysis/images ingestion",
     )
     submit.set_defaults(handler=cmd_submit)
 
@@ -3970,7 +3970,7 @@ def build_parser() -> argparse.ArgumentParser:
     collect.set_defaults(handler=cmd_collect)
 
     plan_chunks = commands.add_parser(
-        "plan-a1-chunks",
+        "plan-rule-chunks",
     )
     plan_chunks.add_argument("--workspace", required=True, help="analysis workspace")
     plan_chunks.add_argument("--max-chars", type=int, default=12_000)
@@ -3979,29 +3979,29 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="regenerate chunks and invalidate downstream artifacts",
     )
-    plan_chunks.set_defaults(handler=cmd_plan_a1_chunks)
+    plan_chunks.set_defaults(handler=cmd_plan_rule_analysis_chunks)
 
     merge_chunks = commands.add_parser(
-        "merge-a1-chunks",
+        "merge-rule-chunks",
     )
     merge_chunks.add_argument("--workspace", required=True, help="analysis workspace")
     merge_chunks.add_argument(
         "--input",
         action="append",
         required=True,
-        help="chunk A1 JSON; repeat for each chunk",
+        help="chunk rule-analysis JSON; repeat for each chunk",
     )
-    merge_chunks.set_defaults(handler=cmd_merge_a1_chunks)
+    merge_chunks.set_defaults(handler=cmd_merge_rule_analysis_chunks)
 
-    ingest = commands.add_parser("ingest-a1")
+    ingest = commands.add_parser("ingest-rules")
     ingest.add_argument("--workspace", required=True, help="analysis workspace")
-    ingest.add_argument("--input", required=True, help="A1 JSON file")
+    ingest.add_argument("--input", required=True, help="rule-analysis JSON file")
     ingest.add_argument(
         "--no-auto-review",
         action="store_true",
         help="disable automatic image review",
     )
-    ingest.set_defaults(handler=cmd_ingest_a1)
+    ingest.set_defaults(handler=cmd_ingest_rule_analysis)
 
     ingest_images = commands.add_parser(
         "ingest-images",
@@ -4015,20 +4015,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ingest_images.set_defaults(handler=cmd_ingest_images)
 
-    prepare_a1b = commands.add_parser(
-        "prepare-a1b",
+    prepare_consistency = commands.add_parser(
+        "prepare-consistency",
     )
-    prepare_a1b.add_argument("--workspace", required=True, help="analysis workspace")
-    prepare_a1b.add_argument("--final", action="store_true")
-    prepare_a1b.set_defaults(handler=cmd_prepare_a1b)
+    prepare_consistency.add_argument("--workspace", required=True, help="analysis workspace")
+    prepare_consistency.add_argument("--final", action="store_true")
+    prepare_consistency.set_defaults(handler=cmd_prepare_consistency)
 
-    ingest_a1b = commands.add_parser(
-        "ingest-a1b",
+    ingest_consistency = commands.add_parser(
+        "ingest-consistency",
     )
-    ingest_a1b.add_argument("--workspace", required=True, help="analysis workspace")
-    ingest_a1b.add_argument("--input", required=True, help="A1b JSON file")
-    ingest_a1b.add_argument("--final", action="store_true")
-    ingest_a1b.set_defaults(handler=cmd_ingest_a1b)
+    ingest_consistency.add_argument("--workspace", required=True, help="analysis workspace")
+    ingest_consistency.add_argument("--input", required=True, help="consistency scan JSON file")
+    ingest_consistency.add_argument("--final", action="store_true")
+    ingest_consistency.set_defaults(handler=cmd_ingest_consistency)
 
     review_images = commands.add_parser(
         "review-images",

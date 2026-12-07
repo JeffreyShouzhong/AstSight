@@ -9,11 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-CLI = SKILL_ROOT / "scripts" / "a1_skill.py"
+CLI = SKILL_ROOT / "scripts" / "rules_skill.py"
 
 
 def load_cli_module():
-    spec = importlib.util.spec_from_file_location("a1_skill_test_module", CLI)
+    spec = importlib.util.spec_from_file_location("rule_analysis_skill_test_module", CLI)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -32,7 +32,7 @@ def run_cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[
     )
 
 
-def finish_a1b(
+def finish_consistency(
     installed_cli: Path,
     workspace: Path,
     tmp_path: Path,
@@ -41,7 +41,7 @@ def finish_a1b(
         prepare_args = [
             sys.executable,
             str(installed_cli),
-            "prepare-a1b",
+            "prepare-consistency",
             "--workspace",
             str(workspace),
         ]
@@ -55,7 +55,7 @@ def finish_a1b(
             check=False,
         )
         assert prepare.returncode == 0, prepare.stderr
-        source_name = "a1b.final.input.json" if final else "a1b.input.json"
+        source_name = "consistency.final.input.json" if final else "consistency.input.json"
         source = json.loads((workspace / source_name).read_text(encoding="utf-8"))
         assert all("source" not in rule for rule in source["rules"])
         serialized_input = json.dumps(source, ensure_ascii=False)
@@ -86,7 +86,7 @@ def finish_a1b(
             "questions": [],
         }
         suffix = "final" if final else "initial"
-        scan_path = tmp_path / f"{workspace.name}-a1b-{suffix}.json"
+        scan_path = tmp_path / f"{workspace.name}-consistency-{suffix}.json"
         scan_path.write_text(
             json.dumps(scan, ensure_ascii=False),
             encoding="utf-8",
@@ -100,7 +100,7 @@ def finish_a1b(
             "--input",
             str(scan_path),
             "--kind",
-            "a1b",
+            "consistency",
         ]
         if final:
             ingest_args.append("--final")
@@ -157,7 +157,7 @@ def test_duplicate_explicit_rule_ids_are_rejected() -> None:
         },
     ]
 
-    _, _, errors, _ = module._normalize_a1(
+    _, _, errors, _ = module._normalize_rule_analysis(
         {
             "schema_version": 1,
             "context_id": "context-01",
@@ -172,7 +172,7 @@ def test_duplicate_explicit_rule_ids_are_rejected() -> None:
     assert "rules[1].rule_id is duplicated: BR-01" in errors
 
 
-def test_a1b_validation_enforces_group_coverage_and_output_contract() -> None:
+def test_consistency_validation_enforces_group_coverage_and_output_contract() -> None:
     module = load_cli_module()
     source = {
         "context_id": "context-01",
@@ -203,12 +203,12 @@ def test_a1b_validation_enforces_group_coverage_and_output_contract() -> None:
         "conflicts": [],
         "questions": [],
     }
-    assert module._validate_a1b(valid, source) == []
+    assert module._validate_consistency(valid, source) == []
 
     explained = json.loads(json.dumps(valid, ensure_ascii=False))
     explained["summary"] = "BR-01 与 BR-02 均为孤立规则，无可比较关系。"
     explained["groups"] = []
-    assert module._validate_a1b(explained, source) == []
+    assert module._validate_consistency(explained, source) == []
 
     invalid = json.loads(json.dumps(valid, ensure_ascii=False))
     invalid["groups"] = [
@@ -236,7 +236,7 @@ def test_a1b_validation_enforces_group_coverage_and_output_contract() -> None:
         }
     ]
 
-    errors = module._validate_a1b(invalid, source)
+    errors = module._validate_consistency(invalid, source)
     assert "groups[0].dimension is unsupported: 'api'" in errors
     assert (
         "groups[0].relations_checked is missing: mismatch, mutual_exclusion, redundancy"
@@ -259,7 +259,7 @@ def test_installed_skill_can_initialize_analysis_workspace(tmp_path: Path) -> No
     assert result.returncode == 0, result.stderr
 
     installed = install_root / "requirement-to-rules-v2"
-    installed_cli = installed / "scripts" / "a1_skill.py"
+    installed_cli = installed / "scripts" / "rules_skill.py"
     assert (installed / "SKILL.md").is_file()
     assert installed_cli.is_file()
     assert not (installed / ".github").exists()
@@ -284,7 +284,7 @@ def test_installed_skill_can_initialize_analysis_workspace(tmp_path: Path) -> No
     )
     assert init.returncode == 0, init.stderr
 
-    manifest_path = project / ".requirement-rules" / "a1" / "analysis-01" / "manifest.json"
+    manifest_path = project / ".requirement-rules" / "runs" / "analysis-01" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["analysis_id"] == "analysis-01"
     assert manifest["input"] == "https://example.test/requirements"
@@ -300,7 +300,7 @@ def test_status_and_resume_recognize_existing_workspace(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
 
-    installed_cli = install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+    installed_cli = install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     init = subprocess.run(
         [
             sys.executable,
@@ -321,7 +321,7 @@ def test_status_and_resume_recognize_existing_workspace(tmp_path: Path) -> None:
     )
     assert init.returncode == 0, init.stderr
 
-    workspace = project / ".requirement-rules" / "a1" / "resume-01"
+    workspace = project / ".requirement-rules" / "runs" / "resume-01"
     status = subprocess.run(
         [
             sys.executable,
@@ -363,7 +363,7 @@ def test_status_and_resume_recognize_existing_workspace(tmp_path: Path) -> None:
     assert resume_payload["resumed"] is True
 
 
-def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
+def test_markdown_url_produces_rule_analysis_review_package(tmp_path: Path) -> None:
     requirement = """# 订单需求
 
 ## 商品数量
@@ -394,7 +394,7 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+            install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
         )
 
         init = subprocess.run(
@@ -415,7 +415,7 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
             check=False,
         )
         assert init.returncode == 0, init.stderr
-        workspace = project / ".requirement-rules" / "a1" / "markdown-01"
+        workspace = project / ".requirement-rules" / "runs" / "markdown-01"
 
         collect = subprocess.run(
             [
@@ -475,7 +475,7 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
             "gaps": [],
             "conflicts": [],
         }
-        draft_path = tmp_path / "a1.draft.json"
+        draft_path = tmp_path / "rule-analysis.json"
         draft_path.write_text(
             json.dumps(draft, ensure_ascii=False),
             encoding="utf-8",
@@ -485,7 +485,7 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
             [
                 sys.executable,
                 str(installed_cli),
-                "ingest-a1",
+                "ingest-rules",
                 "--workspace",
                 str(workspace),
                 "--input",
@@ -497,9 +497,9 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
             check=False,
         )
         assert ingest.returncode == 0, ingest.stderr
-        assert (workspace / "a1b.input.json").is_file()
+        assert (workspace / "consistency.input.json").is_file()
 
-        finish_a1b(installed_cli, workspace, tmp_path)
+        finish_consistency(installed_cli, workspace, tmp_path)
         finalize = subprocess.run(
             [
                 sys.executable,
@@ -527,10 +527,10 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
         assert "商品数量 qty 必须为 1–99 的整数。" in review
         assert manifest["package_status"] == "complete"
         assert manifest["stages"]["collect"]["status"] == "complete"
-        assert manifest["stages"]["a1"]["status"] == "complete"
+        assert manifest["stages"]["rule_analysis"]["status"] == "complete"
         assert manifest["stages"]["validate"]["status"] == "complete"
         assert "context.json" in manifest["stages"]["collect"]["artifacts"]
-        assert "a1.draft.json" in manifest["stages"]["a1"]["artifacts"]
+        assert "rule-analysis.json" in manifest["stages"]["rule_analysis"]["artifacts"]
         assert "rules.draft.json" in manifest["stages"]["finalize"]["artifacts"]
     finally:
         server.shutdown()
@@ -538,7 +538,7 @@ def test_markdown_url_produces_a1_review_package(tmp_path: Path) -> None:
         thread.join(timeout=2)
 
 
-def test_complete_a1_contract_creates_bilingual_evidence_and_conflicts(
+def test_complete_rule_analysis_contract_creates_bilingual_evidence_and_conflicts(
     tmp_path: Path,
 ) -> None:
     install_root = tmp_path / "agent-skills"
@@ -563,7 +563,7 @@ def test_complete_a1_contract_creates_bilingual_evidence_and_conflicts(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -583,7 +583,7 @@ def test_complete_a1_contract_creates_bilingual_evidence_and_conflicts(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "complete-01"
+    workspace = project / ".requirement-rules" / "runs" / "complete-01"
 
     collect = subprocess.run(
         [
@@ -755,14 +755,14 @@ def test_complete_a1_contract_creates_bilingual_evidence_and_conflicts(
             }
         ],
     }
-    draft_path = tmp_path / "complete-a1.json"
+    draft_path = tmp_path / "complete-rule_analysis.json"
     draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
 
     ingest = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
@@ -775,7 +775,7 @@ def test_complete_a1_contract_creates_bilingual_evidence_and_conflicts(
     )
     assert ingest.returncode == 0, ingest.stderr
 
-    finish_a1b(installed_cli, workspace, tmp_path)
+    finish_consistency(installed_cli, workspace, tmp_path)
     finalize = subprocess.run(
         [
             sys.executable,
@@ -862,7 +862,7 @@ def test_html_images_are_snapshotted_and_observed_by_host_model(
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+            install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -882,7 +882,7 @@ def test_html_images_are_snapshotted_and_observed_by_host_model(
             check=False,
         )
         assert init.returncode == 0, init.stderr
-        workspace = project / ".requirement-rules" / "a1" / "html-01"
+        workspace = project / ".requirement-rules" / "runs" / "html-01"
         collect = subprocess.run(
             [
                 sys.executable,
@@ -998,7 +998,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+            install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -1018,7 +1018,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
             check=False,
         )
         assert init.returncode == 0, init.stderr
-        workspace = project / ".requirement-rules" / "a1" / "image-review-01"
+        workspace = project / ".requirement-rules" / "runs" / "image-review-01"
         collect = subprocess.run(
             [
                 sys.executable,
@@ -1099,7 +1099,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         )
         assert ingest_images.returncode == 0, ingest_images.stderr
 
-        base_a1 = {
+        base_rule_analysis = {
             "schema_version": 1,
             "context_id": context["context_id"],
             "summary": "正文无额外规则。",
@@ -1108,13 +1108,13 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
             "gaps": [],
             "conflicts": [],
         }
-        base_path = tmp_path / "base-a1.json"
-        base_path.write_text(json.dumps(base_a1, ensure_ascii=False), encoding="utf-8")
-        ingest_a1 = subprocess.run(
+        base_path = tmp_path / "base-rule_analysis.json"
+        base_path.write_text(json.dumps(base_rule_analysis, ensure_ascii=False), encoding="utf-8")
+        ingest_rule_analysis = subprocess.run(
             [
                 sys.executable,
                 str(installed_cli),
-                "ingest-a1",
+                "ingest-rules",
                 "--workspace",
                 str(workspace),
                 "--input",
@@ -1125,7 +1125,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
             capture_output=True,
             check=False,
         )
-        assert ingest_a1.returncode == 0, ingest_a1.stderr
+        assert ingest_rule_analysis.returncode == 0, ingest_rule_analysis.stderr
 
         ingest_review = subprocess.run(
             [
@@ -1146,7 +1146,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         )
         assert ingest_review.returncode == 0, ingest_review.stderr
 
-        finish_a1b(installed_cli, workspace, tmp_path)
+        finish_consistency(installed_cli, workspace, tmp_path)
         finalize = subprocess.run(
             [
                 sys.executable,
@@ -1168,8 +1168,8 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         image_evidence = json.loads(
             (workspace / "image-evidence.json").read_text(encoding="utf-8")
         )
-        final_a1b_input = json.loads(
-            (workspace / "a1b.final.input.json").read_text(encoding="utf-8")
+        final_consistency_input = json.loads(
+            (workspace / "consistency.final.input.json").read_text(encoding="utf-8")
         )
         assert len(main_draft["rules"]) == 1
         merged = main_draft["rules"][0]
@@ -1183,7 +1183,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         assert image_evidence["images"][0]["derived_rule_ids"] == [
             merged["rule_id"]
         ]
-        assert final_a1b_input["changed_rule_ids"] == [merged["rule_id"]]
+        assert final_consistency_input["changed_rule_ids"] == [merged["rule_id"]]
         assert document["doc"] == url
     finally:
         server.shutdown()
@@ -1218,7 +1218,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1238,7 +1238,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "long-01"
+    workspace = project / ".requirement-rules" / "runs" / "long-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -1258,7 +1258,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
         [
             sys.executable,
             str(installed_cli),
-            "plan-a1-chunks",
+            "plan-rule-chunks",
             "--workspace",
             str(workspace),
             "--max-chars",
@@ -1271,7 +1271,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
     )
     assert plan.returncode == 0, plan.stderr
     chunk_plan = json.loads(
-        (workspace / "a1.chunks.json").read_text(encoding="utf-8")
+        (workspace / "rule-analysis.chunks.json").read_text(encoding="utf-8")
     )
     assert len(chunk_plan["chunks"]) >= 2
     assert {
@@ -1366,7 +1366,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
         [
             sys.executable,
             str(installed_cli),
-            "merge-a1-chunks",
+            "merge-rule-chunks",
             "--workspace",
             str(workspace),
             "--input",
@@ -1380,7 +1380,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
         check=False,
     )
     assert merge.returncode == 0, merge.stderr
-    merged = json.loads((workspace / "a1.input.json").read_text(encoding="utf-8"))
+    merged = json.loads((workspace / "rule-analysis.input.json").read_text(encoding="utf-8"))
     assert len(merged["rules"]) == 2
     assert [rule["rule_id"] for rule in merged["rules"]] == ["BR-01", "BR-02"]
     assert merged["gaps"][0]["affected_rule_ids"] == ["BR-01"]
@@ -1417,7 +1417,7 @@ def test_agent_adapters_share_one_implementation_and_legacy_is_deprecated(
             root
             / "requirement-to-rules-v2"
             / "scripts"
-            / "a1_skill.py"
+            / "rules_skill.py"
         ).read_bytes()
         for root in (generic_root, claude_root, codex_root)
     ]
@@ -1460,7 +1460,7 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1481,7 +1481,7 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "stale-output-01"
+    workspace = project / ".requirement-rules" / "runs" / "stale-output-01"
 
     collect = subprocess.run(
         [
@@ -1520,13 +1520,13 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
         "gaps": [],
         "conflicts": [],
     }
-    draft_path = tmp_path / "valid-a1.json"
+    draft_path = tmp_path / "valid-rule_analysis.json"
     draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
     ingest = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
@@ -1539,7 +1539,7 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
         check=False,
     )
     assert ingest.returncode == 0, ingest.stderr
-    finish_a1b(installed_cli, workspace, tmp_path)
+    finish_consistency(installed_cli, workspace, tmp_path)
     first_finalize = subprocess.run(
         [
             sys.executable,
@@ -1558,7 +1558,7 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
     assert (workspace / "rules.draft.json").is_file()
     assert (workspace / "rules.draft.md").is_file()
 
-    initial_input_path = workspace / "a1b.input.json"
+    initial_input_path = workspace / "consistency.input.json"
     initial_input_text = initial_input_path.read_text(encoding="utf-8")
     initial_input_path.unlink()
     missing_initial = subprocess.run(
@@ -1577,11 +1577,11 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
     )
     assert missing_initial.returncode == 2
     missing_initial_output = missing_initial.stderr + missing_initial.stdout
-    assert "initial A1b scan is required" in missing_initial_output
+    assert "initial consistency scan is required" in missing_initial_output
     assert "Traceback" not in missing_initial_output
     initial_input_path.write_text(initial_input_text, encoding="utf-8")
 
-    (workspace / "a1b.final.scan.json").unlink()
+    (workspace / "consistency.final.scan.json").unlink()
     failed_finalize = subprocess.run(
         [
             sys.executable,
@@ -1603,7 +1603,7 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
     assert manifest["package_status"] == "invalid"
 
 
-def test_a1b_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
+def test_consistency_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
     install_root = tmp_path / "agent-skills"
     project = tmp_path / "project"
     requirements = project / "requirements.md"
@@ -1614,7 +1614,7 @@ def test_a1b_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1626,7 +1626,7 @@ def test_a1b_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
             "--input",
             str(requirements),
             "--analysis-id",
-            "a1b-source-01",
+            "consistency-source-01",
         ],
         cwd=tmp_path,
         text=True,
@@ -1635,7 +1635,7 @@ def test_a1b_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "a1b-source-01"
+    workspace = project / ".requirement-rules" / "runs" / "consistency-source-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -1685,13 +1685,13 @@ def test_a1b_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
         "gaps": [],
         "conflicts": [],
     }
-    draft_path = tmp_path / "a1.json"
+    draft_path = tmp_path / "rule_analysis.json"
     draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
     ingest = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
@@ -1709,7 +1709,7 @@ def test_a1b_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
         [
             sys.executable,
             str(installed_cli),
-            "prepare-a1b",
+            "prepare-consistency",
             "--workspace",
             str(workspace),
         ],
@@ -1720,12 +1720,12 @@ def test_a1b_input_excludes_original_relation_evidence(tmp_path: Path) -> None:
         check=False,
     )
     assert prepare.returncode == 0, prepare.stderr
-    a1b_input = json.loads(
-        (workspace / "a1b.input.json").read_text(encoding="utf-8")
+    consistency_input = json.loads(
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
     )
     assert all(
         "evidence" not in relation
-        for rule in a1b_input["rules"]
+        for rule in consistency_input["rules"]
         for relation in rule.get("relations") or []
     )
 
@@ -1744,7 +1744,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1765,7 +1765,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "image-stale-01"
+    workspace = project / ".requirement-rules" / "runs" / "image-stale-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -1786,7 +1786,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         "images"
     ][0]
 
-    base_a1 = {
+    base_rule_analysis = {
         "schema_version": 1,
         "context_id": context["context_id"],
         "summary": "正文无其他规则。",
@@ -1795,17 +1795,17 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         "gaps": [],
         "conflicts": [],
     }
-    a1_path = tmp_path / "base-a1.json"
-    a1_path.write_text(json.dumps(base_a1, ensure_ascii=False), encoding="utf-8")
-    ingest_a1 = subprocess.run(
+    rule_analysis_path = tmp_path / "base-rule_analysis.json"
+    rule_analysis_path.write_text(json.dumps(base_rule_analysis, ensure_ascii=False), encoding="utf-8")
+    ingest_rule_analysis = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
-            str(a1_path),
+            str(rule_analysis_path),
         ],
         cwd=tmp_path,
         text=True,
@@ -1813,7 +1813,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         capture_output=True,
         check=False,
     )
-    assert ingest_a1.returncode == 0, ingest_a1.stderr
+    assert ingest_rule_analysis.returncode == 0, ingest_rule_analysis.stderr
 
     def ingest_observations(observation: str, name: str) -> None:
         payload = {
@@ -1855,7 +1855,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         assert result.returncode == 0, result.stderr
 
     ingest_observations("流程图显示待支付订单可以取消。", "observations-1.json")
-    assert (workspace / "a1b.input.json").is_file()
+    assert (workspace / "consistency.input.json").is_file()
     review = {
         "schema_version": 1,
         "context_id": context["context_id"],
@@ -1897,7 +1897,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         [
             sys.executable,
             str(installed_cli),
-            "prepare-a1b",
+            "prepare-consistency",
             "--workspace",
             str(workspace),
         ],
@@ -1909,7 +1909,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
     )
     assert initial_prepare.returncode == 0, initial_prepare.stderr
     initial_source = json.loads(
-        (workspace / "a1b.input.json").read_text(encoding="utf-8")
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
     )
     initial_scan = {
         "schema_version": 1,
@@ -1928,7 +1928,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1b",
+            "ingest-consistency",
             "--workspace",
             str(workspace),
             "--input",
@@ -1945,7 +1945,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         [
             sys.executable,
             str(installed_cli),
-            "prepare-a1b",
+            "prepare-consistency",
             "--workspace",
             str(workspace),
             "--final",
@@ -1962,7 +1962,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
     ).lower()
 
 
-def test_merge_a1_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
+def test_merge_rule_analysis_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
     install_root = tmp_path / "agent-skills"
     project = tmp_path / "project"
     requirements = project / "requirements.md"
@@ -1976,7 +1976,7 @@ def test_merge_a1_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1997,7 +1997,7 @@ def test_merge_a1_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "chunk-coverage-01"
+    workspace = project / ".requirement-rules" / "runs" / "chunk-coverage-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2017,7 +2017,7 @@ def test_merge_a1_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
         [
             sys.executable,
             str(installed_cli),
-            "plan-a1-chunks",
+            "plan-rule-chunks",
             "--workspace",
             str(workspace),
             "--max-chars",
@@ -2031,7 +2031,7 @@ def test_merge_a1_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
     )
     assert plan.returncode == 0, plan.stderr
     chunk_plan = json.loads(
-        (workspace / "a1.chunks.json").read_text(encoding="utf-8")
+        (workspace / "rule-analysis.chunks.json").read_text(encoding="utf-8")
     )
     assert len(chunk_plan["chunks"]) >= 2
     context = json.loads((workspace / "context.json").read_text(encoding="utf-8"))
@@ -2066,7 +2066,7 @@ def test_merge_a1_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
         [
             sys.executable,
             str(installed_cli),
-            "merge-a1-chunks",
+            "merge-rule-chunks",
             "--workspace",
             str(workspace),
             "--input",
@@ -2082,7 +2082,7 @@ def test_merge_a1_chunks_rejects_missing_planned_chunk(tmp_path: Path) -> None:
     assert "missing planned chunk" in (merge.stderr + merge.stdout).lower()
 
 
-def test_plan_a1_chunks_splits_oversized_section_without_truncation(
+def test_plan_rule_analysis_chunks_splits_oversized_section_without_truncation(
     tmp_path: Path,
 ) -> None:
     install_root = tmp_path / "agent-skills"
@@ -2098,7 +2098,7 @@ def test_plan_a1_chunks_splits_oversized_section_without_truncation(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2119,7 +2119,7 @@ def test_plan_a1_chunks_splits_oversized_section_without_truncation(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "oversized-01"
+    workspace = project / ".requirement-rules" / "runs" / "oversized-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2139,7 +2139,7 @@ def test_plan_a1_chunks_splits_oversized_section_without_truncation(
         [
             sys.executable,
             str(installed_cli),
-            "plan-a1-chunks",
+            "plan-rule-chunks",
             "--workspace",
             str(workspace),
             "--max-chars",
@@ -2153,7 +2153,7 @@ def test_plan_a1_chunks_splits_oversized_section_without_truncation(
     )
     assert plan.returncode == 0, plan.stderr
     chunk_plan = json.loads(
-        (workspace / "a1.chunks.json").read_text(encoding="utf-8")
+        (workspace / "rule-analysis.chunks.json").read_text(encoding="utf-8")
     )
     assert len(chunk_plan["chunks"]) >= 2
     assert all(not chunk["oversized"] for chunk in chunk_plan["chunks"])
@@ -2165,7 +2165,7 @@ def test_plan_a1_chunks_splits_oversized_section_without_truncation(
         assert prompts.count(marker) == 1
 
 
-def test_review_markdown_shows_a1b_and_unresolved_images(
+def test_review_markdown_shows_consistency_and_unresolved_images(
     tmp_path: Path,
 ) -> None:
     install_root = tmp_path / "agent-skills"
@@ -2181,7 +2181,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2202,7 +2202,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "review-output-01"
+    workspace = project / ".requirement-rules" / "runs" / "review-output-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2305,13 +2305,13 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         "gaps": [],
         "conflicts": [],
     }
-    draft_path = tmp_path / "a1.json"
+    draft_path = tmp_path / "rule_analysis.json"
     draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
-    ingest_a1 = subprocess.run(
+    ingest_rule_analysis = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
@@ -2323,12 +2323,12 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         capture_output=True,
         check=False,
     )
-    assert ingest_a1.returncode == 0, ingest_a1.stderr
+    assert ingest_rule_analysis.returncode == 0, ingest_rule_analysis.stderr
     initial_prepare = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "prepare-a1b",
+            "prepare-consistency",
             "--workspace",
             str(workspace),
         ],
@@ -2340,7 +2340,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
     )
     assert initial_prepare.returncode == 0, initial_prepare.stderr
     initial_source = json.loads(
-        (workspace / "a1b.input.json").read_text(encoding="utf-8")
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
     )
     initial_rule_id = initial_source["rules"][0]["rule_id"]
     initial_scan = {
@@ -2374,7 +2374,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1b",
+            "ingest-consistency",
             "--workspace",
             str(workspace),
             "--input",
@@ -2391,7 +2391,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         [
             sys.executable,
             str(installed_cli),
-            "prepare-a1b",
+            "prepare-consistency",
             "--workspace",
             str(workspace),
             "--final",
@@ -2404,7 +2404,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
     )
     assert prepare.returncode == 0, prepare.stderr
     source = json.loads(
-        (workspace / "a1b.final.input.json").read_text(encoding="utf-8")
+        (workspace / "consistency.final.input.json").read_text(encoding="utf-8")
     )
     rule_id = source["rules"][0]["rule_id"]
     scan = {
@@ -2428,7 +2428,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         ],
         "conflicts": [
             {
-                "topic": "A1B-CONFLICT",
+                "topic": "CONSISTENCY-CONFLICT",
                 "kind": "unreachable",
                 "severity": "silent",
                 "rule_ids": [rule_id],
@@ -2438,20 +2438,20 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         "questions": [
             {
                 "id": "S-01",
-                "text": "A1B-QUESTION",
+                "text": "CONSISTENCY-QUESTION",
                 "reason": "需要补全图片状态。",
                 "impact": "可能存在不可达分支。",
                 "related_rule_ids": [rule_id],
             }
         ],
     }
-    scan_path = tmp_path / "a1b.json"
+    scan_path = tmp_path / "consistency.json"
     scan_path.write_text(json.dumps(scan, ensure_ascii=False), encoding="utf-8")
-    ingest_a1b = subprocess.run(
+    ingest_consistency = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1b",
+            "ingest-consistency",
             "--workspace",
             str(workspace),
             "--input",
@@ -2464,7 +2464,7 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
         capture_output=True,
         check=False,
     )
-    assert ingest_a1b.returncode == 0, ingest_a1b.stderr
+    assert ingest_consistency.returncode == 0, ingest_consistency.stderr
     finalize = subprocess.run(
         [
             sys.executable,
@@ -2481,8 +2481,8 @@ def test_review_markdown_shows_a1b_and_unresolved_images(
     )
     assert finalize.returncode == 0, finalize.stderr
     markdown = (workspace / "rules.draft.md").read_text(encoding="utf-8")
-    assert "A1B-CONFLICT" in markdown
-    assert "A1B-QUESTION" in markdown
+    assert "CONSISTENCY-CONFLICT" in markdown
+    assert "CONSISTENCY-QUESTION" in markdown
     assert "未决图片" in markdown
     assert image["image_id"] in markdown
 
@@ -2502,7 +2502,7 @@ def test_collect_is_cached_and_force_invalidates_downstream(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2523,7 +2523,7 @@ def test_collect_is_cached_and_force_invalidates_downstream(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "collect-cache-01"
+    workspace = project / ".requirement-rules" / "runs" / "collect-cache-01"
     first = subprocess.run(
         [
             sys.executable,
@@ -2564,7 +2564,7 @@ def test_collect_is_cached_and_force_invalidates_downstream(
 
     manifest_path = workspace / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    for stage in ("a1", "a1b", "image_review", "validate", "finalize"):
+    for stage in ("rule_analysis", "consistency", "image_review", "validate", "finalize"):
         manifest["stages"][stage]["status"] = "complete"
     manifest["package_status"] = "complete"
     manifest_path.write_text(
@@ -2592,8 +2592,8 @@ def test_collect_is_cached_and_force_invalidates_downstream(
     assert forced.returncode == 0, forced.stderr
     refreshed = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert refreshed["package_status"] == "incomplete"
-    assert refreshed["stages"]["a1"]["status"] == "pending"
-    assert refreshed["stages"]["a1b"]["status"] == "pending"
+    assert refreshed["stages"]["rule_analysis"]["status"] == "pending"
+    assert refreshed["stages"]["consistency"]["status"] == "pending"
     assert refreshed["stages"]["validate"]["status"] == "pending"
     assert refreshed["stages"]["finalize"]["status"] == "pending"
     assert not (workspace / "rules.draft.json").exists()
@@ -2616,7 +2616,7 @@ def test_local_directory_with_single_document_collects_relative_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2637,7 +2637,7 @@ def test_local_directory_with_single_document_collects_relative_images(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "local-directory-01"
+    workspace = project / ".requirement-rules" / "runs" / "local-directory-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2689,7 +2689,7 @@ def test_html_collection_preserves_tables_code_and_responsive_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2710,7 +2710,7 @@ def test_html_collection_preserves_tables_code_and_responsive_images(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "html-structure-01"
+    workspace = project / ".requirement-rules" / "runs" / "html-structure-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2752,7 +2752,7 @@ def test_rule_tokens_outside_quote_are_hard_errors(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2773,7 +2773,7 @@ def test_rule_tokens_outside_quote_are_hard_errors(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "grounding-01"
+    workspace = project / ".requirement-rules" / "runs" / "grounding-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2817,7 +2817,7 @@ def test_rule_tokens_outside_quote_are_hard_errors(tmp_path: Path) -> None:
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
@@ -2833,8 +2833,8 @@ def test_rule_tokens_outside_quote_are_hard_errors(tmp_path: Path) -> None:
     assert "not grounded in quote" in (ingest.stderr + ingest.stdout)
     manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["package_status"] == "incomplete"
-    assert manifest["stages"]["a1"]["status"] == "failed"
-    assert manifest["stages"]["a1b"]["status"] == "pending"
+    assert manifest["stages"]["rule_analysis"]["status"] == "failed"
+    assert manifest["stages"]["consistency"]["status"] == "pending"
 
 
 def test_remote_html_cannot_exfiltrate_local_file_images(tmp_path: Path) -> None:
@@ -2869,7 +2869,7 @@ def test_remote_html_cannot_exfiltrate_local_file_images(tmp_path: Path) -> None
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+            install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -2890,7 +2890,7 @@ def test_remote_html_cannot_exfiltrate_local_file_images(tmp_path: Path) -> None
             check=False,
         )
         assert init.returncode == 0, init.stderr
-        workspace = project / ".requirement-rules" / "a1" / "image-scheme-01"
+        workspace = project / ".requirement-rules" / "runs" / "image-scheme-01"
         collect = subprocess.run(
             [
                 sys.executable,
@@ -2918,7 +2918,7 @@ def test_remote_html_cannot_exfiltrate_local_file_images(tmp_path: Path) -> None
         thread.join(timeout=2)
 
 
-def test_final_a1b_requires_initial_scan(tmp_path: Path) -> None:
+def test_final_consistency_requires_initial_scan(tmp_path: Path) -> None:
     install_root = tmp_path / "agent-skills"
     project = tmp_path / "project"
     requirements = project / "requirements.md"
@@ -2931,7 +2931,7 @@ def test_final_a1b_requires_initial_scan(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2943,7 +2943,7 @@ def test_final_a1b_requires_initial_scan(tmp_path: Path) -> None:
             "--input",
             str(requirements),
             "--analysis-id",
-            "a1b-required-01",
+            "consistency-required-01",
         ],
         cwd=tmp_path,
         text=True,
@@ -2952,7 +2952,7 @@ def test_final_a1b_requires_initial_scan(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "a1b-required-01"
+    workspace = project / ".requirement-rules" / "runs" / "consistency-required-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -2989,13 +2989,13 @@ def test_final_a1b_requires_initial_scan(tmp_path: Path) -> None:
         "gaps": [],
         "conflicts": [],
     }
-    draft_path = tmp_path / "a1.json"
+    draft_path = tmp_path / "rule_analysis.json"
     draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
     ingest = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
@@ -3013,7 +3013,7 @@ def test_final_a1b_requires_initial_scan(tmp_path: Path) -> None:
         [
             sys.executable,
             str(installed_cli),
-            "prepare-a1b",
+            "prepare-consistency",
             "--workspace",
             str(workspace),
             "--final",
@@ -3025,7 +3025,7 @@ def test_final_a1b_requires_initial_scan(tmp_path: Path) -> None:
         check=False,
     )
     assert prepare.returncode == 2
-    assert "initial A1b scan is required" in (
+    assert "initial consistency scan is required" in (
         prepare.stderr + prepare.stdout
     )
 
@@ -3043,7 +3043,7 @@ def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3064,7 +3064,7 @@ def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "constraint-shape-01"
+    workspace = project / ".requirement-rules" / "runs" / "constraint-shape-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -3115,7 +3115,7 @@ def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
@@ -3132,7 +3132,7 @@ def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
     assert "between requires exactly 2 values" in combined
 
 
-def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
+def test_image_review_preserves_initial_consistency_scan(tmp_path: Path) -> None:
     install_root = tmp_path / "agent-skills"
     project = tmp_path / "project"
     requirements = project / "requirements.md"
@@ -3146,7 +3146,7 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3167,7 +3167,7 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "initial-preserve-01"
+    workspace = project / ".requirement-rules" / "runs" / "initial-preserve-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -3228,7 +3228,7 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
     )
     assert ingest_images.returncode == 0, ingest_images.stderr
 
-    base_a1 = {
+    base_rule_analysis = {
         "schema_version": 1,
         "context_id": context["context_id"],
         "summary": "无正文规则。",
@@ -3237,17 +3237,17 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
         "gaps": [],
         "conflicts": [],
     }
-    a1_path = tmp_path / "base-a1.json"
-    a1_path.write_text(json.dumps(base_a1, ensure_ascii=False), encoding="utf-8")
-    ingest_a1 = subprocess.run(
+    rule_analysis_path = tmp_path / "base-rule_analysis.json"
+    rule_analysis_path.write_text(json.dumps(base_rule_analysis, ensure_ascii=False), encoding="utf-8")
+    ingest_rule_analysis = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1",
+            "ingest-rules",
             "--workspace",
             str(workspace),
             "--input",
-            str(a1_path),
+            str(rule_analysis_path),
         ],
         cwd=tmp_path,
         text=True,
@@ -3255,12 +3255,12 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
         capture_output=True,
         check=False,
     )
-    assert ingest_a1.returncode == 0, ingest_a1.stderr
+    assert ingest_rule_analysis.returncode == 0, ingest_rule_analysis.stderr
     initial_prepare = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
-            "prepare-a1b",
+            "prepare-consistency",
             "--workspace",
             str(workspace),
         ],
@@ -3288,7 +3288,7 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
         [
             sys.executable,
             str(installed_cli),
-            "ingest-a1b",
+            "ingest-consistency",
             "--workspace",
             str(workspace),
             "--input",
@@ -3334,9 +3334,9 @@ def test_image_review_preserves_initial_a1b_scan(tmp_path: Path) -> None:
         check=False,
     )
     assert reviewed.returncode == 0, reviewed.stderr
-    assert (workspace / "a1b.input.json").is_file()
-    assert (workspace / "a1b.scan.json").is_file()
-    assert (workspace / "a1b.final.input.json").is_file()
+    assert (workspace / "consistency.input.json").is_file()
+    assert (workspace / "consistency.scan.json").is_file()
+    assert (workspace / "consistency.final.input.json").is_file()
     saved_review = json.loads(
         (workspace / "image-review.json").read_text(encoding="utf-8")
     )
@@ -3361,7 +3361,7 @@ def test_review_policy_auto_ignores_only_confident_non_rule_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3382,7 +3382,7 @@ def test_review_policy_auto_ignores_only_confident_non_rule_images(
         check=False,
     )
     assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "a1" / "image-policy-01"
+    workspace = project / ".requirement-rules" / "runs" / "image-policy-01"
     collect = subprocess.run(
         [
             sys.executable,
@@ -3511,7 +3511,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     started = subprocess.run(
         [
@@ -3533,11 +3533,11 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     )
     assert started.returncode == 0, started.stderr
     payload = json.loads(started.stdout)
-    workspace = project / ".requirement-rules" / "a1" / "start-01"
+    workspace = project / ".requirement-rules" / "runs" / "start-01"
     assert payload["workspace"] == str(workspace.resolve())
     assert payload["collect"]["collected"] is True
-    assert payload["next_stage"] == "a1"
-    assert payload["next_action"]["prompt"] == "prompt/a1.md"
+    assert payload["next_stage"] == "rule_analysis"
+    assert payload["next_action"]["prompt"] == "prompt/rule-analysis.md"
     assert (workspace / "context.json").is_file()
 
     context = json.loads((workspace / "context.json").read_text(encoding="utf-8"))
@@ -3561,7 +3561,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
         "gaps": [],
         "conflicts": [],
     }
-    draft_path = tmp_path / "a1.json"
+    draft_path = tmp_path / "rule_analysis.json"
     draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
     submitted = subprocess.run(
         [
@@ -3581,14 +3581,14 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     )
     assert submitted.returncode == 0, submitted.stderr
     submitted_payload = json.loads(submitted.stdout)
-    assert submitted_payload["kind"] == "a1"
+    assert submitted_payload["kind"] == "rule_analysis"
     assert submitted_payload["result"]["ingested"] is True
-    assert (workspace / "a1b.input.json").is_file()
+    assert (workspace / "consistency.input.json").is_file()
 
-    initial_a1b = json.loads(
-        (workspace / "a1b.input.json").read_text(encoding="utf-8")
+    initial_consistency = json.loads(
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
     )
-    rule_id = initial_a1b["rules"][0]["rule_id"]
+    rule_id = initial_consistency["rules"][0]["rule_id"]
     initial_scan = {
         "schema_version": 1,
         "context_id": context["context_id"],
@@ -3611,7 +3611,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
         "conflicts": [],
         "questions": [],
     }
-    initial_scan_path = tmp_path / "initial-a1b.json"
+    initial_scan_path = tmp_path / "initial-consistency.json"
     initial_scan_path.write_text(
         json.dumps(initial_scan, ensure_ascii=False),
         encoding="utf-8",
@@ -3633,11 +3633,11 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
         check=False,
     )
     assert submitted_initial.returncode == 0, submitted_initial.stderr
-    assert (workspace / "a1b.final.input.json").is_file(), submitted_initial.stdout
+    assert (workspace / "consistency.final.input.json").is_file(), submitted_initial.stdout
     manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["stages"]["images"]["status"] == "complete"
     assert manifest["stages"]["image_review"]["status"] == "complete"
-    assert manifest["stages"]["a1b"]["status"] == "pending"
+    assert manifest["stages"]["consistency"]["status"] == "pending"
 
     status = subprocess.run(
         [
@@ -3655,10 +3655,10 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     )
     assert status.returncode == 0, status.stderr
     status_payload = json.loads(status.stdout)
-    assert status_payload["next_stage"] == "a1b"
-    assert status_payload["next_action"]["prompt"] == "prompt/a1b.md"
+    assert status_payload["next_stage"] == "consistency"
+    assert status_payload["next_action"]["prompt"] == "prompt/consistency.md"
 
-    final_scan_path = tmp_path / "final-a1b.json"
+    final_scan_path = tmp_path / "final-consistency.json"
     final_scan_path.write_text(
         json.dumps(initial_scan, ensure_ascii=False),
         encoding="utf-8",
@@ -3700,7 +3700,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     assert manifest["package_status"] == "complete"
 
 
-def test_submit_combined_analysis_ingests_images_before_a1(
+def test_submit_combined_analysis_ingests_images_before_rule_analysis(
     tmp_path: Path,
 ) -> None:
     install_root = tmp_path / "agent-skills"
@@ -3716,7 +3716,7 @@ def test_submit_combined_analysis_ingests_images_before_a1(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "a1_skill.py"
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
     )
     started = subprocess.run(
         [
@@ -3737,7 +3737,7 @@ def test_submit_combined_analysis_ingests_images_before_a1(
         check=False,
     )
     assert started.returncode == 0, started.stderr
-    workspace = project / ".requirement-rules" / "a1" / "combined-01"
+    workspace = project / ".requirement-rules" / "runs" / "combined-01"
     context = json.loads((workspace / "context.json").read_text(encoding="utf-8"))
     image = json.loads((workspace / "images.json").read_text(encoding="utf-8"))[
         "images"
@@ -3745,7 +3745,7 @@ def test_submit_combined_analysis_ingests_images_before_a1(
     combined = {
         "schema_version": 1,
         "context_id": context["context_id"],
-        "a1": {
+        "rule_analysis": {
             "schema_version": 1,
             "context_id": context["context_id"],
             "summary": "正文没有额外规则。",
@@ -3807,7 +3807,7 @@ def test_submit_combined_analysis_ingests_images_before_a1(
     assert payload["kind"] == "combined"
     assert (workspace / "image-observations.json").is_file()
     assert (workspace / "image-review.json").is_file()
-    assert (workspace / "a1.input.json").is_file()
+    assert (workspace / "rule-analysis.input.json").is_file()
     auto_review = json.loads(
         (workspace / "image-review.json").read_text(encoding="utf-8")
     )
@@ -3817,11 +3817,11 @@ def test_submit_combined_analysis_ingests_images_before_a1(
         auto_review["images"][0]["confirmed_transcript_zh"]
         == "流程图显示待支付订单可以取消。"
     )
-    a1b_input = json.loads(
-        (workspace / "a1b.input.json").read_text(encoding="utf-8")
+    consistency_input = json.loads(
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
     )
-    assert a1b_input["rules"][0]["image_id"] == image["image_id"]
-    candidate_rule_id = a1b_input["rules"][0]["rule_id"]
+    assert consistency_input["rules"][0]["image_id"] == image["image_id"]
+    candidate_rule_id = consistency_input["rules"][0]["rule_id"]
     initial_scan = {
         "schema_version": 1,
         "context_id": context["context_id"],
@@ -3844,7 +3844,7 @@ def test_submit_combined_analysis_ingests_images_before_a1(
         "conflicts": [],
         "questions": [],
     }
-    initial_scan_path = tmp_path / "combined-initial-a1b.json"
+    initial_scan_path = tmp_path / "combined-initial-consistency.json"
     initial_scan_path.write_text(
         json.dumps(initial_scan, ensure_ascii=False),
         encoding="utf-8",
@@ -3866,4 +3866,4 @@ def test_submit_combined_analysis_ingests_images_before_a1(
         check=False,
     )
     assert submitted_initial.returncode == 0, submitted_initial.stderr
-    assert (workspace / "a1b.final.input.json").is_file()
+    assert (workspace / "consistency.final.input.json").is_file()
