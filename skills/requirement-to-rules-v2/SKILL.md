@@ -41,11 +41,7 @@ description: 从需求文档 URL 或本地文档生成可评审的业务规则�
 
 ```bash
 # 1. 初始化和采集
-python scripts/rules_skill.py start \
-  --project <project> \
-  --input <url-or-path> \
-  --requirement-id <stable-id> \
-  --name <display-name>
+python scripts/rules_skill.py start --input <url-or-path>
 
 # 2. 提交宿主 Agent 的规则抽取、图片观察或一致性扫描 结果
 python scripts/rules_skill.py submit --workspace <workspace> --input <artifact.json>
@@ -62,19 +58,21 @@ python scripts/rules_skill.py finish --workspace <workspace>
 
 - 内容未变化：恢复已有最新版本并复用缓存。
 - 内容发生变化：创建 `vNNN-<hash>` 新版本，保留旧版本并完整重算。
-- `--requirement-id` 是稳定目录标识；未提供时由来源自动生成。
+- 默认在当前工作目录的 `.requirement-rules/<需求名称>/` 下保存。
+- 需求名称优先取文档第一个标题；没有标题时使用来源文件名。
+- `--project`、`--requirement-id` 和 `--name` 仅用于覆盖默认值。
 - `--analysis-id` 只保留给旧集成，指定后走旧的单工作区模式。
 
 需求版本和多需求查询：
 
 ```bash
 # 列出项目中的全部需求及最新版本
-python scripts/rules_skill.py status --project <project>
+python scripts/rules_skill.py status
 
 # 按稳定 ID、名称或来源查找最新版本
-python scripts/rules_skill.py status --project <project> --requirement <id>
-python scripts/rules_skill.py status --project <project> --name <name>
-python scripts/rules_skill.py status --project <project> --source <url-or-path>
+python scripts/rules_skill.py status --requirement <name>
+python scripts/rules_skill.py status --name <name>
+python scripts/rules_skill.py status --source <url-or-path>
 ```
 
 `submit` 自动识别：

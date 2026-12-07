@@ -24,10 +24,14 @@ python skills/requirement-to-rules-v2/scripts/rules_skill.py install \
 4. `finish` 生成最终评审包。
 
 ```bash
-python scripts/rules_skill.py start --project <project> --input <url-or-path>
+python scripts/rules_skill.py start --input <url-or-path>
 python scripts/rules_skill.py submit --workspace <workspace> --input combined.json
 python scripts/rules_skill.py finish --workspace <workspace>
 ```
+
+`start` 默认使用当前工作目录，并以需求文档标题创建
+`.requirement-rules/<需求名称>/`。同一需求内容变化时自动创建新版本并重算。
+`--project`、`--requirement-id` 和 `--name` 只用于覆盖默认行为。
 
 推荐让宿主 Agent 同时读取正文与图片，一次输出：
 
@@ -48,7 +52,8 @@ python scripts/rules_skill.py finish --workspace <workspace>
 2. 宿主 Agent 阅读 `prompt/rule-analysis.md`，写入规则抽取 JSON，再执行 `submit`。
 3. 有图片时，宿主 Agent 阅读图片并输出 `image-observations.json`，执行 `submit`。
 4. 图片阶段完成后会自动生成初始 `consistency.input.json`；宿主 Agent 扫描后执行 `submit`。
-5. 默认无需人工评审图片。需要人工覆盖时可显式执行：
+5. 初始扫描后自动生成 `questions.md`、`questions.csv` 和 `questions.json`。推荐修订需求文档后再次执行 `start`，新版本会生成 `version-comparison.json`。
+6. 默认无需人工评审图片。需要人工覆盖时可显式执行：
 
    ```bash
    python scripts/rules_skill.py review \
@@ -58,9 +63,10 @@ python scripts/rules_skill.py finish --workspace <workspace>
    `--decision` 支持 `accept`、`reject`、`defer`；仍可用 `--input` 提交逐图决定。
    使用 `--policy rule-bearing-only` 时只人工处理可能包含业务规则的图片，
    高置信、完整、无候选规则的 `contextual`/`decorative` 图片由系统记录为自动忽略。
-6. 图片自动评审完成后，初始一致性扫描完成会自动生成 `consistency.final.input.json`；宿主 Agent 扫描后执行
+7. 图片自动评审完成后，初始一致性扫描完成会自动生成 `consistency.final.input.json`；宿主 Agent 扫描后执行
    `submit --kind consistency --final`。
-7. `finish` 输出规则草稿和中文评审文件。
+8. `finish` 输出规则草稿和中文评审文件。
+9. 问题已确认但不需要修改需求文档时，可执行 `finish --archive --reviewer <name> --note <note>` 生成 `archive.json` 并直接关闭本次分析。
 
 超长文档的分块规划属于高级入口，详见
 `references/advanced-cli.md`；多个块结果通过

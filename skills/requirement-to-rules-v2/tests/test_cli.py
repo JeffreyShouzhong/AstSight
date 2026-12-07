@@ -2086,7 +2086,7 @@ def test_plan_rule_analysis_chunks_splits_oversized_section_without_truncation(
     tmp_path: Path,
 ) -> None:
     install_root = tmp_path / "agent-skills"
-    project = tmp_path / "project"
+    project = tmp_path / "workspace"
     requirements = project / "requirements.md"
     requirements.parent.mkdir(parents=True)
     markers = ["段落甲" * 18, "段落乙" * 18, "段落丙" * 18]
@@ -3892,16 +3892,10 @@ def test_start_versions_requirement_directory_and_status_lookup(
                 sys.executable,
                 str(installed_cli),
                 "start",
-                "--project",
-                str(project),
                 "--input",
                 str(requirements),
-                "--requirement-id",
-                "order-cancel",
-                "--name",
-                "订单取消规则",
             ],
-            cwd=tmp_path,
+            cwd=project,
             text=True,
             encoding="utf-8",
             capture_output=True,
@@ -3913,11 +3907,12 @@ def test_start_versions_requirement_directory_and_status_lookup(
     assert first.stdout is not None, repr(first)
     first_payload = json.loads(first.stdout)
     assert first_payload["created"] is True
+    assert first_payload["requirement_id"] == "订单取消"
     assert first_payload["version"] == 1
     first_workspace = Path(first_payload["workspace"])
     assert first_workspace.name.startswith("v001-")
     assert first_workspace.parent.name == "versions"
-    assert first_workspace.parent.parent.name == "order-cancel"
+    assert first_workspace.parent.parent.name == "订单取消"
 
     same = start()
     assert same.returncode == 0, same.stderr
@@ -3944,7 +3939,7 @@ def test_start_versions_requirement_directory_and_status_lookup(
             encoding="utf-8"
         )
     )
-    assert index["requirements"][0]["requirement_id"] == "order-cancel"
+    assert index["requirements"][0]["requirement_id"] == "订单取消"
     assert index["requirements"][0]["version_count"] == 2
     assert index["requirements"][0]["latest_version"].startswith("v002-")
 
@@ -3953,10 +3948,8 @@ def test_start_versions_requirement_directory_and_status_lookup(
             sys.executable,
             str(installed_cli),
             "status",
-            "--project",
-            str(project),
         ],
-        cwd=tmp_path,
+        cwd=project,
         text=True,
         encoding="utf-8",
         capture_output=True,
@@ -3965,19 +3958,17 @@ def test_start_versions_requirement_directory_and_status_lookup(
     assert listed.returncode == 0, listed.stderr
     listed_payload = json.loads(listed.stdout)
     assert listed_payload["count"] == 1
-    assert listed_payload["requirements"][0]["title"] == "订单取消规则"
+    assert listed_payload["requirements"][0]["title"] == "订单取消"
 
     found = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
             "status",
-            "--project",
-            str(project),
             "--name",
             "订单取消",
         ],
-        cwd=tmp_path,
+        cwd=project,
         text=True,
         encoding="utf-8",
         capture_output=True,
@@ -3985,7 +3976,7 @@ def test_start_versions_requirement_directory_and_status_lookup(
     )
     assert found.returncode == 0, found.stderr
     found_payload = json.loads(found.stdout)
-    assert found_payload["requirement_id"] == "order-cancel"
+    assert found_payload["requirement_id"] == "订单取消"
     assert found_payload["version"] == 2
     assert found_payload["workspace"] == second_payload["workspace"]
 
@@ -3994,7 +3985,7 @@ def test_question_bundle_and_archive_without_requirement_revision(
     tmp_path: Path,
 ) -> None:
     install_root = tmp_path / "agent-skills"
-    project = tmp_path / "project"
+    project = tmp_path / "workspace"
     requirements = project / "requirements.md"
     requirements.parent.mkdir(parents=True)
     requirements.write_text(
@@ -4011,16 +4002,10 @@ def test_question_bundle_and_archive_without_requirement_revision(
             sys.executable,
             str(installed_cli),
             "start",
-            "--project",
-            str(project),
             "--input",
             str(requirements),
-            "--requirement-id",
-            "archive-order",
-            "--name",
-            "订单归档",
         ],
-        cwd=tmp_path,
+            cwd=project,
         text=True,
         encoding="utf-8",
         capture_output=True,

@@ -24,7 +24,7 @@ SKILL_NAME = "requirement-to-rules-v2"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = Path(".requirement-rules") / "runs"
 PROJECT_RULES_ROOT = Path(".requirement-rules")
-REQUIREMENTS_ROOT = PROJECT_RULES_ROOT / "requirements"
+REQUIREMENTS_ROOT = PROJECT_RULES_ROOT
 PROJECT_INDEX = PROJECT_RULES_ROOT / "index.json"
 STAGES = (
     "collect",
@@ -139,9 +139,25 @@ def _stable_analysis_id(source: str) -> str:
     return f"rule_analysis-{digest}"
 
 
-def _stable_requirement_id(source: str) -> str:
-    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
-    return f"requirement-{digest}"
+def _safe_requirement_name(value: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", value)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return name[:80].rstrip(" .") or "requirement"
+
+
+def _requirement_name_from_source(
+    text: str,
+    final_url: str,
+    fallback: str,
+) -> str:
+    heading = re.search(r"^#{1,6}\s+(.+?)\s*$", text, flags=re.MULTILINE)
+    candidate = heading.group(1) if heading else ""
+    candidate = re.sub(r"[`*_]", "", candidate).strip()
+    if not candidate:
+        candidate = Path(urllib.parse.urlparse(final_url).path).stem
+    if not candidate:
+        candidate = Path(fallback).stem
+    return _safe_requirement_name(candidate)
 
 
 def _canonical_source_key(source: str) -> str:
@@ -710,7 +726,7 @@ def _requirement_version_payload(
 
 
 def _status_by_project(args: argparse.Namespace) -> int:
-    project = Path(args.project).expanduser().resolve()
+    project = Path(args.project or ".").expanduser().resolve()
     matches = _matching_requirement_records(
         project,
         requirement_id=str(args.requirement or ""),
@@ -753,9 +769,6 @@ def _status_by_project(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     if not args.workspace:
-        if not args.project:
-            print("status requires --workspace or --project", file=sys.stderr)
-            return 2
         return _status_by_project(args)
     try:
         _, manifest = _load_manifest(args.workspace)
@@ -806,7 +819,7 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
     if not source:
         print("--input must not be empty", file=sys.stderr)
         return 2
-    project = Path(args.project).expanduser().resolve()
+    project = Path(args.project or ".").expanduser().resolve()
     try:
         _, normalized_text, final_url, _ = _read_normalized_source(source)
     except (OSError, ValueError) as exc:
@@ -814,16 +827,14 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
         return 2
     content_hash = _canonical_content_hash(normalized_text)
     source_key = _canonical_source_key(final_url)
-    requirement_id = str(
-        getattr(args, "requirement_id", None)
-        or _stable_requirement_id(source_key)
-    ).strip()
-    if not ANALYSIS_ID_RE.fullmatch(requirement_id):
-        print(
-            "requirement id must contain only letters, digits, dot, underscore, or dash",
-            file=sys.stderr,
-        )
-        return 2
+    derived_name = _requirement_name_from_source(
+        normalized_text,
+        final_url,
+        source,
+    )
+    requirement_id = _safe_requirement_name(
+        str(getattr(args, "requirement_id", None) or derived_name).strip()
+    )
     requirement_dir = _requirement_dir(project, requirement_id)
     try:
         metadata = _load_requirement_metadata(requirement_dir)
@@ -833,8 +844,7 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
     title = str(
         getattr(args, "requirement_name", None)
         or metadata.get("title")
-        or Path(urllib.parse.urlparse(final_url).path).stem
-        or requirement_id
+        or derived_name
     ).strip()
     latest = _latest_version(metadata)
     if latest and latest.get("content_sha256") == content_hash:
@@ -937,6 +947,7 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    args.project = str(args.project or ".")
     if not args.analysis_id:
         return _start_versioned_requirement(args)
     init_code, init_payload = _capture_handler(
@@ -4805,13 +4816,20 @@ def build_parser() -> argparse.ArgumentParser:
         "start",
         help="initialize and collect a new analysis in one step",
     )
-    start.add_argument("--project", required=True, help="project root")
+    start.add_argument(
+        "--project",
+        help="workspace root; defaults to the current working directory",
+    )
     start.add_argument("--input", required=True, help="document URL or local path")
     start.add_argument(
         "--requirement-id",
-        help="stable requirement identifier; defaults to a source-derived id",
+        help="optional directory-name override; defaults to the document title",
     )
-    start.add_argument("--name", dest="requirement_name", help="requirement display name")
+    start.add_argument(
+        "--name",
+        dest="requirement_name",
+        help="optional display-name override; defaults to the document title",
+    )
     start.add_argument(
         "--analysis-id",
         help="legacy explicit analysis identifier; bypasses requirement versioning",
@@ -4868,7 +4886,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status", help="show analysis workspace status")
     status.add_argument("--workspace", help="analysis workspace")
-    status.add_argument("--project", help="project root for requirement lookup")
+    status.add_argument(
+        "--project",
+        help="workspace root for requirement lookup; defaults to the current directory",
+    )
     status.add_argument("--requirement", help="requirement id")
     status.add_argument("--name", help="requirement display name or partial name")
     status.add_argument("--source", help="requirement source path or URL")
