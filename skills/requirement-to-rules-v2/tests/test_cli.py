@@ -3867,3 +3867,337 @@ def test_submit_combined_analysis_ingests_images_before_rule_analysis(
     )
     assert submitted_initial.returncode == 0, submitted_initial.stderr
     assert (workspace / "consistency.final.input.json").is_file()
+
+
+def test_start_versions_requirement_directory_and_status_lookup(
+    tmp_path: Path,
+) -> None:
+    install_root = tmp_path / "agent-skills"
+    project = tmp_path / "project"
+    requirements = project / "requirements.md"
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text(
+        "# 订单取消\n\n订单状态只能从 `pending` 变为 `cancelled`。\n",
+        encoding="utf-8",
+    )
+    install = run_cli("install", "--target", str(install_root))
+    assert install.returncode == 0, install.stderr
+    installed_cli = (
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+    )
+
+    def start() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(installed_cli),
+                "start",
+                "--project",
+                str(project),
+                "--input",
+                str(requirements),
+                "--requirement-id",
+                "order-cancel",
+                "--name",
+                "订单取消规则",
+            ],
+            cwd=tmp_path,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+
+    first = start()
+    assert first.returncode == 0, first.stderr
+    assert first.stdout is not None, repr(first)
+    first_payload = json.loads(first.stdout)
+    assert first_payload["created"] is True
+    assert first_payload["version"] == 1
+    first_workspace = Path(first_payload["workspace"])
+    assert first_workspace.name.startswith("v001-")
+    assert first_workspace.parent.name == "versions"
+    assert first_workspace.parent.parent.name == "order-cancel"
+
+    same = start()
+    assert same.returncode == 0, same.stderr
+    same_payload = json.loads(same.stdout)
+    assert same_payload["created"] is False
+    assert same_payload["reused"] is True
+    assert same_payload["workspace"] == str(first_workspace)
+
+    requirements.write_text(
+        "# 订单取消\n\n订单状态只能从 `pending` 变为 `cancelled`。\n"
+        "取消后必须释放库存。\n",
+        encoding="utf-8",
+    )
+    second = start()
+    assert second.returncode == 0, second.stderr
+    second_payload = json.loads(second.stdout)
+    assert second_payload["created"] is True
+    assert second_payload["version"] == 2
+    assert second_payload["parent_analysis_id"] == first_payload["analysis_id"]
+    assert Path(second_payload["workspace"]).name.startswith("v002-")
+
+    index = json.loads(
+        (project / ".requirement-rules" / "index.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert index["requirements"][0]["requirement_id"] == "order-cancel"
+    assert index["requirements"][0]["version_count"] == 2
+    assert index["requirements"][0]["latest_version"].startswith("v002-")
+
+    listed = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "status",
+            "--project",
+            str(project),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert listed.returncode == 0, listed.stderr
+    listed_payload = json.loads(listed.stdout)
+    assert listed_payload["count"] == 1
+    assert listed_payload["requirements"][0]["title"] == "订单取消规则"
+
+    found = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "status",
+            "--project",
+            str(project),
+            "--name",
+            "订单取消",
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert found.returncode == 0, found.stderr
+    found_payload = json.loads(found.stdout)
+    assert found_payload["requirement_id"] == "order-cancel"
+    assert found_payload["version"] == 2
+    assert found_payload["workspace"] == second_payload["workspace"]
+
+
+def test_question_bundle_and_archive_without_requirement_revision(
+    tmp_path: Path,
+) -> None:
+    install_root = tmp_path / "agent-skills"
+    project = tmp_path / "project"
+    requirements = project / "requirements.md"
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text(
+        "# 订单\n\n订单金额必须大于 10。\n",
+        encoding="utf-8",
+    )
+    install = run_cli("install", "--target", str(install_root))
+    assert install.returncode == 0, install.stderr
+    installed_cli = (
+        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+    )
+    started = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "start",
+            "--project",
+            str(project),
+            "--input",
+            str(requirements),
+            "--requirement-id",
+            "archive-order",
+            "--name",
+            "订单归档",
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert started.returncode == 0, started.stderr
+    assert started.stdout is not None, repr(started)
+    workspace = Path(json.loads(started.stdout)["workspace"])
+    context = json.loads((workspace / "context.json").read_text(encoding="utf-8"))
+    document = context["documents"][0]
+    draft = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "一条规则和一个待确认问题。",
+        "rules": [
+            {
+                "rule_id": "BR-01",
+                "text": "订单金额必须大于 10。",
+                "source": {
+                    "doc": document["doc"],
+                    "section": document["sections"][0]["path"],
+                    "quote": "订单金额必须大于 10。",
+                    "kind": "explicit",
+                },
+            }
+        ],
+        "questions": [
+            {
+                "id": "Q-01",
+                "text": "金额是否包含运费？",
+                "reason": "需求未明确金额口径。",
+                "impact": "影响边界用例。",
+                "source": "requirements.md#订单",
+                "related_rule_ids": ["BR-01"],
+            }
+        ],
+        "gaps": [],
+        "conflicts": [],
+    }
+    draft_path = tmp_path / "archive-rule-analysis.json"
+    draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
+    submitted = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "submit",
+            "--workspace",
+            str(workspace),
+            "--input",
+            str(draft_path),
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    finish_consistency(installed_cli, workspace, tmp_path)
+    assert (workspace / "questions.json").is_file()
+    assert (workspace / "questions.md").is_file()
+    assert (workspace / "questions.csv").is_file()
+
+    archived = subprocess.run(
+        [
+            sys.executable,
+            str(installed_cli),
+            "finish",
+            "--workspace",
+            str(workspace),
+            "--archive",
+            "--reviewer",
+            "产品经理",
+            "--note",
+            "问题已确认，本次不修改需求文档。",
+        ],
+        cwd=tmp_path,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert archived.returncode == 0, archived.stderr
+    archived_payload = json.loads(archived.stdout)
+    assert archived_payload["package_status"] == "archived"
+    assert archived_payload["archived"] is True
+    archive = json.loads((workspace / "archive.json").read_text(encoding="utf-8"))
+    assert archive["archived_by"] == "产品经理"
+    assert archive["decision"] == "accepted_without_requirement_revision"
+    assert any("金额是否包含运费" in item["text"] for item in archive["open_issues"])
+    manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["package_status"] == "archived"
+    index = json.loads(
+        (project / ".requirement-rules" / "index.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert index["requirements"][0]["package_status"] == "archived"
+    assert index["requirements"][0]["version_count"] == 1
+
+
+def test_version_comparison_reports_resolved_new_and_persisting_issues(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    parent = tmp_path / "parent"
+    current = tmp_path / "current"
+    parent.mkdir()
+    current.mkdir()
+    resolved_fingerprint = module._issue_fingerprint(
+        "question",
+        "旧问题",
+        ["BR-01"],
+        "rule_analysis",
+    )
+    persisting_fingerprint = module._issue_fingerprint(
+        "question",
+        "持续问题",
+        ["BR-01"],
+        "rule_analysis",
+    )
+    (parent / "questions.json").write_text(
+        json.dumps(
+            {
+                "version_label": "v001-parent",
+                "issues": [
+                    {"fingerprint": resolved_fingerprint, "text": "旧问题"},
+                    {"fingerprint": persisting_fingerprint, "text": "持续问题"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    new_fingerprint = module._issue_fingerprint(
+        "question",
+        "新问题",
+        ["BR-02"],
+        "rule_analysis",
+    )
+    (current / "rule-analysis.json").write_text(
+        json.dumps(
+            {
+                "questions": [
+                    {
+                        "text": "持续问题",
+                        "source": "rule_analysis",
+                        "related_rule_ids": ["BR-01"],
+                    },
+                    {
+                        "text": "新问题",
+                        "source": "rule_analysis",
+                        "related_rule_ids": ["BR-02"],
+                    },
+                ],
+                "conflicts": [],
+                "gaps": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    manifest = {
+        "context_id": "context-01",
+        "requirement_id": "comparison",
+        "version_label": "v002-current",
+        "parent_workspace": str(parent),
+    }
+    module._write_question_bundle(current, manifest, {})
+    comparison = json.loads(
+        (current / "version-comparison.json").read_text(encoding="utf-8")
+    )
+    assert [item["text"] for item in comparison["resolved"]] == ["旧问题"]
+    assert [item["text"] for item in comparison["new"]] == ["新问题"]
+    assert [item["text"] for item in comparison["persisting"]] == ["持续问题"]
+    assert new_fingerprint in {
+        item["fingerprint"] for item in comparison["new"]
+    }
+
+

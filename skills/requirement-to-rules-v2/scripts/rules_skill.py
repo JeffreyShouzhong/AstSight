@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html as html_lib
 import io
@@ -22,6 +23,9 @@ from typing import Any
 SKILL_NAME = "requirement-to-rules-v2"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = Path(".requirement-rules") / "runs"
+PROJECT_RULES_ROOT = Path(".requirement-rules")
+REQUIREMENTS_ROOT = PROJECT_RULES_ROOT / "requirements"
+PROJECT_INDEX = PROJECT_RULES_ROOT / "index.json"
 STAGES = (
     "collect",
     "images",
@@ -135,6 +139,29 @@ def _stable_analysis_id(source: str) -> str:
     return f"rule_analysis-{digest}"
 
 
+def _stable_requirement_id(source: str) -> str:
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+    return f"requirement-{digest}"
+
+
+def _canonical_source_key(source: str) -> str:
+    parsed = urllib.parse.urlparse(source)
+    if parsed.scheme in {"http", "https"}:
+        return urllib.parse.urlunparse(
+            parsed._replace(fragment="")
+        ).rstrip("/")
+    if parsed.scheme == "file":
+        return Path(urllib.request.url2pathname(parsed.path)).resolve().as_uri()
+    if len(parsed.scheme) == 1 or not parsed.scheme:
+        return Path(source).expanduser().resolve().as_uri()
+    return source
+
+
+def _canonical_content_hash(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return hashlib.sha256((normalized + "\n").encode("utf-8")).hexdigest()
+
+
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -150,6 +177,151 @@ def _write_text(path: Path, text: str) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
+
+
+def _requirement_dir(project: Path, requirement_id: str) -> Path:
+    return project / REQUIREMENTS_ROOT / requirement_id
+
+
+def _load_requirement_metadata(requirement_dir: Path) -> dict[str, Any]:
+    path = requirement_dir / "requirement.json"
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("requirement metadata must be a JSON object")
+    return payload
+
+
+def _save_requirement_metadata(
+    requirement_dir: Path,
+    metadata: dict[str, Any],
+) -> None:
+    _write_json(requirement_dir / "requirement.json", metadata)
+
+
+def _rebuild_project_index(project: Path) -> dict[str, Any]:
+    requirements: list[dict[str, Any]] = []
+    requirements_root = project / REQUIREMENTS_ROOT
+    if requirements_root.is_dir():
+        for metadata_path in sorted(requirements_root.glob("*/requirement.json")):
+            try:
+                metadata = _load_requirement_metadata(metadata_path.parent)
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            versions = [
+                item
+                for item in metadata.get("versions") or []
+                if isinstance(item, dict)
+            ]
+            latest = versions[-1] if versions else {}
+            requirements.append(
+                {
+                    "requirement_id": str(metadata.get("requirement_id") or ""),
+                    "title": str(metadata.get("title") or ""),
+                    "source": str(metadata.get("source") or ""),
+                    "source_key": str(metadata.get("source_key") or ""),
+                    "latest_version": str(
+                        latest.get("version_label")
+                        or metadata.get("latest_version")
+                        or ""
+                    ),
+                    "package_status": str(
+                        latest.get("package_status")
+                        or metadata.get("package_status")
+                        or "incomplete"
+                    ),
+                    "updated_at": str(
+                        latest.get("updated_at")
+                        or metadata.get("updated_at")
+                        or ""
+                    ),
+                    "workspace": str(
+                        latest.get("workspace")
+                        or metadata.get("workspace")
+                        or ""
+                    ),
+                    "version_count": len(versions),
+                }
+            )
+    requirements.sort(key=lambda item: item["requirement_id"])
+    index = {
+        "schema_version": 1,
+        "updated_at": _now(),
+        "requirements": requirements,
+    }
+    _write_json(project / PROJECT_INDEX, index)
+    return index
+
+
+def _sync_requirement_records(
+    workspace: Path,
+    manifest: dict[str, Any],
+) -> None:
+    project_value = str(manifest.get("project") or "")
+    requirement_id = str(manifest.get("requirement_id") or "")
+    if not project_value or not requirement_id:
+        return
+    project = Path(project_value).expanduser().resolve()
+    requirement_dir = _requirement_dir(project, requirement_id)
+    try:
+        metadata = _load_requirement_metadata(requirement_dir)
+    except (OSError, ValueError, json.JSONDecodeError):
+        metadata = {}
+    now = _now()
+    metadata.update(
+        {
+            "schema_version": 1,
+            "requirement_id": requirement_id,
+            "title": str(
+                manifest.get("requirement_name")
+                or metadata.get("title")
+                or requirement_id
+            ),
+            "source": str(manifest.get("input") or metadata.get("source") or ""),
+            "source_key": str(
+                manifest.get("source_key") or metadata.get("source_key") or ""
+            ),
+            "updated_at": now,
+        }
+    )
+    versions = [
+        item
+        for item in metadata.get("versions") or []
+        if isinstance(item, dict)
+    ]
+    analysis_id = str(manifest.get("analysis_id") or "")
+    version_entry = {
+        "analysis_id": analysis_id,
+        "version": int(manifest.get("version_number") or 0),
+        "version_label": str(manifest.get("version_label") or analysis_id),
+        "content_sha256": str(manifest.get("content_sha256") or ""),
+        "workspace": workspace.relative_to(project).as_posix(),
+        "package_status": str(manifest.get("package_status") or "incomplete"),
+        "created_at": str(manifest.get("created_at") or now),
+        "updated_at": now,
+    }
+    replaced = False
+    for index, item in enumerate(versions):
+        if item.get("analysis_id") == analysis_id:
+            versions[index] = {**item, **version_entry}
+            replaced = True
+            break
+    if not replaced:
+        versions.append(version_entry)
+    versions.sort(key=lambda item: int(item.get("version") or 0))
+    metadata["versions"] = versions
+    if versions:
+        latest = versions[-1]
+        metadata.update(
+            {
+                "latest_version": latest.get("version_label"),
+                "package_status": latest.get("package_status"),
+                "workspace": latest.get("workspace"),
+            }
+        )
+    _save_requirement_metadata(requirement_dir, metadata)
+    _rebuild_project_index(project)
 
 
 def _remove_files(root: Path, names: tuple[str, ...]) -> None:
@@ -307,7 +479,7 @@ def _load_manifest(workspace: str) -> tuple[Path, dict[str, Any]]:
         raise FileNotFoundError(f"analysis manifest not found: {manifest_path}")
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
-        raise ValueError("analysis manifest must be a JSON object")  # noqa: TRY004
+        raise ValueError("analysis manifest must be a JSON object")
     return manifest_path, payload
 
 
@@ -342,6 +514,10 @@ def _record_stage_artifacts(
 
 def _save_manifest(path: Path, manifest: dict[str, Any]) -> None:
     _write_json(path, manifest)
+    try:
+        _sync_requirement_records(path.parent, manifest)
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
 
 
 def _invalidate_downstream(
@@ -453,7 +629,134 @@ def _status_payload(
     }
 
 
+def _matching_requirement_records(
+    project: Path,
+    *,
+    requirement_id: str = "",
+    name: str = "",
+    source: str = "",
+) -> list[dict[str, Any]]:
+    index = _rebuild_project_index(project)
+    matches = list(index.get("requirements") or [])
+    if requirement_id:
+        matches = [
+            item
+            for item in matches
+            if str(item.get("requirement_id") or "") == requirement_id
+        ]
+    if source:
+        source_key = _canonical_source_key(source)
+        matches = [
+            item
+            for item in matches
+            if str(item.get("source_key") or "") == source_key
+        ]
+    if name:
+        requested = name.casefold()
+        exact = [
+            item
+            for item in matches
+            if str(item.get("title") or "").casefold() == requested
+        ]
+        matches = exact or [
+            item
+            for item in matches
+            if requested in str(item.get("title") or "").casefold()
+        ]
+    return matches
+
+
+def _requirement_version_payload(
+    project: Path,
+    record: dict[str, Any],
+    version_number: int | None,
+) -> dict[str, Any]:
+    requirement_id = str(record.get("requirement_id") or "")
+    metadata = _load_requirement_metadata(_requirement_dir(project, requirement_id))
+    versions = [
+        item
+        for item in metadata.get("versions") or []
+        if isinstance(item, dict)
+    ]
+    if version_number is None:
+        selected = versions[-1] if versions else {}
+    else:
+        selected = next(
+            (
+                item
+                for item in versions
+                if int(item.get("version") or 0) == version_number
+            ),
+            {},
+        )
+    if not selected:
+        raise ValueError(
+            f"requirement version not found: {requirement_id} v{version_number or 'latest'}"
+        )
+    workspace = (project / str(selected.get("workspace") or "")).resolve()
+    _, manifest = _load_manifest(str(workspace))
+    payload = _status_payload(str(workspace), manifest)
+    payload.update(
+        {
+            "requirement_id": requirement_id,
+            "requirement_name": str(metadata.get("title") or ""),
+            "version": int(selected.get("version") or 0),
+            "version_label": str(selected.get("version_label") or ""),
+            "content_sha256": str(selected.get("content_sha256") or ""),
+            "parent_analysis_id": str(manifest.get("parent_analysis_id") or ""),
+        }
+    )
+    return payload
+
+
+def _status_by_project(args: argparse.Namespace) -> int:
+    project = Path(args.project).expanduser().resolve()
+    matches = _matching_requirement_records(
+        project,
+        requirement_id=str(args.requirement or ""),
+        name=str(args.name or ""),
+        source=str(args.source or ""),
+    )
+    if not (args.requirement or args.name or args.source):
+        _print(
+            {
+                "project": str(project),
+                "requirements": matches,
+                "count": len(matches),
+            }
+        )
+        return 0
+    if not matches:
+        print("no matching requirement found", file=sys.stderr)
+        return 2
+    if len(matches) > 1:
+        _print(
+            {
+                "project": str(project),
+                "ambiguous": True,
+                "matches": matches,
+            }
+        )
+        return 2
+    try:
+        payload = _requirement_version_payload(
+            project,
+            matches[0],
+            args.version,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    _print(payload)
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
+    if not args.workspace:
+        if not args.project:
+            print("status requires --workspace or --project", file=sys.stderr)
+            return 2
+        return _status_by_project(args)
     try:
         _, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
@@ -480,7 +783,162 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_normalized_source(source: str) -> tuple[str, str, str, str]:
+    text, final_url, content_type = _read_source(source)
+    is_html = content_type == "text/html" or bool(
+        re.search(r"<html\b|<body\b", text[:1000], flags=re.IGNORECASE)
+    )
+    normalized_text = _html_document(text)[0] if is_html else text
+    return text, normalized_text, final_url, content_type
+
+
+def _latest_version(metadata: dict[str, Any]) -> dict[str, Any]:
+    versions = [
+        item
+        for item in metadata.get("versions") or []
+        if isinstance(item, dict)
+    ]
+    return versions[-1] if versions else {}
+
+
+def _start_versioned_requirement(args: argparse.Namespace) -> int:
+    source = str(args.input).strip()
+    if not source:
+        print("--input must not be empty", file=sys.stderr)
+        return 2
+    project = Path(args.project).expanduser().resolve()
+    try:
+        _, normalized_text, final_url, _ = _read_normalized_source(source)
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    content_hash = _canonical_content_hash(normalized_text)
+    source_key = _canonical_source_key(final_url)
+    requirement_id = str(
+        getattr(args, "requirement_id", None)
+        or _stable_requirement_id(source_key)
+    ).strip()
+    if not ANALYSIS_ID_RE.fullmatch(requirement_id):
+        print(
+            "requirement id must contain only letters, digits, dot, underscore, or dash",
+            file=sys.stderr,
+        )
+        return 2
+    requirement_dir = _requirement_dir(project, requirement_id)
+    try:
+        metadata = _load_requirement_metadata(requirement_dir)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    title = str(
+        getattr(args, "requirement_name", None)
+        or metadata.get("title")
+        or Path(urllib.parse.urlparse(final_url).path).stem
+        or requirement_id
+    ).strip()
+    latest = _latest_version(metadata)
+    if latest and latest.get("content_sha256") == content_hash:
+        workspace = (project / str(latest.get("workspace") or "")).resolve()
+        if not (workspace / "manifest.json").is_file():
+            print("indexed requirement version workspace is missing", file=sys.stderr)
+            return 2
+        collect_code, collect_payload = _capture_handler(
+            cmd_collect,
+            argparse.Namespace(workspace=str(workspace), force=bool(args.force)),
+        )
+        _, manifest = _load_manifest(str(workspace))
+        status = _status_payload(str(workspace), manifest)
+        _print(
+            {
+                "created": False,
+                "reused": True,
+                "requirements_versioned": True,
+                "requirement_id": requirement_id,
+                "requirement_name": title,
+                "analysis_id": manifest.get("analysis_id"),
+                "version": manifest.get("version_number"),
+                "version_label": manifest.get("version_label"),
+                "workspace": str(workspace),
+                "collect": collect_payload,
+                "package_status": status["package_status"],
+                "next_stage": status["next_stage"],
+                "next_action": status["next_action"],
+            }
+        )
+        return collect_code
+
+    versions = [
+        item
+        for item in metadata.get("versions") or []
+        if isinstance(item, dict)
+    ]
+    version_number = max(
+        (int(item.get("version") or 0) for item in versions),
+        default=0,
+    ) + 1
+    version_label = f"v{version_number:03d}-{content_hash[:12]}"
+    workspace = requirement_dir / "versions" / version_label
+    analysis_id = f"{requirement_id}-{version_label}"
+    now = _now()
+    parent_workspace = ""
+    parent_analysis_id = ""
+    if latest:
+        parent_workspace = str((project / str(latest["workspace"])).resolve())
+        parent_analysis_id = str(latest.get("analysis_id") or "")
+    manifest_path = workspace / "manifest.json"
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "analysis_id": analysis_id,
+        "requirement_id": requirement_id,
+        "requirement_name": title,
+        "project": str(project),
+        "input": source,
+        "source_key": source_key,
+        "content_sha256": content_hash,
+        "version_number": version_number,
+        "version_label": version_label,
+        "parent_analysis_id": parent_analysis_id,
+        "parent_workspace": parent_workspace,
+        "created_at": now,
+        "updated_at": now,
+        "package_status": "incomplete",
+        "stages": {
+            stage: {"status": "pending", "updated_at": None}
+            for stage in STAGES
+        },
+    }
+    _write_json(manifest_path, manifest)
+    _sync_requirement_records(workspace, manifest)
+    collect_code, collect_payload = _capture_handler(
+        cmd_collect,
+        argparse.Namespace(workspace=str(workspace), force=False),
+    )
+    _, manifest = _load_manifest(str(workspace))
+    status = _status_payload(str(workspace), manifest)
+    _print(
+        {
+            "created": True,
+            "reused": False,
+            "requirements_versioned": True,
+            "requirement_id": requirement_id,
+            "requirement_name": title,
+            "analysis_id": analysis_id,
+            "version": version_number,
+            "version_label": version_label,
+            "parent_analysis_id": parent_analysis_id,
+            "workspace": str(workspace),
+            "collect": collect_payload,
+            "package_status": status["package_status"],
+            "next_stage": status["next_stage"],
+            "next_action": status["next_action"],
+        }
+    )
+    return collect_code
+
+
 def cmd_start(args: argparse.Namespace) -> int:
+    if not args.analysis_id:
+        return _start_versioned_requirement(args)
     init_code, init_payload = _capture_handler(
         cmd_init,
         argparse.Namespace(
@@ -1395,6 +1853,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             image_refs.append(candidate)
 
     content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    canonical_content_hash = _canonical_content_hash(normalized_text)
     sections = _split_sections(normalized_text, final_url)
     if not sections:
         print("document contains no non-empty sections", file=sys.stderr)
@@ -1471,6 +1930,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "fetched_at": _now(),
         "content_type": content_type,
         "sha256": content_hash,
+        "canonical_sha256": canonical_content_hash,
         "section_count": len(sections),
     }
 
@@ -1501,7 +1961,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
         _prompt_markdown(context, schema, image_schema),
     )
     manifest["context_id"] = context_id
-    manifest["content_sha256"] = content_hash
+    manifest["content_sha256"] = canonical_content_hash
+    manifest["raw_content_sha256"] = content_hash
     _record_stage_artifacts(
         manifest,
         "collect",
@@ -1692,7 +2153,7 @@ def cmd_plan_rule_analysis_chunks(args: argparse.Namespace) -> int:
             + "\n\n## 分块输入\n\n```json\n"
             + json.dumps(chunk_context, ensure_ascii=False, indent=2)
             + "\n```\n\n"
-            + "输出 rule-analysis JSON 时，顶层必须包含 \"chunk_id\": "
+            + '输出 rule-analysis JSON 时，顶层必须包含 "chunk_id": '
             + f"\"{chunk['chunk_id']}\"。\n",
         )
 
@@ -2540,7 +3001,7 @@ def _load_json(path: Path) -> dict[str, Any]:
         raise ValueError(f"JSON file is too large: {path}")
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict):
-        raise ValueError(f"JSON file must contain an object: {path}")  # noqa: TRY004
+        raise ValueError(f"JSON file must contain an object: {path}")
     return payload
 
 
@@ -3477,6 +3938,13 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
                 )
                 _set_stage(manifest, "consistency", "pending")
                 final_input_prepared = True
+    question_bundle = _write_question_bundle(workspace, manifest, payload)
+    _record_stage_artifacts(
+        manifest,
+        "consistency",
+        workspace,
+        ("questions.json", "questions.md", "questions.csv"),
+    )
     _save_manifest(manifest_path, manifest)
     _print(
         {
@@ -3484,6 +3952,7 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
             "mode": source.get("mode"),
             "conflicts": len(payload.get("conflicts") or []),
             "final_input_prepared": final_input_prepared,
+            "questions": len(question_bundle.get("issues") or []),
             "next_stage": _next_stage(manifest),
         }
     )
@@ -3728,6 +4197,367 @@ def _render_review(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _issue_fingerprint(
+    kind: str,
+    text: str,
+    related_rule_ids: list[str],
+    source: str,
+) -> str:
+    return "IQ-" + _sha_json(
+        {
+            "kind": kind,
+            "text": _normalize_text(text),
+            "related_rule_ids": related_rule_ids,
+            "source": source,
+        }
+    )[:12]
+
+
+def _collect_question_issues(
+    workspace: Path,
+    consistency: dict[str, Any],
+) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    draft_path = workspace / "rule-analysis.json"
+    if not draft_path.is_file():
+        draft_path = workspace / "rule-analysis.input.json"
+    try:
+        draft = _load_json(draft_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        draft = {}
+
+    for item in draft.get("questions") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        related = [str(value) for value in item.get("related_rule_ids") or []]
+        source = str(item.get("source") or "rule_analysis")
+        issues.append(
+            {
+                "kind": "question",
+                "text": text,
+                "reason": str(item.get("reason") or ""),
+                "impact": str(item.get("impact") or ""),
+                "source": source,
+                "related_rule_ids": related,
+                "blocking": True,
+                "fingerprint": _issue_fingerprint(
+                    "question",
+                    text,
+                    related,
+                    source,
+                ),
+            }
+        )
+
+    for item in draft.get("conflicts") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("topic") or "").strip()
+        if not text:
+            continue
+        related = [str(value) for value in item.get("rule_ids") or []]
+        severity = str(item.get("severity") or "")
+        source = "rule_analysis"
+        issues.append(
+            {
+                "kind": "conflict",
+                "text": text,
+                "reason": f"{item.get('kind') or 'other'} / {severity}".strip(" /"),
+                "impact": str(item.get("decision") or ""),
+                "source": source,
+                "related_rule_ids": related,
+                "blocking": severity != "minor",
+                "fingerprint": _issue_fingerprint(
+                    "conflict",
+                    text,
+                    related,
+                    source,
+                ),
+            }
+        )
+
+    for item in draft.get("gaps") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("desc") or "").strip()
+        if not text:
+            continue
+        related = [str(value) for value in item.get("affected_rule_ids") or []]
+        source = str(item.get("check_dimension") or "gap")
+        issues.append(
+            {
+                "kind": "gap",
+                "text": text,
+                "reason": str(item.get("reason") or ""),
+                "impact": "",
+                "source": source,
+                "related_rule_ids": related,
+                "blocking": False,
+                "fingerprint": _issue_fingerprint("gap", text, related, source),
+            }
+        )
+
+    for item in consistency.get("questions") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        related = [str(value) for value in item.get("related_rule_ids") or []]
+        source = "consistency"
+        issues.append(
+            {
+                "kind": "question",
+                "text": text,
+                "reason": str(item.get("reason") or ""),
+                "impact": str(item.get("impact") or ""),
+                "source": source,
+                "related_rule_ids": related,
+                "blocking": True,
+                "fingerprint": _issue_fingerprint(
+                    "question",
+                    text,
+                    related,
+                    source,
+                ),
+            }
+        )
+
+    for item in consistency.get("conflicts") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("topic") or "").strip()
+        if not text:
+            continue
+        related = [str(value) for value in item.get("rule_ids") or []]
+        severity = str(item.get("severity") or "")
+        source = "consistency"
+        issues.append(
+            {
+                "kind": "conflict",
+                "text": text,
+                "reason": str(item.get("reason") or ""),
+                "impact": severity,
+                "source": source,
+                "related_rule_ids": related,
+                "blocking": severity != "minor",
+                "fingerprint": _issue_fingerprint(
+                    "conflict",
+                    text,
+                    related,
+                    source,
+                ),
+            }
+        )
+
+    try:
+        images = _load_json(workspace / "images.json").get("images") or []
+        observations = {
+            str(item.get("image_id") or ""): item
+            for item in _load_json(workspace / "image-observations.json").get(
+                "images"
+            )
+            or []
+        }
+        reviews = {
+            str(item.get("image_id") or ""): item
+            for item in _load_json(workspace / "image-review.json").get("images")
+            or []
+        }
+    except (OSError, ValueError, json.JSONDecodeError):
+        images = []
+        observations = {}
+        reviews = {}
+    for image in images:
+        if not isinstance(image, dict):
+            continue
+        image_id = str(image.get("image_id") or "")
+        observation = observations.get(image_id) or {}
+        review = reviews.get(image_id) or {}
+        reasons: list[str] = []
+        if image.get("status") != "fetched":
+            reasons.append(str(image.get("error") or "图片未成功获取"))
+        if observation and not observation.get("complete"):
+            reasons.append("视觉观察不完整")
+        reasons.extend(
+            str(value)
+            for value in observation.get("uncertainty") or []
+            if str(value).strip()
+        )
+        if review.get("decision") == "defer":
+            reasons.append("图片评审暂缓")
+        elif images and observation and not review.get("decision"):
+            reasons.append("缺少图片评审决定")
+        if not reasons:
+            continue
+        text = f"图片 {image_id} 存在未决问题"
+        source = image_id
+        issues.append(
+            {
+                "kind": "image",
+                "text": text,
+                "reason": "；".join(reasons),
+                "impact": "可能遗漏图片中的业务规则",
+                "source": source,
+                "related_rule_ids": [],
+                "blocking": True,
+                "fingerprint": _issue_fingerprint("image", text, [], source),
+            }
+        )
+
+    deduplicated: dict[str, dict[str, Any]] = {}
+    for item in issues:
+        fingerprint = str(item["fingerprint"])
+        if fingerprint not in deduplicated:
+            deduplicated[fingerprint] = item
+            continue
+        existing = deduplicated[fingerprint]
+        existing["related_rule_ids"] = sorted(
+            {
+                *existing.get("related_rule_ids", []),
+                *item.get("related_rule_ids", []),
+            }
+        )
+        existing["source"] = "; ".join(
+            sorted(
+                {
+                    *str(existing.get("source") or "").split("; "),
+                    *str(item.get("source") or "").split("; "),
+                }
+            )
+        )
+    ordered = sorted(
+        deduplicated.values(),
+        key=lambda item: (
+            ["conflict", "question", "image", "gap"].index(str(item["kind"])),
+            str(item["text"]),
+        ),
+    )
+    for index, item in enumerate(ordered, start=1):
+        item["id"] = f"Q-{index:02d}"
+    return ordered
+
+
+def _write_question_bundle(
+    workspace: Path,
+    manifest: dict[str, Any],
+    consistency: dict[str, Any],
+) -> dict[str, Any]:
+    issues = _collect_question_issues(workspace, consistency)
+    payload = {
+        "schema_version": 1,
+        "context_id": str(manifest.get("context_id") or ""),
+        "requirement_id": str(manifest.get("requirement_id") or ""),
+        "version_label": str(manifest.get("version_label") or ""),
+        "content_sha256": str(manifest.get("content_sha256") or ""),
+        "generated_at": _now(),
+        "question_set_sha256": _sha_json(issues),
+        "issues": issues,
+    }
+    _write_json(workspace / "questions.json", payload)
+    lines = [
+        "# 需求问题清单",
+        "",
+        f"- 需求版本：{payload['version_label'] or '未版本化'}",
+        f"- 问题数量：{len(issues)}",
+        f"- 阻塞问题：{sum(1 for item in issues if item['blocking'])}",
+        "",
+        "| 编号 | 类别 | 问题 | 影响/原因 | 关联规则 | 来源 | 阻塞 |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for item in issues:
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    str(item["id"]),
+                    str(item["kind"]),
+                    str(item["text"]).replace("|", r"\|"),
+                    str(item.get("impact") or item.get("reason") or "").replace(
+                        "|",
+                        r"\|",
+                    ),
+                    ", ".join(item.get("related_rule_ids") or []) or "-",
+                    str(item.get("source") or "-").replace("|", r"\|"),
+                    "是" if item.get("blocking") else "否",
+                ]
+            )
+            + " |"
+        )
+    if not issues:
+        lines.append("| - | - | 无待确认问题 | - | - | - | 否 |")
+    _write_text(workspace / "questions.md", "\n".join(lines) + "\n")
+    csv_buffer = io.StringIO(newline="")
+    writer = csv.writer(csv_buffer)
+    writer.writerow(
+        [
+            "id",
+            "kind",
+            "question",
+            "reason",
+            "impact",
+            "related_rule_ids",
+            "source",
+            "blocking",
+            "fingerprint",
+        ]
+    )
+    for item in issues:
+        writer.writerow(
+            [
+                item["id"],
+                item["kind"],
+                item["text"],
+                item.get("reason") or "",
+                item.get("impact") or "",
+                ",".join(item.get("related_rule_ids") or []),
+                item.get("source") or "",
+                "true" if item.get("blocking") else "false",
+                item.get("fingerprint") or "",
+            ]
+        )
+    _write_text(workspace / "questions.csv", csv_buffer.getvalue())
+
+    parent_value = str(manifest.get("parent_workspace") or "")
+    if parent_value:
+        parent_questions = Path(parent_value) / "questions.json"
+        if parent_questions.is_file():
+            try:
+                previous = _load_json(parent_questions)
+                previous_issues = {
+                    str(item.get("fingerprint") or ""): item
+                    for item in previous.get("issues") or []
+                    if isinstance(item, dict)
+                }
+                current_issues = {
+                    str(item.get("fingerprint") or ""): item for item in issues
+                }
+                comparison = {
+                    "schema_version": 1,
+                    "parent_version": previous.get("version_label"),
+                    "current_version": payload["version_label"],
+                    "resolved": [
+                        previous_issues[key]
+                        for key in sorted(previous_issues.keys() - current_issues.keys())
+                    ],
+                    "new": [
+                        current_issues[key]
+                        for key in sorted(current_issues.keys() - previous_issues.keys())
+                    ],
+                    "persisting": [
+                        current_issues[key]
+                        for key in sorted(current_issues.keys() & previous_issues.keys())
+                    ],
+                }
+                _write_json(workspace / "version-comparison.json", comparison)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+    return payload
+
+
 def cmd_finalize(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
@@ -3735,6 +4565,12 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
+    archive_requested = bool(getattr(args, "archive", False))
+    archive_reviewer = str(getattr(args, "reviewer", "") or "").strip()
+    archive_note = str(
+        getattr(args, "note", "")
+        or "确认问题后按现状归档，不修改需求文档。"
+    ).strip()
     _remove_files(workspace, ("rules.draft.json", "rules.draft.md"))
     try:
         context = _load_json(workspace / "context.json")
@@ -3805,6 +4641,13 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         errors.append("final consistency scan is stale for the current rule set")
     if consistency_scan and consistency_scan.get("input_sha256") != current_consistency_hash:
         errors.append("final consistency scan hash does not match the current rule set")
+    question_bundle = _write_question_bundle(
+        workspace,
+        manifest,
+        consistency_scan,
+    )
+    if archive_requested and not archive_reviewer:
+        errors.append("--reviewer is required when using --archive")
     diagnostics = {
         "valid": not errors,
         "errors": errors,
@@ -3827,16 +4670,52 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     _write_json(workspace / "rules.draft.json", normalized)
     evidence["consistency"] = consistency_scan
     _write_json(workspace / "evidence.json", evidence)
-    package_status = "incomplete" if image_incomplete else "complete"
+    archive_record: dict[str, Any] = {}
+    if archive_requested:
+        archive_record = {
+            "schema_version": 1,
+            "context_id": str(context.get("context_id") or ""),
+            "requirement_id": str(manifest.get("requirement_id") or ""),
+            "version_label": str(manifest.get("version_label") or ""),
+            "archived_at": _now(),
+            "archived_by": archive_reviewer,
+            "note": archive_note,
+            "decision": "accepted_without_requirement_revision",
+            "open_issues": question_bundle.get("issues") or [],
+            "question_set_sha256": question_bundle.get(
+                "question_set_sha256"
+            ),
+        }
+        normalized["archive"] = {
+            "archived_at": archive_record["archived_at"],
+            "archived_by": archive_reviewer,
+            "note": archive_note,
+            "decision": archive_record["decision"],
+        }
+        _write_json(workspace / "archive.json", archive_record)
+        _write_json(workspace / "rules.draft.json", normalized)
+    package_status = (
+        "archived"
+        if archive_requested
+        else ("incomplete" if image_incomplete else "complete")
+    )
+    review_text = _render_review(
+        normalized,
+        evidence,
+        package_status,
+        warnings,
+        image_evidence,
+    )
+    if archive_record:
+        review_text += (
+            "\n## 归档决定\n\n"
+            f"- 归档人：{archive_reviewer}\n"
+            f"- 归档说明：{archive_note}\n"
+            f"- 未改版需求文档，保留未决问题 {len(archive_record['open_issues'])} 项\n"
+        )
     _write_text(
         workspace / "rules.draft.md",
-        _render_review(
-            normalized,
-            evidence,
-            package_status,
-            warnings,
-            image_evidence,
-        ),
+        review_text,
     )
     _record_stage_artifacts(
         manifest,
@@ -3855,8 +4734,21 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "context.merged.json",
             "image-evidence.json",
             "diagnostics.json",
+            "questions.json",
+            "questions.md",
+            "questions.csv",
+            "version-comparison.json",
+            "archive.json",
         ),
     )
+    if archive_record:
+        manifest["archive"] = {
+            "archived_at": archive_record["archived_at"],
+            "archived_by": archive_reviewer,
+            "note": archive_note,
+            "decision": archive_record["decision"],
+            "open_issue_count": len(archive_record["open_issues"]),
+        }
     manifest["package_status"] = package_status
     _set_stage(manifest, "finalize", "complete")
     _save_manifest(manifest_path, manifest)
@@ -3864,6 +4756,8 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         {
             "finalized": True,
             "package_status": package_status,
+            "archived": bool(archive_record),
+            "open_issues": len(question_bundle.get("issues") or []),
             "workspace": str(workspace),
         }
     )
@@ -3901,7 +4795,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     start.add_argument("--project", required=True, help="project root")
     start.add_argument("--input", required=True, help="document URL or local path")
-    start.add_argument("--analysis-id", help="stable analysis identifier")
+    start.add_argument(
+        "--requirement-id",
+        help="stable requirement identifier; defaults to a source-derived id",
+    )
+    start.add_argument("--name", dest="requirement_name", help="requirement display name")
+    start.add_argument(
+        "--analysis-id",
+        help="legacy explicit analysis identifier; bypasses requirement versioning",
+    )
     start.add_argument(
         "--force",
         action="store_true",
@@ -3953,7 +4855,12 @@ def build_parser() -> argparse.ArgumentParser:
     init.set_defaults(handler=cmd_init)
 
     status = commands.add_parser("status", help="show analysis workspace status")
-    status.add_argument("--workspace", required=True, help="analysis workspace")
+    status.add_argument("--workspace", help="analysis workspace")
+    status.add_argument("--project", help="project root for requirement lookup")
+    status.add_argument("--requirement", help="requirement id")
+    status.add_argument("--name", help="requirement display name or partial name")
+    status.add_argument("--source", help="requirement source path or URL")
+    status.add_argument("--version", type=int, help="requirement version number")
     status.set_defaults(handler=cmd_status)
 
     resume = commands.add_parser("resume")
@@ -4069,6 +4976,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     finalize = commands.add_parser("finalize")
     finalize.add_argument("--workspace", required=True, help="analysis workspace")
+    finalize.add_argument(
+        "--archive",
+        action="store_true",
+        help="archive confirmed open issues without revising the requirement document",
+    )
+    finalize.add_argument("--reviewer", help="archive reviewer name")
+    finalize.add_argument("--note", help="archive decision note")
     finalize.set_defaults(handler=cmd_finalize)
 
     finish = commands.add_parser(
@@ -4076,11 +4990,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="render the review package (shortcut for finalize)",
     )
     finish.add_argument("--workspace", required=True, help="analysis workspace")
+    finish.add_argument(
+        "--archive",
+        action="store_true",
+        help="archive confirmed open issues without revising the requirement document",
+    )
+    finish.add_argument("--reviewer", help="archive reviewer name")
+    finish.add_argument("--note", help="archive decision note")
     finish.set_defaults(handler=cmd_finalize)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
     return int(args.handler(args))
 

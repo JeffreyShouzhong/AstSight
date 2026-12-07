@@ -1,0 +1,420 @@
+[
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 21,
+      "row": 1506
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 20,
+      "row": 1506
+    },
+    "message": "String contains ambiguous `；` (FULLWIDTH SEMICOLON). Did you mean `;` (SEMICOLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 1506,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 21,
+      "row": 1774
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 20,
+      "row": 1774
+    },
+    "message": "String contains ambiguous `（` (FULLWIDTH LEFT PARENTHESIS). Did you mean `(` (LEFT PARENTHESIS)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 1774,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 24,
+      "row": 1774
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 23,
+      "row": 1774
+    },
+    "message": "String contains ambiguous `）` (FULLWIDTH RIGHT PARENTHESIS). Did you mean `)` (RIGHT PARENTHESIS)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 1774,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 31,
+      "row": 1775
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 30,
+      "row": 1775
+    },
+    "message": "String contains ambiguous `，` (FULLWIDTH COMMA). Did you mean `,` (COMMA)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 1775,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 44,
+      "row": 1775
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 43,
+      "row": 1775
+    },
+    "message": "String contains ambiguous `，` (FULLWIDTH COMMA). Did you mean `,` (COMMA)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 1775,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 58,
+      "row": 1776
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 57,
+      "row": 1776
+    },
+    "message": "String contains ambiguous `，` (FULLWIDTH COMMA). Did you mean `,` (COMMA)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 1776,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 32,
+      "row": 1922
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 31,
+      "row": 1922
+    },
+    "message": "String contains ambiguous `；` (FULLWIDTH SEMICOLON). Did you mean `;` (SEMICOLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 1922,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 40,
+      "row": 2012
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 39,
+      "row": 2012
+    },
+    "message": "String contains ambiguous `；` (FULLWIDTH SEMICOLON). Did you mean `;` (SEMICOLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 2012,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 45,
+      "row": 2012
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 44,
+      "row": 2012
+    },
+    "message": "String contains ambiguous `！` (FULLWIDTH EXCLAMATION MARK). Did you mean `!` (EXCLAMATION MARK)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 2012,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 50,
+      "row": 2012
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 49,
+      "row": 2012
+    },
+    "message": "String contains ambiguous `？` (FULLWIDTH QUESTION MARK). Did you mean `?` (QUESTION MARK)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 2012,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 40,
+      "row": 2156
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 39,
+      "row": 2156
+    },
+    "message": "String contains ambiguous `，` (FULLWIDTH COMMA). Did you mean `,` (COMMA)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 2156,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 36,
+      "row": 4068
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 35,
+      "row": 4068
+    },
+    "message": "String contains ambiguous `：` (FULLWIDTH COLON). Did you mean `:` (COLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4068,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 42,
+      "row": 4068
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 41,
+      "row": 4068
+    },
+    "message": "String contains ambiguous `；` (FULLWIDTH SEMICOLON). Did you mean `;` (SEMICOLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4068,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 49,
+      "row": 4097
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 48,
+      "row": 4097
+    },
+    "message": "String contains ambiguous `；` (FULLWIDTH SEMICOLON). Did you mean `;` (SEMICOLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4097,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 29,
+      "row": 4402
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 28,
+      "row": 4402
+    },
+    "message": "String contains ambiguous `；` (FULLWIDTH SEMICOLON). Did you mean `;` (SEMICOLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4402,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 18,
+      "row": 4464
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 17,
+      "row": 4464
+    },
+    "message": "String contains ambiguous `：` (FULLWIDTH COLON). Did you mean `:` (COLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4464,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 18,
+      "row": 4465
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 17,
+      "row": 4465
+    },
+    "message": "String contains ambiguous `：` (FULLWIDTH COLON). Did you mean `:` (COLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4465,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 18,
+      "row": 4466
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 17,
+      "row": 4466
+    },
+    "message": "String contains ambiguous `：` (FULLWIDTH COLON). Did you mean `:` (COLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4466,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 24,
+      "row": 4572
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 23,
+      "row": 4572
+    },
+    "message": "String contains ambiguous `，` (FULLWIDTH COMMA). Did you mean `,` (COMMA)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4572,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 21,
+      "row": 4712
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 20,
+      "row": 4712
+    },
+    "message": "String contains ambiguous `：` (FULLWIDTH COLON). Did you mean `:` (COLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4712,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 22,
+      "row": 4713
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 21,
+      "row": 4713
+    },
+    "message": "String contains ambiguous `：` (FULLWIDTH COLON). Did you mean `:` (COLON)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4713,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  },
+  {
+    "cell": null,
+    "code": "RUF001",
+    "end_location": {
+      "column": 25,
+      "row": 4714
+    },
+    "filename": "D:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+    "fix": null,
+    "location": {
+      "column": 24,
+      "row": 4714
+    },
+    "message": "String contains ambiguous `，` (FULLWIDTH COMMA). Did you mean `,` (COMMA)?",
+    "name": "ambiguous-unicode-character-string",
+    "noqa_row": 4714,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/ambiguous-unicode-character-string"
+  }
+]

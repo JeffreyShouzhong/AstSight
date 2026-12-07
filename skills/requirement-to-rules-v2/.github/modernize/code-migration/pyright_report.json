@@ -1,0 +1,110 @@
+{
+    "version": "1.1.414",
+    "time": "1796625720951",
+    "generalDiagnostics": [
+        {
+            "file": "d:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+            "severity": "error",
+            "message": "Cannot access attribute \"append\" for class \"int\"\n  Attribute \"append\" is unknown",
+            "range": {
+                "start": {
+                    "line": 3343,
+                    "character": 37
+                },
+                "end": {
+                    "line": 3343,
+                    "character": 43
+                }
+            },
+            "rule": "reportAttributeAccessIssue"
+        },
+        {
+            "file": "d:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+            "severity": "error",
+            "message": "\"append\" is not a known attribute of \"None\"",
+            "range": {
+                "start": {
+                    "line": 3343,
+                    "character": 37
+                },
+                "end": {
+                    "line": 3343,
+                    "character": 43
+                }
+            },
+            "rule": "reportOptionalMemberAccess"
+        },
+        {
+            "file": "d:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+            "severity": "error",
+            "message": "Cannot access attribute \"append\" for class \"str\"\n  Attribute \"append\" is unknown",
+            "range": {
+                "start": {
+                    "line": 3343,
+                    "character": 37
+                },
+                "end": {
+                    "line": 3343,
+                    "character": 43
+                }
+            },
+            "rule": "reportAttributeAccessIssue"
+        },
+        {
+            "file": "d:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+            "severity": "error",
+            "message": "Object of type \"None\" cannot be used as iterable value",
+            "range": {
+                "start": {
+                    "line": 3388,
+                    "character": 28
+                },
+                "end": {
+                    "line": 3388,
+                    "character": 44
+                }
+            },
+            "rule": "reportOptionalIterable"
+        },
+        {
+            "file": "d:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+            "severity": "error",
+            "message": "\"int\" is not iterable\n  \"__iter__\" method not defined",
+            "range": {
+                "start": {
+                    "line": 3388,
+                    "character": 28
+                },
+                "end": {
+                    "line": 3388,
+                    "character": 44
+                }
+            },
+            "rule": "reportGeneralTypeIssues"
+        },
+        {
+            "file": "d:\\Code\\AstSight-main\\skills\\requirement-to-rules-v2\\scripts\\rules_skill.py",
+            "severity": "error",
+            "message": "\"int\" is not iterable\n  \"__iter__\" method not defined",
+            "range": {
+                "start": {
+                    "line": 3428,
+                    "character": 16
+                },
+                "end": {
+                    "line": 3428,
+                    "character": 42
+                }
+            },
+            "rule": "reportGeneralTypeIssues"
+        }
+    ],
+    "summary": {
+        "filesAnalyzed": 1,
+        "errorCount": 6,
+        "warningCount": 0,
+        "informationCount": 0,
+        "timeInSec": 2.58
+    }
+}
+
