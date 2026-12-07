@@ -1,9 +1,9 @@
 ---
-name: requirement-to-rules-v2
+name: 需求拆解分析
 description: 从需求文档 URL 或本地文档生成可评审的业务规则草稿。宿主 Agent 使用自身模型和视觉能力完成语义分析，Skill 负责输入快照、阶段编排、确定性校验与评审产物。
 ---
 
-# Requirement to Rules v2
+# 需求拆解分析
 
 该 Skill 是独立、可移植的需求规则分析编排层。
 

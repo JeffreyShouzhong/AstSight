@@ -1,4 +1,4 @@
-# Requirement to Rules v2
+# 需求拆解分析
 
 可移植的需求规则分析 Skill。语义分析和图片理解由安装它的 Agent 模型完成；Skill 只提供确定性编排、快照、校验和评审产物。
 

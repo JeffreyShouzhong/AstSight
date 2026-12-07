@@ -20,7 +20,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-SKILL_NAME = "requirement-to-rules-v2"
+SKILL_NAME = "需求拆解分析"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = Path(".requirement-rules") / "runs"
 PROJECT_RULES_ROOT = Path(".requirement-rules")

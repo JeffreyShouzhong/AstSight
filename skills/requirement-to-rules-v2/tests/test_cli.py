@@ -258,7 +258,7 @@ def test_installed_skill_can_initialize_analysis_workspace(tmp_path: Path) -> No
     result = run_cli("install", "--target", str(install_root))
     assert result.returncode == 0, result.stderr
 
-    installed = install_root / "requirement-to-rules-v2"
+    installed = install_root / "需求拆解分析"
     installed_cli = installed / "scripts" / "rules_skill.py"
     assert (installed / "SKILL.md").is_file()
     assert installed_cli.is_file()
@@ -300,7 +300,7 @@ def test_status_and_resume_recognize_existing_workspace(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
 
-    installed_cli = install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+    installed_cli = install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     init = subprocess.run(
         [
             sys.executable,
@@ -394,7 +394,7 @@ def test_markdown_url_produces_rule_analysis_review_package(tmp_path: Path) -> N
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+            install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
         )
 
         init = subprocess.run(
@@ -563,7 +563,7 @@ def test_complete_rule_analysis_contract_creates_bilingual_evidence_and_conflict
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -862,7 +862,7 @@ def test_html_images_are_snapshotted_and_observed_by_host_model(
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+            install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -998,7 +998,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+            install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -1218,7 +1218,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1415,7 +1415,7 @@ def test_agent_adapters_share_one_implementation_and_legacy_is_deprecated(
     implementations = [
         (
             root
-            / "requirement-to-rules-v2"
+            / "需求拆解分析"
             / "scripts"
             / "rules_skill.py"
         ).read_bytes()
@@ -1431,12 +1431,12 @@ def test_agent_adapters_share_one_implementation_and_legacy_is_deprecated(
         manifest = json.loads(
             (
                 root
-                / "requirement-to-rules-v2"
+                / "需求拆解分析"
                 / ".install-manifest.json"
             ).read_text(encoding="utf-8")
         )
         assert manifest["agent"] == agent
-        assert manifest["name"] == "requirement-to-rules-v2"
+        assert manifest["name"] == "需求拆解分析"
 
     legacy = (
         Path(__file__).resolve().parents[3]
@@ -1446,7 +1446,7 @@ def test_agent_adapters_share_one_implementation_and_legacy_is_deprecated(
         / "SKILL.md"
     ).read_text(encoding="utf-8")
     assert "已弃用" in legacy
-    assert "requirement-to-rules-v2" in legacy
+    assert "需求拆解分析" in legacy
     assert "disable-model-invocation: true" in legacy
 
 
@@ -1460,7 +1460,7 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1614,7 +1614,7 @@ def test_consistency_input_excludes_original_relation_evidence(tmp_path: Path) -
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1744,7 +1744,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1976,7 +1976,7 @@ def test_merge_rule_analysis_chunks_rejects_missing_planned_chunk(tmp_path: Path
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2098,7 +2098,7 @@ def test_plan_rule_analysis_chunks_splits_oversized_section_without_truncation(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2181,7 +2181,7 @@ def test_review_markdown_shows_consistency_and_unresolved_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2502,7 +2502,7 @@ def test_collect_is_cached_and_force_invalidates_downstream(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2616,7 +2616,7 @@ def test_local_directory_with_single_document_collects_relative_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2689,7 +2689,7 @@ def test_html_collection_preserves_tables_code_and_responsive_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2752,7 +2752,7 @@ def test_rule_tokens_outside_quote_are_hard_errors(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2869,7 +2869,7 @@ def test_remote_html_cannot_exfiltrate_local_file_images(tmp_path: Path) -> None
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+            install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -2931,7 +2931,7 @@ def test_final_consistency_requires_initial_scan(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3043,7 +3043,7 @@ def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3146,7 +3146,7 @@ def test_image_review_preserves_initial_consistency_scan(tmp_path: Path) -> None
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3361,7 +3361,7 @@ def test_review_policy_auto_ignores_only_confident_non_rule_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3511,7 +3511,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     started = subprocess.run(
         [
@@ -3716,7 +3716,7 @@ def test_submit_combined_analysis_ingests_images_before_rule_analysis(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     started = subprocess.run(
         [
@@ -3883,7 +3883,7 @@ def test_start_versions_requirement_directory_and_status_lookup(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
 
     def start() -> subprocess.CompletedProcess[str]:
@@ -3995,7 +3995,7 @@ def test_question_bundle_and_archive_without_requirement_revision(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "requirement-to-rules-v2" / "scripts" / "rules_skill.py"
+        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
     )
     started = subprocess.run(
         [
