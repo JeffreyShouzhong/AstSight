@@ -20,7 +20,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-SKILL_NAME = "需求拆解分析"
+SKILL_NAME = "requirement-refiner"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = Path(".requirement-rules") / "runs"
 PROJECT_RULES_ROOT = Path(".requirement-rules")
@@ -3620,6 +3620,7 @@ def _build_initial_consistency_input(
         "mode": "candidates",
         "changed_rule_ids": [],
         "rules": rules,
+        "conflicts": draft.get("conflicts") or [],
         "questions": draft.get("questions") or [],
         "gaps": draft.get("gaps") or [],
     }
@@ -3689,6 +3690,7 @@ def _build_final_consistency_input(
             "mode": "final",
             "changed_rule_ids": changed_rule_ids,
             "rules": rules,
+            "conflicts": normalized.get("conflicts") or [],
             "questions": normalized.get("questions") or [],
             "gaps": normalized.get("gaps") or [],
         },
@@ -4220,6 +4222,12 @@ def _render_review(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _issue_kind_bucket(kind: str) -> str:
+    if kind in ("conflict", "question"):
+        return "conflict_question"
+    return kind
+
+
 def _issue_fingerprint(
     kind: str,
     text: str,
@@ -4228,10 +4236,9 @@ def _issue_fingerprint(
 ) -> str:
     return "IQ-" + _sha_json(
         {
-            "kind": kind,
+            "kind": _issue_kind_bucket(kind),
             "text": _normalize_text(text),
-            "related_rule_ids": related_rule_ids,
-            "source": source,
+            "related_rule_ids": sorted(set(related_rule_ids)),
         }
     )[:12]
 
@@ -4431,13 +4438,18 @@ def _collect_question_issues(
             }
         )
 
-    deduplicated: dict[str, dict[str, Any]] = {}
-    for item in issues:
-        fingerprint = str(item["fingerprint"])
-        if fingerprint not in deduplicated:
-            deduplicated[fingerprint] = item
-            continue
-        existing = deduplicated[fingerprint]
+    def _merge_issue(existing: dict[str, Any], item: dict[str, Any]) -> None:
+        if item.get("kind") == "conflict" and existing.get("kind") != "conflict":
+            existing["kind"] = "conflict"
+            if str(item.get("text") or "").strip():
+                existing["text"] = item["text"]
+        elif (
+            str(item.get("kind")) != "conflict"
+            and str(existing.get("kind")) != "conflict"
+            and len(str(item.get("text") or ""))
+            > len(str(existing.get("text") or ""))
+        ):
+            existing["text"] = item["text"]
         existing["related_rule_ids"] = sorted(
             {
                 *existing.get("related_rule_ids", []),
@@ -4452,8 +4464,40 @@ def _collect_question_issues(
                 }
             )
         )
+        existing["blocking"] = bool(existing.get("blocking") or item.get("blocking"))
+        for key in ("reason", "impact"):
+            parts: list[str] = []
+            for value in (str(existing.get(key) or ""), str(item.get(key) or "")):
+                value = value.strip()
+                if value and value not in parts:
+                    parts.append(value)
+            if parts:
+                existing[key] = "\uff1b".join(parts)
+
+    deduplicated: dict[str, dict[str, Any]] = {}
+    for item in issues:
+        fingerprint = str(item["fingerprint"])
+        if fingerprint not in deduplicated:
+            deduplicated[fingerprint] = item
+            continue
+        _merge_issue(deduplicated[fingerprint], item)
+
+    # 同桶 + 同一组关联规则 = 同一根因，即使 kind/text/source 不同也合并。
+    by_ruleset: dict[tuple[str, ...] | tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+    for item in deduplicated.values():
+        rules = tuple(sorted(set(item.get("related_rule_ids") or [])))
+        key = (
+            (_issue_kind_bucket(str(item["kind"])), rules)
+            if rules
+            else (str(item["fingerprint"]),)
+        )
+        if key not in by_ruleset:
+            by_ruleset[key] = item
+            continue
+        _merge_issue(by_ruleset[key], item)
+
     ordered = sorted(
-        deduplicated.values(),
+        by_ruleset.values(),
         key=lambda item: (
             ["conflict", "question", "image", "gap"].index(str(item["kind"])),
             str(item["text"]),
@@ -4461,6 +4505,32 @@ def _collect_question_issues(
     )
     for index, item in enumerate(ordered, start=1):
         item["id"] = f"Q-{index:02d}"
+
+    rules_by_id: dict[str, dict[str, Any]] = {
+        str(rule.get("rule_id") or ""): rule
+        for rule in draft.get("rules") or []
+        if isinstance(rule, dict)
+    }
+    for item in ordered:
+        evidence: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for rid in item.get("related_rule_ids") or []:
+            rule = rules_by_id.get(str(rid))
+            if not rule:
+                continue
+            source = rule.get("source")
+            if not isinstance(source, dict):
+                continue
+            section = str(source.get("section") or "").strip()
+            quote = str(source.get("quote") or "").strip()
+            if not section and not quote:
+                continue
+            key = (section, quote)
+            if key in seen:
+                continue
+            seen.add(key)
+            evidence.append({"rule_id": str(rid), "section": section, "quote": quote})
+        item["evidence"] = evidence
     return ordered
 
 
@@ -4512,6 +4582,18 @@ def _write_question_bundle(
         )
     if not issues:
         lines.append("| - | - | 无待确认问题 | - | - | - | 否 |")
+    if issues:
+        lines.extend(["", "## 原文证据", ""])
+        for item in issues:
+            evidence = item.get("evidence") or []
+            if not evidence:
+                continue
+            lines.append(f"- {item['id']}\uff1a")
+            for entry in evidence:
+                rid = str(entry.get("rule_id") or "")
+                section = str(entry.get("section") or "").replace("|", r"\|")
+                quote = str(entry.get("quote") or "").replace("|", r"\|")
+                lines.append(f"  - {rid}\uff08{section}\uff09\uff1a{quote}")
     _write_text(workspace / "questions.md", "\n".join(lines) + "\n")
     csv_buffer = io.StringIO(newline="")
     writer = csv.writer(csv_buffer)
@@ -4524,11 +4606,16 @@ def _write_question_bundle(
             "impact",
             "related_rule_ids",
             "source",
+            "evidence",
             "blocking",
             "fingerprint",
         ]
     )
     for item in issues:
+        evidence = "\uff1b".join(
+            f"{entry.get('rule_id') or ''}:{entry.get('section') or ''}|{entry.get('quote') or ''}"
+            for entry in item.get("evidence") or []
+        )
         writer.writerow(
             [
                 item["id"],
@@ -4538,6 +4625,7 @@ def _write_question_bundle(
                 item.get("impact") or "",
                 ",".join(item.get("related_rule_ids") or []),
                 item.get("source") or "",
+                evidence,
                 "true" if item.get("blocking") else "false",
                 item.get("fingerprint") or "",
             ]
@@ -4649,6 +4737,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             else []
         ),
         "rules": current_rules,
+        "conflicts": normalized.get("conflicts") or [],
         "questions": normalized.get("questions") or [],
         "gaps": normalized.get("gaps") or [],
     }
