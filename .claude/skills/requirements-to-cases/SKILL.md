@@ -1,9 +1,12 @@
 ---
 name: requirements-to-cases
+disable-model-invocation: true
 description: 把需求文档 + OpenAPI 转成 AstSight 规则库与用例草案（rules.draft.json / cases.draft.json），只生成草案并导入待审 proposal，绝不自动批准。用于用户要求“从需求生成接口测试用例 / 需求转用例 / 生成 cases.draft.json”时。
 ---
 
 # 需求 → 规则 → AstSight 用例草案
+
+> **已弃用。** 请安装并使用 `business-test-case-design`。本目录仅保留历史实现和迁移参考。
 
 这个 Skill 是 AstSight 的薄包装：**只负责生成规则草案、用例草案和待审 proposal，审核与批准必须由人完成。**
 

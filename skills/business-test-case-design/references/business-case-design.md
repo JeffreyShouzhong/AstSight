@@ -1,0 +1,168 @@
+# 业务用例设计契约
+
+## 目标
+
+从已校验的 `business-model.json` 和 `scenario-matrix.json` 把业务场景展开为详细测试用例。输出供人工审核，不输出代码级测试。
+
+只输出一个 JSON object，不输出 Markdown 围栏、解释或额外文本。
+
+## 来源优先级
+
+1. 需求文档描述业务目标、角色、流程、范围和可观察结果。
+2. 规则文档描述条件、约束、状态变化、异常和审批逻辑。
+3. 技术文档只补充系统边界、渠道、数据、时序和风险。
+
+需求或规则没有写出的行为，不得仅凭技术实现或行业经验补成测试预期。无法确认时写入 `questions` 或 `uncovered_items`。
+
+用例只负责把场景变成可执行步骤。不得新增行为模型中没有依据的规则或场景；需要新增时先回到 `submit-model`。
+
+默认优先展开 `must` 场景形成核心覆盖集。`should` 和 `may` 场景可以暂不展开，框架会写入 `deferred_scenarios`；`must` 场景必须展开或写入 `uncovered_scenarios`。
+
+## 输出结构
+
+```json
+{
+  "schema_version": 1,
+  "context_id": "<照抄 context.json>",
+  "scope": {
+    "in_scope": ["..."],
+    "out_of_scope": ["..."]
+  },
+  "cases": [
+    {
+      "case_key": "pending_partner_cannot_sign",
+      "title": "审核未通过的合伙人不能进入签约",
+      "objective": "验证审核未通过时签约入口被业务规则拦截",
+      "scenario_keys": ["pending_partner_negative"],
+      "scenario_type": "negative",
+      "priority": "P0",
+      "requirement_refs": ["REQ-..."],
+      "rule_refs": ["BR-..."],
+      "technical_refs": [],
+      "roles": ["合伙人"],
+      "channels": ["Web"],
+      "preconditions": ["合伙人状态为审核未通过"],
+      "test_data": {
+        "partner_status": "rejected"
+      },
+      "steps": [
+        {
+          "action": "使用审核未通过的合伙人账号登录",
+          "expected_results": ["成功进入待审核合伙人首页"]
+        },
+        {
+          "action": "尝试进入签约页面",
+          "expected_results": [
+            "系统拒绝进入签约页面",
+            "合伙人看到业务文档规定的不可签约提示"
+          ]
+        }
+      ],
+      "postconditions": [],
+      "risk": "高：错误放行会造成不合规签约",
+      "assumptions": [],
+      "notes": ""
+    }
+  ],
+  "uncovered_items": [
+    {
+      "target_id": "BR-...",
+      "reason": "规则未定义具体提示文案，无法形成可判定预期"
+    }
+  ],
+  "uncovered_scenarios": [
+    {
+      "scenario_key": "pending_partner_boundary",
+      "reason": "业务文档没有定义边界条件"
+    }
+  ],
+  "questions": [
+    {
+      "question_key": "contract_review_pending_notice",
+      "text": "审核未通过时用户看到的提示文案是什么？",
+      "reason": "需求和技术文档描述不一致",
+      "impact": "影响用例预期结果",
+      "target_ids": ["REQ-...", "BR-..."]
+    }
+  ]
+}
+```
+
+## 用例字段规则
+
+- `case_key`：稳定业务标识，匹配 `^[a-z][a-z0-9_]{2,63}$`，同一输出内唯一。
+- `title`：业务人员能理解的一句话。
+- `objective`：说明该用例验证什么业务结论。
+- `scenario_keys`：至少一个，必须存在于 `scenario-matrix.json`。
+- `scenario_type`：只能使用：
+  - `positive`
+  - `negative`
+  - `boundary`
+  - `decision`
+  - `state_transition`
+  - `permission`
+  - `idempotency`
+  - `data_consistency`
+  - `integration`
+  - `notification`
+  - `audit`
+  - `other`
+- `priority`：`P0`、`P1`、`P2` 或 `P3`。
+- `requirement_refs`：至少一个 `REQ-` 覆盖目标。
+- `rule_refs`：至少一个 `BR-` 覆盖目标。
+- `technical_refs`：可选，只能引用 `context.json` 中的技术文档 `doc_id`。
+- `steps`：至少两步。每一步必须包含 `action` 和至少一条 `expected_results`，按业务人员实际操作顺序描述。
+- `preconditions`、`postconditions`、`assumptions`：字符串数组。
+- `test_data`：对象、数组或字符串；没有具体数据时使用空对象。
+- `uncovered_scenarios`：业务模型中的每个场景都必须展开为用例，或在此处写明未展开原因。
+
+不得输出审核决定、审核人、审核时间或框架生成字段。
+
+## 覆盖目标
+
+`coverage-targets.json` 中的每个 `include=true` 目标必须满足以下之一：
+
+- 被至少一条用例的 `requirement_refs` 或 `rule_refs` 引用；
+- 出现在 `uncovered_items` 并写明原因。
+
+不得为了消除未覆盖而硬凑用例。技术文档不进入覆盖分母。
+
+## 场景设计
+
+场景设计已在行为模型阶段完成。本阶段只需选择要展开为详细用例的场景，并保证步骤级预期清晰可观察：
+
+1. 每个操作步骤说明用户或业务人员做什么。
+2. 每个步骤给出该步骤完成后立即可观察的结果。
+3. 最终业务状态放到最后一步预期或 `postconditions`。
+4. 一个步骤只验证与该动作直接相关的结果，不把后续状态提前写入。
+5. 不得在用例阶段新增行为模型中不存在的场景。
+
+### 可判定预期
+
+只使用需求、规则或人工已确认问题中的具体预期。文档只写“系统应校验”而没有说明拒绝后的业务表现时，应提出问题或声明未覆盖，不能猜测提示文案、状态或处理结果。
+
+## 用例质量
+
+- 一个用例只承担一个清晰测试目标。
+- 每一步都有明确动作和预期，避免多个模糊结果混在一个步骤中。
+- 同一规则、同一前置状态、同一关键数据和同一预期不应重复生成。
+- 异常用例应说明被改变的唯一关键条件。
+- 前置数据由用例自己声明，不依赖环境里碰巧存在的真实记录。
+- 技术细节只写在 `technical_refs`、`risk`、`assumptions` 或 `notes` 中，不进入业务步骤和预期。
+
+提交后框架会计算质量分，覆盖追溯性、场景关联、可执行性、预期可观察性、前置数据、业务语言和唯一性。质量分用于审核排序和风险提示，不替代人工判断。
+
+语义相似度较高的用例会进入 `DUP-*` 分组。不得为了提高覆盖率保留明显重复用例；重复分组由审核人决定保留、合并或修改。
+
+## 问题分类
+
+以下内容进入 `questions`：
+
+- 需求与规则冲突；
+- 业务文档与技术文档冲突；
+- 缺少拒绝后的用户可见结果；
+- 角色、权限或状态归属不清；
+- 组合规则判定顺序不清；
+- 技术文档提到、但业务文档未定义的异常或降级行为。
+
+问题必须写明原因、影响和受影响覆盖目标。
