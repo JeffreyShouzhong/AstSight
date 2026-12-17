@@ -17,7 +17,9 @@ Status: ready-for-agent
 
 - `test-cases.draft.md`：待审核业务测试用例。
 - `test-cases.review.csv`：逐条人工审核表。
+- `test-cases.review.xmind`：供人工审核的 XMind 脑图，用例下带 `审核` 子树。
 - `test-cases.md`：回填人工决定后的最终文档。
+- `test-cases.xmind`：回填人工决定后可直接使用的最终 XMind 脑图。
 - `coverage.md`：需求/规则到用例覆盖矩阵。
 - `questions.md`：冲突、歧义和缺口。
 - `review-log.json`：审核审计记录。
@@ -34,9 +36,9 @@ Status: ready-for-agent
 3. `submit-model` 校验来源、场景维度和覆盖完整性。
 4. 宿主 Agent 从场景展开详细业务用例，步骤包含步骤级预期。
 5. `submit` 执行来源、场景、结构、覆盖、重复和技术引用校验。
-6. `finish` 首次执行生成审核文档和审核 CSV。
-7. 人工填写审核决定。
-8. `finish --review` 回填决定并生成最终文档。
+6. `finish` 首次执行生成审核文档、审核 XMind 和审核 CSV。
+7. 人工在 XMind 或 CSV 中填写审核决定。
+8. `finish --review` 回填决定并生成最终文档和最终 XMind。
 
 ## 必须满足
 
@@ -48,6 +50,8 @@ Status: ready-for-agent
 - 预审质量分用于排序和警告，不自动删除用例。
 - 语义重复只分组提示，不自动合并。
 - 非 approve 的审核决定必须有结构化原因。
+- 审核材料支持 XMind 脑图，审核人在 XMind 中填写审核决定后可直接回填。
+- 审核后产出可直接使用的最终 XMind 和 Markdown。
 - 审核原因和采用率指标在下一版自动回流到 Prompt，但不构成新的业务规则或审核门禁。
 - 技术文档不参与覆盖分母，也不能单独创造业务预期。
 - 所有用例以业务可观察行为描述，不生成代码级测试。
@@ -60,4 +64,5 @@ Status: ready-for-agent
 - 未覆盖规则会阻止草案通过，除非显式声明原因。
 - 伪引用、错误来源角色和未知目标被硬错误拦截。
 - 审核 CSV 可逐条回填并生成最终文档和审计记录。
+- XMind 审核文件可生成、可回填，并产出最终 XMind。
 - 输入不变时复用版本，输入变化时创建新版本并产生差异。

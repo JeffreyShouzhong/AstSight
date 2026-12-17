@@ -13,6 +13,7 @@ import shutil
 import sys
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -3571,6 +3572,437 @@ def _render_case_detail(case: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_XMIND_REVIEW_KEYS = {
+    "decision": "decision",
+    "决定": "decision",
+    "审核决定": "decision",
+    "审核结论": "decision",
+    "decision_reason": "decision_reason",
+    "原因": "decision_reason",
+    "审核原因": "decision_reason",
+    "reviewer": "reviewer",
+    "审核人": "reviewer",
+    "comment": "comment",
+    "备注": "comment",
+    "审核意见": "comment",
+}
+
+
+def _xmind_id(*parts: object) -> str:
+    return hashlib.sha1(
+        "\x1f".join(str(part) for part in parts).encode("utf-8")
+    ).hexdigest()[:24]
+
+
+def _xmind_topic(
+    title: str,
+    *parts: object,
+    children: list[dict[str, Any]] | None = None,
+    labels: list[str] | None = None,
+) -> dict[str, Any]:
+    topic: dict[str, Any] = {
+        "id": _xmind_id(*parts),
+        "class": "topic",
+        "title": title,
+    }
+    if children:
+        topic["children"] = {"attached": children}
+    if labels:
+        topic["labels"] = labels
+    return topic
+
+
+def _xmind_children(topic: dict[str, Any]) -> list[dict[str, Any]]:
+    children = topic.get("children")
+    if not isinstance(children, dict):
+        return []
+    attached = children.get("attached") or []
+    return [item for item in attached if isinstance(item, dict)]
+
+
+def _xmind_kv(text: str) -> tuple[str, str] | None:
+    for separator in (":", "："):
+        if separator in text:
+            key, value = text.split(separator, 1)
+            return key.strip().lower(), value.strip()
+    return None
+
+
+def _xmind_case_topic(case: dict[str, Any], *, final: bool) -> dict[str, Any]:
+    key = str(case["case_key"])
+    review = case.get("review") or {}
+    status = str(review.get("status") or "pending")
+    quality = case.get("quality") or {}
+    children: list[dict[str, Any]] = [
+        _xmind_topic(f"case_key: {key}", key, "case_key"),
+        _xmind_topic(f"优先级: {case['priority']}", key, "priority"),
+        _xmind_topic(f"场景类型: {case['scenario_type']}", key, "scenario_type"),
+        _xmind_topic(f"质量分: {quality.get('score', '')}", key, "quality"),
+        _xmind_topic(
+            "测试目标",
+            key,
+            "objective",
+            children=[
+                _xmind_topic(
+                    str(case.get("objective") or ""), key, "objective", "text"
+                )
+            ],
+        ),
+    ]
+    preconditions = case.get("preconditions") or []
+    if preconditions:
+        children.append(
+            _xmind_topic(
+                "前置条件",
+                key,
+                "preconditions",
+                children=[
+                    _xmind_topic(str(item), key, "precondition", index)
+                    for index, item in enumerate(preconditions, 1)
+                ],
+            )
+        )
+    if case.get("test_data") not in ({}, [], "", None):
+        children.append(
+            _xmind_topic(
+                "测试数据",
+                key,
+                "test_data",
+                children=[
+                    _xmind_topic(
+                        json.dumps(case["test_data"], ensure_ascii=False),
+                        key,
+                        "test_data",
+                        "value",
+                    )
+                ],
+            )
+        )
+    step_topics: list[dict[str, Any]] = []
+    for index, step in enumerate(case.get("steps") or [], start=1):
+        expected = [
+            _xmind_topic(
+                f"预期：{value}", key, "step", index, "expected", expected_index
+            )
+            for expected_index, value in enumerate(
+                step.get("expected_results") or [], 1
+            )
+        ]
+        step_topics.append(
+            _xmind_topic(
+                f"{index}. {step.get('action') or ''}",
+                key,
+                "step",
+                index,
+                children=expected,
+            )
+        )
+    if step_topics:
+        children.append(
+            _xmind_topic("操作步骤", key, "steps", children=step_topics)
+        )
+    for label, field in (("需求依据", "requirement_refs"), ("规则依据", "rule_refs")):
+        refs = case.get(field) or []
+        if refs:
+            ref_topics = [
+                _xmind_topic(
+                    f"{ref.get('target_id') or ''} · {ref.get('title') or ''}",
+                    key,
+                    field,
+                    ref.get("target_id") or index,
+                )
+                for index, ref in enumerate(refs, 1)
+            ]
+            children.append(_xmind_topic(label, key, field, children=ref_topics))
+    technical_refs = case.get("technical_refs") or []
+    if technical_refs:
+        children.append(
+            _xmind_topic(
+                "技术上下文",
+                key,
+                "technical_refs",
+                children=[
+                    _xmind_topic(
+                        f"{ref.get('doc_id') or ''} · {ref.get('title') or ''}",
+                        key,
+                        "technical_refs",
+                        index,
+                    )
+                    for index, ref in enumerate(technical_refs, 1)
+                ],
+            )
+        )
+    for label, field in (
+        ("后置条件", "postconditions"),
+        ("假设", "assumptions"),
+    ):
+        items = case.get(field) or []
+        if items:
+            children.append(
+                _xmind_topic(
+                    label,
+                    key,
+                    field,
+                    children=[
+                        _xmind_topic(str(item), key, field, index)
+                        for index, item in enumerate(items, 1)
+                    ],
+                )
+            )
+    for label, field in (("风险说明", "risk"), ("备注", "notes")):
+        value = str(case.get(field) or "").strip()
+        if value:
+            children.append(
+                _xmind_topic(f"{label}: {value}", key, field, "value")
+            )
+    children.append(
+        _xmind_topic(
+            "审核",
+            key,
+            "review",
+            children=[
+                _xmind_topic(
+                    f"decision: {str(review.get('decision') or '')}",
+                    key,
+                    "review",
+                    "decision",
+                ),
+                _xmind_topic(
+                    f"decision_reason: {str(review.get('decision_reason') or '')}",
+                    key,
+                    "review",
+                    "decision_reason",
+                ),
+                _xmind_topic(
+                    f"reviewer: {str(review.get('reviewer') or '')}",
+                    key,
+                    "review",
+                    "reviewer",
+                ),
+                _xmind_topic(
+                    f"comment: {str(review.get('comment') or '')}",
+                    key,
+                    "review",
+                    "comment",
+                ),
+            ],
+        )
+    )
+    labels = [str(case.get("priority") or "P?")]
+    if final:
+        labels.append(f"审核:{status}")
+    return _xmind_topic(
+        f"{case['display_id']} · {case['title']}",
+        key,
+        "case",
+        children=children,
+        labels=labels,
+    )
+
+
+def _render_xmind_content(
+    draft: dict[str, Any],
+    *,
+    status: str,
+    final: bool,
+) -> list[dict[str, Any]]:
+    feature_name = str(draft.get("feature_name") or "业务功能")
+    topics = [
+        _xmind_case_topic(case, final=final)
+        for case in draft.get("cases") or []
+    ]
+    questions = draft.get("questions") or []
+    if questions:
+        topics.append(
+            _xmind_topic(
+                "待确认问题",
+                "questions",
+                children=[
+                    _xmind_topic(
+                        f"{item.get('question_key') or 'Q'}: {item.get('text') or ''}",
+                        "question",
+                        item.get("question_key") or index,
+                    )
+                    for index, item in enumerate(questions, 1)
+                ],
+            )
+        )
+    uncovered = draft.get("uncovered_items") or []
+    if uncovered:
+        topics.append(
+            _xmind_topic(
+                "未覆盖项",
+                "uncovered",
+                children=[
+                    _xmind_topic(
+                        f"{item.get('target_id') or ''}: {item.get('reason') or ''}",
+                        "uncovered",
+                        index,
+                    )
+                    for index, item in enumerate(uncovered, 1)
+                ],
+            )
+        )
+    root = _xmind_topic(
+        f"{feature_name} 业务测试用例（{status}）",
+        "root",
+        children=topics,
+        labels=[f"状态:{status}"],
+    )
+    root["structureClass"] = "org.xmind.ui.map.unbalanced"
+    sheet = {
+        "id": _xmind_id("sheet", feature_name),
+        "class": "sheet",
+        "title": f"{feature_name} 业务测试用例",
+        "rootTopic": root,
+        "topicPositioning": "fixed",
+    }
+    return [sheet]
+
+
+def _write_xmind(path: Path, content: list[dict[str, Any]]) -> Path:
+    metadata = {
+        "creator": {"name": "business-test-case-design", "version": "1"},
+        "activeSheetId": content[0]["id"] if content else "",
+    }
+    manifest = {
+        "file-entries": {
+            "content.json": {},
+            "metadata.json": {},
+            "manifest.json": {},
+        }
+    }
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("content.json", json.dumps(content, ensure_ascii=False))
+        archive.writestr("metadata.json", json.dumps(metadata, ensure_ascii=False))
+        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+    return path
+
+
+def _load_review_xmind(
+    path: Path,
+    *,
+    default_reviewer: str,
+    case_index: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, str]], list[dict[str, Any]]]:
+    errors: list[dict[str, Any]] = []
+    decisions: dict[str, dict[str, str]] = {}
+    try:
+        with zipfile.ZipFile(path) as archive:
+            content = json.loads(archive.read("content.json").decode("utf-8"))
+    except (OSError, ValueError, zipfile.BadZipFile, KeyError) as exc:
+        errors.append(
+            _issue(
+                "review.xmind_invalid",
+                f"无法读取 xmind 审核文件: {exc}",
+                path=str(path),
+            )
+        )
+        return decisions, errors
+    if not isinstance(content, list):
+        errors.append(
+            _issue(
+                "review.xmind_invalid",
+                "xmind 缺少有效的 content.json",
+                path=str(path),
+            )
+        )
+        return decisions, errors
+
+    def parse_review_node(case_key: str, topic: dict[str, Any]) -> None:
+        if case_key in decisions:
+            errors.append(
+                _issue(
+                    "review.case_duplicate",
+                    f"审核 xmind 中 case_key 重复: {case_key}",
+                    case_key=case_key,
+                )
+            )
+            return
+        values = {
+            "decision": "",
+            "decision_reason": "",
+            "reviewer": "",
+            "comment": "",
+        }
+        for child in _xmind_children(topic):
+            parsed = _xmind_kv(str(child.get("title") or ""))
+            if not parsed:
+                continue
+            mapped = _XMIND_REVIEW_KEYS.get(parsed[0])
+            if mapped:
+                values[mapped] = parsed[1]
+        decision = values["decision"].strip().lower()
+        decision_reason = values["decision_reason"].strip().lower()
+        reviewer = values["reviewer"].strip() or default_reviewer
+        comment = values["comment"].strip()
+        if decision and decision not in DECISIONS:
+            errors.append(
+                _issue(
+                    "review.decision_invalid",
+                    f"未知审核决定: {decision}",
+                    case_key=case_key,
+                )
+            )
+            return
+        if decision and not reviewer:
+            errors.append(
+                _issue(
+                    "review.reviewer_missing",
+                    f"{case_key} 已填写审核决定，但缺少 reviewer",
+                    case_key=case_key,
+                )
+            )
+        if decision_reason and decision_reason not in DECISION_REASONS:
+            errors.append(
+                _issue(
+                    "review.reason_invalid",
+                    f"未知审核原因: {decision_reason}",
+                    case_key=case_key,
+                )
+            )
+        if not decision and decision_reason:
+            errors.append(
+                _issue(
+                    "review.reason_without_decision",
+                    f"{case_key} 填写了审核原因，但未填写决定",
+                    case_key=case_key,
+                )
+            )
+        if decision in {"modify", "reject", "defer"} and not decision_reason:
+            errors.append(
+                _issue(
+                    "review.reason_missing",
+                    f"{case_key} 的 {decision} 决定必须填写 decision_reason",
+                    case_key=case_key,
+                )
+            )
+        decisions[case_key] = {
+            "decision": decision,
+            "decision_reason": decision_reason,
+            "reviewer": reviewer,
+            "comment": comment,
+        }
+
+    def visit(topic: dict[str, Any], inherited_case_key: str = "") -> None:
+        children = _xmind_children(topic)
+        case_key = inherited_case_key
+        for child in children:
+            parsed = _xmind_kv(str(child.get("title") or ""))
+            if parsed and parsed[0] == "case_key" and parsed[1] in case_index:
+                case_key = parsed[1]
+        title = str(topic.get("title") or "").strip()
+        if case_key and title.startswith("审核"):
+            parse_review_node(case_key, topic)
+        for child in children:
+            visit(child, case_key)
+
+    for sheet in content:
+        if isinstance(sheet, dict) and isinstance(sheet.get("rootTopic"), dict):
+            visit(sheet["rootTopic"])
+    return decisions, errors
+
+
 def _render_test_cases(
     draft: dict[str, Any],
     *,
@@ -3947,6 +4379,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
             ),
         )
         review_path = _write_review_csv(workspace, draft)
+        review_xmind_path = _write_xmind(
+            workspace / "test-cases.review.xmind",
+            _render_xmind_content(draft, status="awaiting_review", final=False),
+        )
         manifest["package_status"] = "awaiting_review"
         manifest["stages"]["review"] = {"status": "pending", "updated_at": _now()}
         _save_manifest(workspace, manifest)
@@ -3957,6 +4393,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
                 "package_status": "awaiting_review",
                 "document": str(workspace / "test-cases.draft.md"),
                 "review": str(review_path),
+                "review_xmind": str(review_xmind_path),
                 "next_action": _next_action(manifest),
             }
         )
@@ -3964,13 +4401,20 @@ def cmd_finish(args: argparse.Namespace) -> int:
 
     review_path = Path(args.review).expanduser().resolve()
     if not review_path.is_file():
-        raise FileNotFoundError(f"review CSV not found: {review_path}")
+        raise FileNotFoundError(f"review file not found: {review_path}")
     case_index = {item["case_key"]: item for item in draft["cases"]}
-    decisions, errors = _load_review_csv(
-        review_path,
-        default_reviewer=str(args.reviewer or "").strip(),
-        case_index=case_index,
-    )
+    if review_path.suffix.lower() == ".xmind":
+        decisions, errors = _load_review_xmind(
+            review_path,
+            default_reviewer=str(args.reviewer or "").strip(),
+            case_index=case_index,
+        )
+    else:
+        decisions, errors = _load_review_csv(
+            review_path,
+            default_reviewer=str(args.reviewer or "").strip(),
+            case_index=case_index,
+        )
     if errors:
         _write_json(
             workspace / "review-validation.json",
@@ -4015,6 +4459,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
             status=status,
             final=True,
         ),
+    )
+    _write_xmind(
+        workspace / "test-cases.xmind",
+        _render_xmind_content(draft, status=status, final=True),
     )
     review_log = {
         "schema_version": 1,
@@ -4069,6 +4517,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
             "adoption_target": review_metrics["adoption_target"],
             "adoption_target_met": review_metrics["target_met"],
             "document": str(workspace / "test-cases.md"),
+            "document_xmind": str(workspace / "test-cases.xmind"),
             "review_log": str(existing_log_path),
             "review_metrics": str(workspace / "review-metrics.json"),
             "review_feedback": str(workspace / "review-feedback.json"),

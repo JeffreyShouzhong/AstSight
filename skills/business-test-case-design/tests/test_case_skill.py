@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
@@ -813,3 +814,120 @@ def test_install_copies_skill_and_rejects_existing_target(tmp_path: Path) -> Non
     second = run_cli("install", "--target", str(target))
     assert second.returncode == 2
     assert "already exists" in second.stderr
+
+
+def _xmind_children(topic: dict) -> list[dict]:
+    return (topic.get("children") or {}).get("attached") or []
+
+
+def _find_case_topic(root: dict, display_id: str) -> dict:
+    for topic in _xmind_children(root):
+        if str(topic.get("title") or "").startswith(display_id):
+            return topic
+    raise AssertionError(f"case topic not found: {display_id}")
+
+
+def _find_review_topic(case_topic: dict) -> dict:
+    for topic in _xmind_children(case_topic):
+        if topic.get("title") == "审核":
+            return topic
+    raise AssertionError("review topic not found")
+
+
+def _set_review_value(review_topic: dict, key: str, value: str) -> None:
+    for topic in _xmind_children(review_topic):
+        if str(topic.get("title") or "").startswith(f"{key}:"):
+            topic["title"] = f"{key}: {value}"
+            return
+    raise AssertionError(f"review key not found: {key}")
+
+
+def _read_xmind_file(path: Path) -> list[dict]:
+    with zipfile.ZipFile(path) as archive:
+        return json.loads(archive.read("content.json").decode("utf-8"))
+
+
+def _write_xmind_file(path: Path, content: list[dict]) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("content.json", json.dumps(content, ensure_ascii=False))
+        archive.writestr("metadata.json", "{}")
+        archive.writestr("manifest.json", "{}")
+
+
+def _prepare_review_workspace(tmp_path: Path) -> Path:
+    project, requirement, rules, _ = write_sources(tmp_path)
+    started = start_workspace(project, requirement, rules)
+    workspace = Path(started["workspace"])
+    submit_business_model(workspace)
+    draft_path = write_draft(workspace, make_valid_draft(workspace))
+    run_json("submit", "--workspace", str(workspace), "--input", str(draft_path))
+    return workspace
+
+
+def test_finish_generates_xmind_review_and_final_roundtrip(tmp_path: Path) -> None:
+    workspace = _prepare_review_workspace(tmp_path)
+    review_ready = run_json("finish", "--workspace", str(workspace))
+    assert review_ready["package_status"] == "awaiting_review"
+    review_xmind = workspace / "test-cases.review.xmind"
+    assert review_xmind.is_file()
+    assert review_ready["review_xmind"] == str(review_xmind)
+    content = _read_xmind_file(review_xmind)
+    root = content[0]["rootTopic"]
+    review_topic = _find_review_topic(_find_case_topic(root, "BTC-001"))
+    review_titles = [topic["title"] for topic in _xmind_children(review_topic)]
+    assert "decision: " in review_titles
+    assert "decision_reason: " in review_titles
+    assert "reviewer: " in review_titles
+    assert "comment: " in review_titles
+
+    _set_review_value(review_topic, "decision", "approve")
+    _set_review_value(review_topic, "reviewer", "alice")
+    _set_review_value(review_topic, "comment", "业务预期明确")
+    edited = workspace / "review-edited.xmind"
+    _write_xmind_file(edited, content)
+
+    final = run_json(
+        "finish",
+        "--workspace",
+        str(workspace),
+        "--review",
+        str(edited),
+    )
+    assert final["package_status"] == "reviewed"
+    final_xmind = workspace / "test-cases.xmind"
+    assert final_xmind.is_file()
+    assert final["document_xmind"] == str(final_xmind)
+    final_root = _read_xmind_file(final_xmind)[0]["rootTopic"]
+    final_case = _find_case_topic(final_root, "BTC-001")
+    assert "审核:approved" in (final_case.get("labels") or [])
+    final_review = _find_review_topic(final_case)
+    review_values = {topic["title"] for topic in _xmind_children(final_review)}
+    assert "decision: approve" in review_values
+    assert "reviewer: alice" in review_values
+    log = json.loads((workspace / "review-log.json").read_text(encoding="utf-8"))
+    assert log["cases"][0]["review"]["decision"] == "approve"
+    assert log["review_file"].endswith("review-edited.xmind")
+
+
+def test_xmind_review_requires_reason_for_modify(tmp_path: Path) -> None:
+    workspace = _prepare_review_workspace(tmp_path)
+    run_json("finish", "--workspace", str(workspace))
+    content = _read_xmind_file(workspace / "test-cases.review.xmind")
+    root = content[0]["rootTopic"]
+    review_topic = _find_review_topic(_find_case_topic(root, "BTC-001"))
+    _set_review_value(review_topic, "decision", "modify")
+    _set_review_value(review_topic, "reviewer", "alice")
+    edited = workspace / "review-invalid.xmind"
+    _write_xmind_file(edited, content)
+    result = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        "--review",
+        str(edited),
+    )
+    assert result.returncode == 2
+    errors = json.loads(
+        (workspace / "review-validation.json").read_text(encoding="utf-8")
+    )["errors"]
+    assert any(item["code"] == "review.reason_missing" for item in errors)

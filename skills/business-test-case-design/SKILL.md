@@ -85,18 +85,18 @@ python scripts/case_skill.py submit \
 python scripts/case_skill.py finish --workspace <workspace>
 ```
 
-生成 `test-cases.draft.md` 和 `test-cases.review.csv`，状态为 `awaiting_review`。审核人逐条填写 `approve`、`modify`、`reject` 或 `defer`；非 approve 决定必须填写结构化 `decision_reason`。
+生成 `test-cases.draft.md`、`test-cases.review.xmind` 和 `test-cases.review.csv`，状态为 `awaiting_review`。审核人优先在 XMind 里逐条填写 `审核` 子树（或填写 CSV）：`decision` 取 `approve`、`modify`、`reject` 或 `defer`；非 approve 决定必须填写结构化 `decision_reason`。
 
 ### 6. 回填人工审核
 
 ```bash
 python scripts/case_skill.py finish \
   --workspace <workspace> \
-  --review <workspace>/test-cases.review.csv \
+  --review <workspace>/test-cases.review.xmind \
   --reviewer <reviewer-name>
 ```
 
-生成最终 `test-cases.md`、`review-log.json`、`review-metrics.json`、`review-feedback.json/.md`。只有人工提供的审核文件可以改变审核状态；Agent 不得代填审核决定。指标同时记录首次采用率和最终采用率，90% 作为观测目标，不作为命令门禁。
+`--review` 支持 `.xmind` 和 `.csv`。审核后生成可直接使用的最终 `test-cases.xmind`、`test-cases.md`，以及 `review-log.json`、`review-metrics.json`、`review-feedback.json/.md`。只有人工提供的审核文件可以改变审核状态；Agent 不得代填审核决定。指标同时记录首次采用率和最终采用率，90% 作为观测目标，不作为命令门禁。
 
 审核流程见 [references/review-workflow.md](references/review-workflow.md)。
 

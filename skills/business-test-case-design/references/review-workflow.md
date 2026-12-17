@@ -5,7 +5,8 @@
 `finish` 首次执行后生成：
 
 - `test-cases.draft.md`：供业务、产品和 QA 阅读；
-- `test-cases.review.csv`：逐条审核表；
+- `test-cases.review.xmind`：供人工审核的脑图，每个用例下带 `审核` 子树；
+- `test-cases.review.csv`：逐条审核表（与 XMind 二选一）；
 - `coverage.md`：需求/规则到用例的覆盖矩阵；
 - `scenario-matrix.md`：每个规则维度及场景覆盖理由；
 - `questions.md`：待确认问题。
@@ -42,14 +43,30 @@ case_key,display_id,title,quality_score,quality_grade,review_priority,semantic_g
 
 `case_key`、`display_id`、`title`、质量字段和 `semantic_group` 由 skill 维护。删除或改变 `case_key` 会让历史审核失去关联。
 
+## XMind 审核
+
+`test-cases.review.xmind` 可以直接用 XMind 打开。每个用例节点（`BTC-xxx · 标题`）下有一个 `审核` 子树，审核人只改这四个节点的值：
+
+```text
+审核
+├── decision: <approve|modify|reject|defer>
+├── decision_reason: <结构化原因>
+├── reviewer: <审核人>
+└── comment: <原因或修改意见>
+```
+
+`decision_reason` 允许值与 CSV 审核表一致；`modify`、`reject`、`defer` 必填。不要改动 `case_key`、`display_id` 或步骤节点，否则历史关联会失效。填完保存后，把该 `.xmind` 传给 `finish --review`。
+
 ## 回填
 
 ```bash
 python scripts/case_skill.py finish \
   --workspace <workspace> \
-  --review <workspace>/test-cases.review.csv \
+  --review <workspace>/test-cases.review.xmind \
   --reviewer <default-reviewer>
 ```
+
+`--review` 也支持 `test-cases.review.csv`。
 
 规则：
 
@@ -58,6 +75,8 @@ python scripts/case_skill.py finish \
 - `reject`：该用例不进入最终有效用例集，但保留审核记录；
 - `defer`：暂缓，最终文档标记为待处理；
 - 空白决定：仍为待审核。
+
+审核后生成可直接使用的最终 `test-cases.xmind`（带审核结论）和 `test-cases.md`。
 
 ## 最终状态
 

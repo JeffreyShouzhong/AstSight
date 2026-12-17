@@ -5,3 +5,6 @@ ROOT="$(git rev-parse --show-toplevel)"
 powershell.exe -NoProfile -ExecutionPolicy Bypass \
   -File "$ROOT/tools/export_requirement_skill.ps1" \
   -RepoRoot "$ROOT"
+powershell.exe -NoProfile -ExecutionPolicy Bypass \
+  -File "$ROOT/tools/export_business_test_case_skill.ps1" \
+  -RepoRoot "$ROOT"
