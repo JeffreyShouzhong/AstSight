@@ -100,7 +100,7 @@
 
 - `conflict` 必须能复现为「A 说 X，B 说 not-X」；先查术语底稿；`severity` 必须对应后果链，不确定用 `null`/`minor`，不要冒充 `silent`。
 - `question` 只用于需要业务决策或外部事实的情况；答案已在文档（含定义/附录）中不得提问，文档没写的进入 `gaps`。
-- `questions[].suggested_resolution`、`gaps[].suggested_resolution`、`conflicts[].suggested_resolution` 只是给确认清单的候选处理方案，不是已确认结论，也不能冒充需求原文或规则。只有现有证据足以给出具体方案时填写；没有依据时留空，不得为了填表编造。
+- `questions[].suggested_resolution`、`gaps[].suggested_resolution`、`conflicts[].suggested_resolution` 每条必填，写一条具体、可执行的中文建议（如采用哪一口径、保留哪条规则、补充哪项约束），用于预填 `待确认问题清单.xlsx`。它只是推荐方案，不是已确认结论，也不得冒充需求原文或规则；证据不足时给最小风险建议并注明“需业务确认”，不得留空或只写“请确认”。
 
 ## 输出语义约束
 

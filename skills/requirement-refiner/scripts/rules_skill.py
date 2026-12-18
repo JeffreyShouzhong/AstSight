@@ -200,7 +200,6 @@ QUESTION_WORKBOOK_HEADERS = [
     "确认状态",
     "确认方案",
     "确认人",
-    "确认时间",
     "备注",
 ]
 QUESTION_WORKBOOK_WIDTHS = {
@@ -219,14 +218,12 @@ QUESTION_WORKBOOK_WIDTHS = {
     "确认状态": 14,
     "确认方案": 42,
     "确认人": 16,
-    "确认时间": 22,
     "备注": 32,
 }
 QUESTION_WORKBOOK_INPUT_HEADERS = {
     "确认状态",
     "确认方案",
     "确认人",
-    "确认时间",
     "备注",
 }
 NUMBER_RE = re.compile(
@@ -2373,14 +2370,17 @@ def _rule_analysis_schema() -> dict[str, Any]:
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["text"],
+                    "required": ["text", "suggested_resolution"],
                     "properties": {
                         "id": {"type": "string"},
                         "text": {"type": "string", "minLength": 1},
                         "reason": {"type": "string"},
                         "impact": {"type": "string"},
                         "source": {"type": "string"},
-                        "suggested_resolution": {"type": "string"},
+                        "suggested_resolution": {
+                            "type": "string",
+                            "minLength": 1,
+                        },
                         "related_rule_ids": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -2392,7 +2392,7 @@ def _rule_analysis_schema() -> dict[str, Any]:
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["desc", "reason"],
+                    "required": ["desc", "reason", "suggested_resolution"],
                     "properties": {
                         "kind": {
                             "type": "string",
@@ -2401,7 +2401,10 @@ def _rule_analysis_schema() -> dict[str, Any]:
                         "desc": {"type": "string", "minLength": 1},
                         "reason": {"type": "string", "minLength": 1},
                         "blocking": {"type": "boolean"},
-                        "suggested_resolution": {"type": "string"},
+                        "suggested_resolution": {
+                            "type": "string",
+                            "minLength": 1,
+                        },
                         "related_interfaces": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -2421,7 +2424,7 @@ def _rule_analysis_schema() -> dict[str, Any]:
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["topic", "kind"],
+                    "required": ["topic", "kind", "suggested_resolution"],
                     "properties": {
                         "topic": {"type": "string"},
                         "kind": {
@@ -2445,7 +2448,10 @@ def _rule_analysis_schema() -> dict[str, Any]:
                             "items": {"type": "string"},
                         },
                         "decision": {"type": "string"},
-                        "suggested_resolution": {"type": "string"},
+                        "suggested_resolution": {
+                            "type": "string",
+                            "minLength": 1,
+                        },
                     },
                 },
             },
@@ -5758,7 +5764,6 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         workspace,
         (
             "待确认问题清单.json",
-            "待确认问题清单.md",
             "待确认问题清单.xlsx",
             "评审建议.json",
         ),
@@ -6662,6 +6667,40 @@ def _question_recommended_action(item: dict[str, Any]) -> str:
     return "可暂缓"
 
 
+def _question_suggested_resolution(item: dict[str, Any]) -> str:
+    explicit = str(item.get("suggested_resolution") or "").strip()
+    if explicit:
+        return explicit
+    kind = str(item.get("kind") or "")
+    if kind == "image":
+        return "建议先确认图片中的业务规则并完成图片评审。"
+    if kind == "conflict":
+        return "建议确认冲突双方的最终口径，并统一相关规则和需求原文。"
+    if kind == "question":
+        return "建议业务方明确该问题的最终口径，并写回需求原文后再定稿。"
+    if kind == "gap":
+        dimension = str(item.get("check_dimension") or "")
+        suggestions = {
+            "normal_flow": "建议补充正常流程的触发条件、处理结果和边界规则。",
+            "exception_flow": "建议补充异常场景的处理结果、重试与兜底规则。",
+            "boundary": "建议补充边界值、区间开闭与超限处理规则。",
+            "permission": "建议补充可执行该操作的角色、数据范围与权限边界。",
+            "concurrency": "建议补充并发提交时的锁、唯一约束或冲突处理规则。",
+            "idempotency": "建议补充重复点击、重试与幂等键的处理规则。",
+            "data_consistency": "建议补充数据一致性、审计日志及失败补偿规则。",
+            "state_transition": "建议补充完整状态迁移表及非法迁移的拒绝规则。",
+            "upstream_downstream": "建议补充上下游依赖、兼容策略与切换规则。",
+            "input_validation": "建议补充字段必填性、格式、长度、字符集与校验失败处理。",
+            "security": "建议补充敏感数据保护、鉴权与防泄露规则。",
+            "performance": "建议补充数据量、并发量、响应时效与超时处理等可测量条件。",
+        }
+        return suggestions.get(
+            dimension,
+            "建议在需求原文中补充该缺口的明确规则与边界条件后再定稿。",
+        )
+    return "建议确认后补充到需求原文，再生成最终规则。"
+
+
 def _build_review_recommendation(
     issues: list[dict[str, Any]],
     *,
@@ -6882,9 +6921,7 @@ def _write_question_bundle(
         ) or decisions_by_text.get(_normalize_text(item.get("text")))
         enriched = dict(item)
         enriched["recommended_action"] = _question_recommended_action(item)
-        enriched["suggested_resolution"] = str(
-            item.get("suggested_resolution") or ""
-        )
+        enriched["suggested_resolution"] = _question_suggested_resolution(item)
         if decision:
             enriched.update(
                 {
@@ -6940,104 +6977,12 @@ def _write_question_bundle(
     _write_json(workspace / "待确认问题清单.json", payload)
     _write_json(workspace / "评审建议.json", recommendation)
 
-    mode_labels = {
-        "complete": "直接输出规则包",
-        "confirm": "确认后定稿",
-        "revise": "需求变更后重算",
-        "review_image": "先完成图片评审",
-    }
     kind_labels = {
         "question": "待确认问题",
         "conflict": "冲突",
         "gap": "缺口",
         "image": "图片问题",
     }
-    lines = [
-        "# 待确认问题清单",
-        "",
-        f"- 需求版本\uff1a{payload['version_label'] or '未版本化'}",
-        f"- 待处理问题\uff1a{len(open_issues)}",
-        f"- 阻塞问题\uff1a{sum(1 for item in open_issues if item['blocking'])}",
-        f"- 已确认问题\uff1a{len(confirmation_answers)}",
-        f"- 评审建议\uff1a{mode_labels.get(recommendation['recommended_mode'], recommendation['recommended_mode'])}",
-        f"- 建议说明\uff1a{recommendation['reason']}",
-        "",
-        "| 编号 | 类别 | 问题 | 影响/原因 | 关联规则 | 原文位置 | 阻塞 | 推荐处理 | 确认状态 |",
-        "|---|---|---|---|---|---|---|---|---|",
-    ]
-    for item in open_issues:
-        lines.append(
-            "| "
-            + " | ".join(
-                [
-                    str(item["id"]),
-                    kind_labels.get(
-                        str(item["kind"]),
-                        str(item["kind"]),
-                    ),
-                    str(item["text"]).replace("|", r"\|"),
-                    str(item.get("impact") or item.get("reason") or "").replace(
-                        "|",
-                        r"\|",
-                    ),
-                    ", ".join(item.get("related_rule_ids") or []) or "-",
-                    str(
-                        item.get("source_location") or "未定位到原文"
-                    ).replace("|", r"\|"),
-                    "是" if item.get("blocking") else "否",
-                    str(item.get("recommended_action") or ""),
-                    str(
-                        item.get("confirmation_status_label") or "未确认"
-                    ),
-                ]
-            )
-            + " |"
-        )
-    if not open_issues:
-        lines.append("| - | - | 无待确认问题 | - | - | - | 否 | - | - |")
-    if open_issues:
-        lines.extend(["", "## 原文证据", ""])
-        for item in open_issues:
-            evidence = item.get("evidence") or []
-            if not evidence:
-                continue
-            lines.append(f"- {item['id']}\uff1a")
-            for entry in evidence:
-                rid = str(entry.get("rule_id") or "")
-                location = _evidence_location(entry).replace("|", r"\|")
-                quote = str(entry.get("quote") or "").replace("|", r"\|")
-                lines.append(
-                    f"  - {rid}\uff08{location or '未定位'}\uff09\uff1a{quote}"
-                )
-    if confirmation_answers:
-        lines.extend(
-            [
-                "",
-                "## 已确认决定",
-                "",
-                "| 编号 | 问题 | 确认结果 | 确认人 | 确认时间 |",
-                "|---|---|---|---|---|",
-            ]
-        )
-        for item in confirmation_answers:
-            lines.append(
-                "| "
-                + " | ".join(
-                    str(value).replace("|", r"\|")
-                    for value in (
-                        item["id"] or "-",
-                        item["text"] or "-",
-                        item["answer"],
-                        item["confirmed_by"] or "-",
-                        item["confirmed_at"] or "-",
-                    )
-                )
-                + " |"
-            )
-    _write_text(
-        workspace / "待确认问题清单.md",
-        "\n".join(lines) + "\n",
-    )
 
     question_headers = list(QUESTION_WORKBOOK_HEADERS)
     question_rows: list[list[Any]] = []
@@ -7067,11 +7012,10 @@ def _write_question_bundle(
                 item.get("fingerprint") or "",
                 item.get("recommended_action")
                 or _question_recommended_action(item),
-                item.get("suggested_resolution") or "",
+                _question_suggested_resolution(item),
                 item.get("confirmation_status_label") or "未确认",
                 item.get("confirmation_answer") or "",
                 item.get("confirmation_reviewer") or "",
-                item.get("confirmation_time") or "",
                 item.get("confirmation_note") or "",
             ]
         )
@@ -7088,6 +7032,7 @@ def _write_question_bundle(
     _remove_files(
         workspace,
         (
+            "待确认问题清单.md",
             "questions.csv",
             "questions.xlsx",
             "questions.json",
@@ -7160,6 +7105,7 @@ def _confirmation_header_key(value: Any) -> str:
         "confirmedby": "confirmed_by",
         "确认人": "confirmed_by",
         "confirmedat": "confirmed_at",
+        # 保留旧版工作簿兼容；新表不再输出“确认时间”列。
         "确认时间": "confirmed_at",
         "note": "note",
         "备注": "note",
@@ -8586,7 +8532,6 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "image-evidence.json",
             "diagnostics.json",
             "待确认问题清单.json",
-            "待确认问题清单.md",
             "待确认问题清单.xlsx",
             "评审建议.json",
             "确认记录.json",

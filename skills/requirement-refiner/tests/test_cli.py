@@ -4159,10 +4159,7 @@ def test_question_bundle_and_archive_without_requirement_revision(
     assert submitted.returncode == 0, submitted.stderr
     finish_consistency(installed_cli, workspace, tmp_path)
     assert (workspace / "待确认问题清单.json").is_file()
-    assert (workspace / "待确认问题清单.md").is_file()
-    assert "# 待确认问题清单" in (
-        workspace / "待确认问题清单.md"
-    ).read_text(encoding="utf-8")
+    assert not (workspace / "待确认问题清单.md").exists()
     xlsx_path = workspace / "待确认问题清单.xlsx"
     assert xlsx_path.is_file()
     assert not (workspace / "questions.xlsx").exists()
@@ -4185,9 +4182,9 @@ def test_question_bundle_and_archive_without_requirement_revision(
         "确认状态",
         "确认方案",
         "确认人",
-        "确认时间",
         "备注",
     ]
+    assert "确认时间" not in headers
     with zipfile.ZipFile(xlsx_path) as archive:
         sheet_root = ET.fromstring(
             archive.read("xl/worksheets/sheet1.xml")
@@ -4209,7 +4206,8 @@ def test_question_bundle_and_archive_without_requirement_revision(
     assert rows[1][headers.index("问题类型")] == "待确认问题"
     assert rows[1][headers.index("是否阻塞")] == "是"
     assert rows[1][headers.index("推荐处理")] == "建议直接确认"
-    assert rows[1][headers.index("建议确认方案")] == ""
+    suggestion = rows[1][headers.index("建议确认方案")]
+    assert suggestion.startswith("建议")
     assert rows[1][headers.index("确认状态")] == "未确认"
     assert location != "未定位到原文"
     assert "requirements.md" in location
@@ -4462,9 +4460,7 @@ def test_many_questions_recommend_requirement_revision(
     assert recommendation["blocking_requirement_issue_count"] == 4
     assert (workspace / "规则草稿.json").is_file()
     assert not (workspace / "最终规则.json").exists()
-    assert "需求变更后重算" in (
-        workspace / "待确认问题清单.md"
-    ).read_text(encoding="utf-8")
+    assert not (workspace / "待确认问题清单.md").exists()
     manifest = json.loads(
         (workspace / "manifest.json").read_text(encoding="utf-8")
     )
@@ -5138,9 +5134,15 @@ def test_question_workbook_prefills_action_and_suggested_resolution(
     )
     rows = module._read_xlsx_rows(workspace / "待确认问题清单.xlsx")
     headers = rows[0]
+    assert "确认时间" not in headers
     assert rows[1][headers.index("推荐处理")] == "建议直接确认"
     assert rows[1][headers.index("建议确认方案")] == "金额包含运费。"
     assert rows[1][headers.index("确认状态")] == "未确认"
+    fallback = module._question_suggested_resolution(
+        {"kind": "gap", "check_dimension": "concurrency"}
+    )
+    assert fallback.startswith("建议")
+    assert "并发" in fallback
 
 
 def test_confirm_requires_explicit_status_answer_and_reviewer(

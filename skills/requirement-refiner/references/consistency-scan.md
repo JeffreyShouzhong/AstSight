@@ -191,7 +191,7 @@
 | `conflicts[].severity` | `loss` / `silent` / `rights` / `untestable` / `minor` |
 | `conflicts[].rule_ids` | 必须能对应到输入里的规则，至少两条（`unreachable` 例外，可一条） |
 | `questions[].related_rule_ids` | 阻塞哪些规则 |
-| `conflicts[].suggested_resolution` / `questions[].suggested_resolution` | 可选候选处理方案；没有依据就留空，不是已确认结论 |
+| `conflicts[].suggested_resolution` / `questions[].suggested_resolution` | 每条必填的可执行中文推荐方案；不是已确认结论；证据不足时给最小风险建议并注明“需业务确认”，不得留空或只写“请确认” |
 
 ---
 

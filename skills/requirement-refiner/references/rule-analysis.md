@@ -604,7 +604,7 @@ A 级的意思是"可判定"，不只是"有出处"。以下任一不满足，�
 | `reasoning`                    | 仅审计，不进入指纹；可省略；P0/高风险建议填写                                                                                                    |
 | `questions[].source`           | `doc#section`；不填等于让确认人回翻全文                                                                                                  |
 | `questions[].related_rule_ids` | 该问题阻塞哪些规则；填了才算得清"不回答的代价"                                                                                                    |
-| `questions[].suggested_resolution` / `gaps[].suggested_resolution` / `conflicts[].suggested_resolution` | 可选的候选处理方案，供确认清单填写；不是已确认结论，不得冒充原文或规则，没把握就留空 |
+| `questions[].suggested_resolution` / `gaps[].suggested_resolution` / `conflicts[].suggested_resolution` | 每条必填的可执行中文推荐方案，供确认清单预填；不是已确认结论，不得冒充原文或规则；证据不足时给最小风险建议并注明“需业务确认”，不得留空或以“请确认”代替 |
 | `questions[].id` / `text`      | `id` 必须唯一，`text` 不得为空 |
 | `gaps[].kind`                  | `implicit` / `missing` / `document_structure` / `tech_choice`；`desc`、`reason` 不得为空 |
 | `gaps[].check_dimension`       | 12 维度之一；`kind=implicit/missing` 时必填 |
@@ -722,4 +722,4 @@ md 模式下，`source.quote` 的逐字校验没有框架兜底，所以每一�
 30. 每条规则必须给连续 `rule_id`；`related_rule_ids`/`affected_rule_ids`/`rule_ids`
     只能引用本次实际输出的规则，不得引用未输出的编号。
 31. 已确认答案只能通过 `source.kind=confirmed` 进入规则；不得伪装成需求原文，也不得把已确认的问题原样重复提出。
-32. `suggested_resolution` 只用于给确认人提供候选处理方案，不代表已确认；没有证据时不得编造。
+32. 每条 `question` / `gap` / `conflict` 都必须填写可执行的 `suggested_resolution`，供确认清单预填；它不代表已确认，不得编造为原文；证据不足时给最小风险建议并注明“需业务确认”，不得留空或只写“请确认”。

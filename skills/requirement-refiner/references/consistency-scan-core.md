@@ -61,8 +61,8 @@
 - `context_id` 照抄输入
 - `summary`：扫描规则数、组数、冲突数、问题数，并说明未覆盖的维度或孤立规则
 - `groups[]`：`key`、`dimension`（`field/entity/action/metric/premise_chain/caliber_chain`）、`rule_ids`、`relations_checked`、`conclusion`（`conflict/question/clean`）、`note`，`key` 与 `note` 为字符串
-- `conflicts[]`：`topic`、`kind`、`severity`、`rule_ids`、`reason`，可选 `suggested_resolution`
-- `questions[]`：`id`、`text`、`reason`、`impact`、`related_rule_ids`，可选 `suggested_resolution`
+- `conflicts[]`：`topic`、`kind`、`severity`、`rule_ids`、`reason`、`suggested_resolution`（必填）
+- `questions[]`：`id`、`text`、`reason`、`impact`、`related_rule_ids`、`suggested_resolution`（必填）
 
 字段约束：
 
@@ -71,7 +71,7 @@
 - `conflicts[].severity`：`loss` / `silent` / `rights` / `untestable` / `minor`；
 - `conflicts[].rule_ids` 必须对应输入规则，至少两条（`unreachable` 可一条）；
 - `questions[].related_rule_ids` 填被阻塞的规则；
-- `suggested_resolution` 只填写有明确依据的候选处理方案，供 `待确认问题清单.xlsx` 参考；没有把握就不填，不得冒充确认结论；
+- 每条 `conflicts/questions` 都必须给出具体、可执行的中文 `suggested_resolution`，供 `待确认问题清单.xlsx` 预填；它是推荐方案而非确认结论，不得冒充原文；证据不足时给最小风险建议并注明“需业务确认”，不得留空或只写“请确认”；
 - `groups` 必须覆盖所有规则；每条规则至少出现在一组，或在 `summary` 解释为什么孤立；
 - 已有 `conflicts/questions/gaps` 的主题不得重复输出。
 
