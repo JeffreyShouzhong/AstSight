@@ -1873,11 +1873,67 @@ def test_consistency_input_excludes_original_relation_evidence(tmp_path: Path) -
     consistency_input = json.loads(
         (workspace / "consistency.input.json").read_text(encoding="utf-8")
     )
+    serialized_rule = consistency_input["rules"][0]
+    assert "entities" not in serialized_rule
+    assert "fields" not in serialized_rule
+    assert "constraints" not in serialized_rule
     assert all(
         "evidence" not in relation
         for rule in consistency_input["rules"]
         for relation in rule.get("relations") or []
     )
+
+
+def test_consistency_rule_keeps_only_non_empty_optional_collections() -> None:
+    module = load_cli_module()
+    minimal = module._consistency_rule(
+        {
+            "rule_id": "BR-01",
+            "text": "订单金额必须大于 10。",
+            "type": "business_constraint",
+            "entities": [],
+            "fields": [],
+            "constraints": [],
+            "relations": [],
+            "source": {"section": "订单"},
+        }
+    )
+    assert minimal == {
+        "rule_id": "BR-01",
+        "text": "订单金额必须大于 10。",
+        "type": "business_constraint",
+        "source_section": "订单",
+    }
+
+    populated = module._consistency_rule(
+        {
+            "rule_id": "BR-02",
+            "text": "订单金额等于明细金额之和。",
+            "type": "calculation",
+            "entities": ["订单"],
+            "fields": ["amount"],
+            "constraints": [{"field": "amount", "operator": "min"}],
+            "relations": [
+                {
+                    "assertion_kind": "body_field",
+                    "target": "amount",
+                    "op": "eq",
+                    "evidence": "不应进入一致性输入",
+                }
+            ],
+            "source": {"section": "金额"},
+        }
+    )
+    assert populated["entities"] == ["订单"]
+    assert populated["fields"] == ["amount"]
+    assert populated["constraints"] == [{"field": "amount", "operator": "min"}]
+    assert populated["relations"] == [
+        {
+            "assertion_kind": "body_field",
+            "target": "amount",
+            "op": "eq",
+        }
+    ]
 
 
 def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> None:
@@ -4422,7 +4478,19 @@ def test_many_questions_recommend_requirement_revision(
     assert status.returncode == 0, status.stderr
     status_payload = json.loads(status.stdout)
     assert status_payload["next_stage"] == "collect"
-    assert status_payload["next_action"]["kind"] == "collect"
+    assert status_payload["next_action"]["kind"] == "requirement_revision"
+    assert "start" in status_payload["next_action"]["description"]
+    cached_collect = run_cli(
+        "collect",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert cached_collect.returncode == 0, cached_collect.stderr
+    cached_payload = json.loads(cached_collect.stdout)
+    assert cached_payload["cached"] is True
+    assert cached_payload["next_stage"] == "collect"
+    assert cached_payload["next_action"]["kind"] == "requirement_revision"
 
 
 def test_blocking_gap_prevents_final_rules_and_reports_counts(
@@ -4622,6 +4690,51 @@ def test_confirm_small_issue_regenerates_final_rules(
         json.dumps(patch, ensure_ascii=False),
         encoding="utf-8",
     )
+    manifest_path = workspace / "manifest.json"
+    manifest_before = manifest_path.read_bytes()
+    validated = run_cli(
+        "validate",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(patch_path),
+        "--kind",
+        "rule_patch",
+        cwd=project,
+    )
+    assert validated.returncode == 0, validated.stderr
+    validated_payload = json.loads(validated.stdout)
+    assert validated_payload["valid"] is True
+    assert validated_payload["kind"] == "rule_patch"
+    assert validated_payload["added_rules"] == 1
+    assert manifest_path.read_bytes() == manifest_before
+    assert not (workspace / "rule-analysis.input.json").exists()
+
+    invalid_patch = json.loads(json.dumps(patch, ensure_ascii=False))
+    invalid_patch["context_id"] = "wrong-context"
+    invalid_patch_path = tmp_path / "invalid.patch.json"
+    invalid_patch_path.write_text(
+        json.dumps(invalid_patch, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    invalid = run_cli(
+        "validate",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(invalid_patch_path),
+        "--kind",
+        "rule_patch",
+        cwd=project,
+    )
+    assert invalid.returncode == 2
+    invalid_payload = json.loads(invalid.stdout)
+    assert invalid_payload["valid"] is False
+    assert "context_id does not match confirmation base" in " ".join(
+        invalid_payload["errors"]
+    )
+    assert manifest_path.read_bytes() == manifest_before
+
     submitted = run_cli(
         "submit",
         "--workspace",
@@ -5180,7 +5293,9 @@ def test_confirm_requirement_revision_skips_patch_and_blocks_final(
         cwd=project,
     )
     assert status.returncode == 0, status.stderr
-    assert json.loads(status.stdout)["next_stage"] == "collect"
+    status_payload = json.loads(status.stdout)
+    assert status_payload["next_stage"] == "collect"
+    assert status_payload["next_action"]["kind"] == "requirement_revision"
 
     finalized = run_cli(
         "finish",
@@ -5530,6 +5645,10 @@ def test_grounding_rejects_numeric_substrings_and_chinese_numeral_changes() -> N
     assert "千万" not in module._text_tokens("千万不要重试")
     assert "百分之三十" in module._text_tokens("不得超过百分之三十")
     assert "五" in module._text_tokens("数量为五")
+    assert "第三" not in module._text_tokens("第三方渠道")
+    assert "每一次" not in module._text_tokens("每一次都重试")
+    assert "每一天" not in module._text_tokens("每一天都执行")
+    assert "第三条" in module._text_tokens("执行第三条规则")
 
 
 def test_authority_a_requires_grounded_concrete_content() -> None:
@@ -6628,5 +6747,89 @@ def test_validate_command_checks_consistency_without_writing(
     assert rejected.returncode == 2
     assert json.loads(rejected.stdout)["valid"] is False
     assert scan_path.read_bytes() == scan_before
+
+
+def test_declared_pages_recognizes_requirement_scope_only() -> None:
+    module = load_cli_module()
+    sections = [
+        {
+            "path": "需求范围",
+            "number": None,
+            "text": "覆盖页面：P-01、P-02",
+        },
+        {
+            "path": "本次不做",
+            "number": None,
+            "text": "覆盖页面：P-03、P-04",
+        },
+    ]
+    warnings = module._document_structure_warnings("doc.md", sections)
+
+    assert (
+        "declared_scope_uncovered:doc.md:P-01,P-02" in warnings
+    )
+    assert all(
+        "P-03" not in warning and "P-04" not in warning
+        for warning in warnings
+    )
+
+
+def test_failed_images_are_excluded_from_visual_context(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    project = tmp_path / "project"
+    project.mkdir()
+    requirements = project / "requirements.md"
+    requirements.write_text(
+        "# 需求\n\n![缺失图片](missing.png)\n\n订单金额必须大于 10。\n",
+        encoding="utf-8",
+    )
+
+    started = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirements),
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = Path(json.loads(started.stdout)["workspace"])
+    context = json.loads(
+        (workspace / "context.json").read_text(encoding="utf-8")
+    )
+    images = json.loads(
+        (workspace / "images.json").read_text(encoding="utf-8")
+    )
+    failed = images["images"][0]
+    assert failed["status"] == "failed"
+    assert context["images"] == []
+    prompt = (workspace / "prompt" / "rule-analysis.md").read_text(
+        encoding="utf-8"
+    )
+    assert "当前文档没有图片" in prompt
+    assert '"title":"CombinedAnalysis"' not in prompt
+
+    errors, observed = module._validate_image_observations(
+        {
+            "schema_version": 1,
+            "context_id": context["context_id"],
+            "images": [
+                {
+                    "image_id": failed["image_id"],
+                    "sha256": "",
+                    "relevance": "decorative",
+                    "confidence": 0.0,
+                    "candidate_rules": [],
+                    "complete": True,
+                    "uncertainty": [],
+                }
+            ],
+        },
+        images,
+    )
+    assert errors == []
+    assert observed == {}
 
 

@@ -130,6 +130,7 @@ STRUCTURE_MIN_CHARS = 2_000
 DETAIL_MIN_CHARS = 200
 PAGE_ID_RE = re.compile(r"P-\d{2}")
 SCOPE_PATH_HINTS = ("本次做", "本次不做", "需求范围")
+DECLARED_SCOPE_PATH_HINTS = ("本次做", "需求范围")
 CHINESE_NUMERIC_CHARS = "零〇一二两三四五六七八九十百千万亿"
 CHINESE_NUMBER_RE = re.compile(
     rf"(?P<prefix>百分之|第|每)?"
@@ -137,7 +138,7 @@ CHINESE_NUMBER_RE = re.compile(
     rf"(?:点[{CHINESE_NUMERIC_CHARS}]+)?)"
     r"(?P<unit>个百分点|个月|分钟|小时|万元|亿元|千米|厘米|毫米|"
     r"公里|千克|公斤|毫升|升|克|米|天|日|周|年|月|元|个|次|条|"
-    r"项|笔|人|份|位|页|行|字|字符|秒|%|％)?"
+    r"项|步|章|节|轮|阶段|名|笔|人|份|位|页|行|字|字符|秒|%|％)?"
 )
 CHINESE_NUMERIC_CUE_RE = re.compile(
     r"(?:(?<!因)(?<!认)(?<!作)为|"
@@ -985,15 +986,33 @@ def _next_action_stage(
         if isinstance(review_recommendation, dict) and review_recommendation
         else manifest.get("review_recommendation") or {}
     )
-    if recommendation.get("needs_requirement_revision") or (
-        recommendation.get("recommended_mode") == "revise"
-    ):
+    if _needs_requirement_revision(recommendation):
         return "collect"
     if recommendation.get("recommended_mode") == "confirm":
         return "confirm"
     if recommendation.get("recommended_mode") == "review_image":
         return "image_review"
     return next_stage
+
+
+def _needs_requirement_revision(recommendation: dict[str, Any] | None) -> bool:
+    if not isinstance(recommendation, dict):
+        return False
+    return bool(
+        recommendation.get("needs_requirement_revision")
+        or recommendation.get("recommended_mode") == "revise"
+    )
+
+
+def _requirement_revision_action() -> dict[str, str]:
+    return {
+        "stage": "collect",
+        "kind": "requirement_revision",
+        "description": (
+            "修改原需求文档后，对同一需求重新运行 `start` 生成新版本；"
+            "不要直接对旧工作区运行缓存命中的 `collect`。"
+        ),
+    }
 
 
 def _load_manifest(workspace: str) -> tuple[Path, dict[str, Any]]:
@@ -1164,6 +1183,12 @@ def _status_payload(
         except (OSError, ValueError, json.JSONDecodeError):
             pass
     next_stage = _next_action_stage(manifest, review_recommendation)
+    manifest_recommendation = manifest.get("review_recommendation") or {}
+    effective_recommendation = (
+        manifest_recommendation
+        if _needs_requirement_revision(manifest_recommendation)
+        else review_recommendation or manifest_recommendation
+    )
     prompts = {
         "rule_analysis": "prompt/rule-analysis.md",
         "consistency": "prompt/consistency.md",
@@ -1189,34 +1214,39 @@ def _status_payload(
     }
     action = None
     if next_stage:
-        description, kind = actions.get(
-            next_stage,
-            (f"Advance stage {next_stage}.", next_stage),
-        )
-        action = {
-            "stage": next_stage,
-            "kind": kind,
-            "description": description,
-        }
-        prompt = prompts.get(next_stage)
-        if prompt:
-            action["prompt"] = prompt
-        if (
-            next_stage == "rule_analysis"
-            and (manifest.get("confirmation_patch") or {}).get("available")
+        if next_stage == "collect" and _needs_requirement_revision(
+            effective_recommendation
         ):
-            action["kind"] = "rule_patch"
-            action["description"] = (
-                "Read the confirmation patch prompt and submit a "
-                "RuleAnalysisPatch."
+            action = _requirement_revision_action()
+        else:
+            description, kind = actions.get(
+                next_stage,
+                (f"Advance stage {next_stage}.", next_stage),
             )
+            action = {
+                "stage": next_stage,
+                "kind": kind,
+                "description": description,
+            }
+            prompt = prompts.get(next_stage)
+            if prompt:
+                action["prompt"] = prompt
+            if (
+                next_stage == "rule_analysis"
+                and (manifest.get("confirmation_patch") or {}).get("available")
+            ):
+                action["kind"] = "rule_patch"
+                action["description"] = (
+                    "Read the confirmation patch prompt and submit a "
+                    "RuleAnalysisPatch."
+                )
     return {
         "analysis_id": manifest.get("analysis_id"),
         "input": manifest.get("input"),
         "package_status": manifest.get("package_status"),
         "next_stage": next_stage,
         "next_action": action,
-        "review_recommendation": review_recommendation,
+        "review_recommendation": effective_recommendation,
         "stages": manifest.get("stages") or {},
         "workspace": str(workspace_path),
     }
@@ -2156,7 +2186,7 @@ def _declared_pages(sections: list[dict[str, Any]]) -> set[str]:
     scope_text = ""
     for section in sections:
         path = str(section.get("path") or "")
-        if "本次做" in path:
+        if any(hint in path for hint in DECLARED_SCOPE_PATH_HINTS):
             scope_text += "\n" + str(section.get("text") or "")
     if not scope_text and sections:
         raw = str(sections[0].get("text") or "")
@@ -2470,7 +2500,8 @@ def _prompt_markdown(
             "`image_observations`；如分两次提交，两个字段的节点本身分别就是"
             "对应提交对象，结构仍以上述 schema 为准。\n\n"
             "若 context 中列出了图片，宿主 Agent 必须使用自身视觉能力逐张查看"
-            "本地图片；Skill 不执行 OCR 或视觉推理。"
+            "本地图片；Skill 不执行 OCR 或视觉推理。`context.images` 只列成功"
+            "抓取的图片，失败图片不要提交观察。"
         )
     else:
         output_title = "RuleDraft"
@@ -2621,6 +2652,8 @@ def _write_confirmation_patch_prompt(workspace: Path) -> None:
         "`未确认`、`暂缓`、`需修改需求` 都不是确认结论。"
         "确认结果必须通过 `source.kind=confirmed` 进入规则；"
         "已确认的问题不要继续留在 `questions` 中。\n\n"
+        "生成本地补丁后，先运行 `rules_skill.py validate --workspace "
+        "<workspace> --input <patch.json> --kind rule_patch`；通过后再 `submit`。\n\n"
         "## 补丁 Schema\n\n"
         "```json\n"
         f"{compact_schema}\n"
@@ -2648,15 +2681,19 @@ def cmd_collect(args: argparse.Namespace) -> int:
         and (workspace / "context.json").is_file()
     )
     if cache_ready and not args.force:
-        _print(
-            {
-                "collected": True,
-                "cached": True,
-                "analysis_id": manifest.get("analysis_id"),
-                "context_id": manifest.get("context_id"),
-                "next_stage": _next_action_stage(manifest),
-            }
-        )
+        next_stage = _next_action_stage(manifest)
+        cached_payload = {
+            "collected": True,
+            "cached": True,
+            "analysis_id": manifest.get("analysis_id"),
+            "context_id": manifest.get("context_id"),
+            "next_stage": next_stage,
+        }
+        if next_stage == "collect" and _needs_requirement_revision(
+            manifest.get("review_recommendation")
+        ):
+            cached_payload["next_action"] = _requirement_revision_action()
+        _print(cached_payload)
         return 0
     _invalidate_downstream(
         workspace,
@@ -2751,6 +2788,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 "status": item["status"],
             }
             for item in image_entries
+            if item["status"] == "fetched"
         ],
         "notes": [
             "本 Skill 只生成需求业务规则\uff1b不解析或验证接口契约。"
@@ -3386,14 +3424,24 @@ def _text_tokens(text: Any) -> list[str]:
         prefix = match.group("prefix") or ""
         body = match.group("body") or ""
         unit = match.group("unit") or ""
+        if prefix == "每":
+            continue
         before_text = value[: match.start()]
-        has_numeric_context = bool(
-            prefix in {"百分之", "第"}
-            or unit
-            or CHINESE_NUMERIC_CUE_RE.search(before_text)
-        )
-        ambiguous_word = not prefix and not unit and body in {"万一", "千万"}
-        if has_numeric_context or (len(body) > 1 and not ambiguous_word):
+        has_cue = bool(CHINESE_NUMERIC_CUE_RE.search(before_text))
+        if prefix == "百分之":
+            chinese_numbers.append(token)
+            continue
+        if prefix == "第":
+            if unit or (
+                len(body) > 1
+                and any(char in body for char in "十百千万亿")
+            ):
+                chinese_numbers.append(token)
+            continue
+        ambiguous_word = not unit and body in {"万一", "千万"}
+        if has_cue or unit or (
+            len(body) > 1 and not ambiguous_word
+        ):
             chinese_numbers.append(token)
     return [
         *BACKTICK_RE.findall(value),
@@ -4867,10 +4915,15 @@ def _validate_image_observations(
         errors.append("image observations schema_version must be 1")
     if observations.get("context_id") != images.get("context_id"):
         errors.append("image observations context_id does not match images")
+    all_images = {
+        str(item.get("image_id")): item
+        for item in images.get("images") or []
+        if isinstance(item, dict) and item.get("image_id")
+    }
     expected = {
         str(item.get("image_id")): item
         for item in images.get("images") or []
-        if item.get("status") == "fetched"
+        if isinstance(item, dict) and item.get("status") == "fetched"
     }
     observed: dict[str, dict[str, Any]] = {}
     for item in observations.get("images") or []:
@@ -4878,8 +4931,10 @@ def _validate_image_observations(
             errors.append("each image observation must be an object")
             continue
         image_id = str(item.get("image_id") or "")
-        if image_id not in expected:
+        if image_id not in all_images:
             errors.append(f"unknown image id: {image_id!r}")
+            continue
+        if image_id not in expected:
             continue
         if item.get("sha256") != expected[image_id].get("sha256"):
             errors.append(f"image hash mismatch: {image_id}")
@@ -5288,6 +5343,9 @@ def _consistency_input_hash(payload: dict[str, Any]) -> str:
 def _consistency_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, Any]:
     source_value = rule.get("source")
     source: dict[str, Any] = source_value if isinstance(source_value, dict) else {}
+    entities = [str(value) for value in rule.get("entities") or []]
+    fields = [str(value) for value in rule.get("fields") or []]
+    constraints = rule.get("constraints") or []
     relations = [
         {
             key: value
@@ -5301,12 +5359,16 @@ def _consistency_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, 
         "rule_id": str(rule.get("rule_id") or ""),
         "text": str(rule.get("text") or ""),
         "type": str(rule.get("type") or ""),
-        "entities": [str(value) for value in rule.get("entities") or []],
-        "fields": [str(value) for value in rule.get("fields") or []],
-        "constraints": rule.get("constraints") or [],
-        "relations": relations,
         "source_section": str(source.get("section") or ""),
     }
+    if entities:
+        item["entities"] = entities
+    if fields:
+        item["fields"] = fields
+    if constraints:
+        item["constraints"] = constraints
+    if relations:
+        item["relations"] = relations
     if image_id:
         item["image_id"] = image_id
     return item
@@ -5753,6 +5815,38 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 "groups": len(payload.get("groups") or []),
                 "conflicts": len(payload.get("conflicts") or []),
                 "questions": len(payload.get("questions") or []),
+            }
+        elif kind == "rule_patch":
+            base = _load_json(workspace / "confirmation-base.json")
+            confirmation_context = _load_json(
+                workspace / "confirmation-context.json"
+            )
+            confirmations = _load_confirmations(workspace)
+            (
+                _,
+                normalized,
+                _,
+                patch_errors,
+                patch_warnings,
+                update_ids,
+                added_ids,
+                removed_ids,
+            ) = _prepare_rule_patch(
+                base,
+                confirmation_context,
+                confirmations,
+                payload,
+            )
+            errors.extend(patch_errors)
+            warnings.extend(patch_warnings)
+            details = {
+                "rules": len(normalized.get("rules") or []),
+                "questions": len(normalized.get("questions") or []),
+                "gaps": len(normalized.get("gaps") or []),
+                "conflicts": len(normalized.get("conflicts") or []),
+                "updated_rules": len(update_ids),
+                "added_rules": len(added_ids),
+                "removed_rules": len(removed_ids),
             }
         elif kind in {"rule_analysis", "combined"}:
             context = _load_json(workspace / "context.json")
@@ -7372,6 +7466,199 @@ def _filter_confirmed_issues(
     return filtered
 
 
+def _prepare_rule_patch(
+    base: dict[str, Any],
+    confirmation_context: dict[str, Any],
+    confirmations: dict[str, Any],
+    patch: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, Any],
+    list[str],
+    list[str],
+    list[str],
+    list[str],
+    list[str],
+]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    if patch.get("schema_version") != 1:
+        errors.append("schema_version must be 1")
+    if str(patch.get("context_id") or "") != str(
+        base.get("context_id") or ""
+    ):
+        errors.append("patch context_id does not match confirmation base")
+    raw_updates = patch.get("rule_updates", [])
+    raw_removals = patch.get("rule_removals", [])
+    if not isinstance(raw_updates, list):
+        errors.append("rule_updates must be an array")
+        raw_updates = []
+    if not isinstance(raw_removals, list):
+        errors.append("rule_removals must be an array")
+        raw_removals = []
+    for field in ("questions", "gaps", "conflicts"):
+        if field in patch and not isinstance(patch.get(field), list):
+            errors.append(f"{field} must be an array when provided")
+    if errors:
+        return {}, {}, {}, errors, warnings, [], [], []
+
+    base_rules = [
+        json.loads(json.dumps(rule, ensure_ascii=False))
+        for rule in base.get("rules") or []
+        if isinstance(rule, dict)
+    ]
+    by_id = {
+        str(rule.get("rule_id") or ""): index
+        for index, rule in enumerate(base_rules)
+    }
+    image_rule_ids = {
+        str(rule.get("rule_id") or "")
+        for rule in base_rules
+        if rule.get("image_id")
+    }
+    removed_ids: list[str] = []
+    for raw_id in raw_removals:
+        rule_id = str(raw_id or "")
+        if rule_id in image_rule_ids:
+            errors.append(
+                f"image-derived rule cannot be removed by confirmation patch: "
+                f"{rule_id}"
+            )
+        elif rule_id not in by_id:
+            errors.append(f"unknown rule_id in rule_removals: {rule_id}")
+        elif rule_id in removed_ids:
+            errors.append(f"duplicate rule_id in rule_removals: {rule_id}")
+        else:
+            removed_ids.append(rule_id)
+    if errors:
+        return {}, {}, {}, errors, warnings, [], [], removed_ids
+
+    removed_set = set(removed_ids)
+    rules = [
+        rule
+        for rule in base_rules
+        if str(rule.get("rule_id") or "") not in removed_set
+    ]
+    by_id = {
+        str(rule.get("rule_id") or ""): index
+        for index, rule in enumerate(rules)
+    }
+    update_ids: list[str] = []
+    added_ids: list[str] = []
+    for index, item in enumerate(raw_updates):
+        if not isinstance(item, dict):
+            errors.append(f"rule_updates[{index}] must be an object")
+            continue
+        if item.get("image_id"):
+            errors.append(
+                f"rule_updates[{index}] cannot manage image-derived rules"
+            )
+            continue
+        rule_id = str(item.get("rule_id") or "")
+        if rule_id and rule_id in image_rule_ids:
+            errors.append(
+                f"image-derived rule cannot be updated by confirmation patch: "
+                f"{rule_id}"
+            )
+            continue
+        if rule_id and rule_id in removed_set:
+            errors.append(
+                f"rule_id appears in both rule_updates and rule_removals: "
+                f"{rule_id}"
+            )
+            continue
+        if rule_id and rule_id in update_ids:
+            errors.append(f"duplicate rule_id in rule_updates: {rule_id}")
+            continue
+        if rule_id and rule_id in by_id:
+            rules[by_id[rule_id]] = item
+            update_ids.append(rule_id)
+        else:
+            rules.append(item)
+            if rule_id:
+                by_id[rule_id] = len(rules) - 1
+            added_ids.append(rule_id or "(assigned)")
+    if errors:
+        return {}, {}, {}, errors, warnings, update_ids, added_ids, removed_ids
+
+    merged_draft = {
+        "schema_version": 1,
+        "context_id": str(base.get("context_id") or ""),
+        "summary": str(patch.get("summary") or base.get("summary") or ""),
+        "rules": rules,
+        "questions": _filter_confirmed_issues(
+            patch.get("questions", base.get("questions") or []),
+            "questions",
+            confirmations,
+        ),
+        "gaps": _filter_confirmed_issues(
+            patch.get("gaps", base.get("gaps") or []),
+            "gaps",
+            confirmations,
+        ),
+        "conflicts": _filter_confirmed_issues(
+            patch.get("conflicts", base.get("conflicts") or []),
+            "conflicts",
+            confirmations,
+        ),
+    }
+    normalized, evidence, normalize_errors, warnings = (
+        _normalize_rule_analysis(
+            merged_draft,
+            confirmation_context,
+            confirmations,
+            enforce_sequential_ids=False,
+        )
+    )
+    errors.extend(normalize_errors)
+    known_ids = {
+        str(rule.get("rule_id") or "")
+        for rule in normalized.get("rules") or []
+        if isinstance(rule, dict)
+    }
+    for index, item in enumerate(normalized.get("questions") or []):
+        unknown = sorted(
+            str(value)
+            for value in item.get("related_rule_ids") or []
+            if str(value) not in known_ids
+        )
+        if unknown:
+            errors.append(
+                f"questions[{index}] references removed rule ids: {unknown}"
+            )
+    for index, item in enumerate(normalized.get("gaps") or []):
+        unknown = sorted(
+            str(value)
+            for value in item.get("affected_rule_ids") or []
+            if str(value) not in known_ids
+        )
+        if unknown:
+            errors.append(
+                f"gaps[{index}] references removed rule ids: {unknown}"
+            )
+    for index, item in enumerate(normalized.get("conflicts") or []):
+        unknown = sorted(
+            str(value)
+            for value in item.get("rule_ids") or []
+            if str(value) not in known_ids
+        )
+        if unknown:
+            errors.append(
+                f"conflicts[{index}] references removed rule ids: {unknown}"
+            )
+    return (
+        merged_draft,
+        normalized,
+        evidence,
+        errors,
+        warnings,
+        update_ids,
+        added_ids,
+        removed_ids,
+    )
+
+
 def cmd_ingest_rule_patch(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
@@ -7963,6 +8250,19 @@ def cmd_confirm(args: argparse.Namespace) -> int:
             "collect" if revision_records else "finalize",
             "pending",
         )
+        if revision_records:
+            recommendation = dict(manifest.get("review_recommendation") or {})
+            recommendation.update(
+                {
+                    "recommended_mode": "revise",
+                    "needs_requirement_revision": True,
+                    "reason": (
+                        "存在问题被标记为“需修改需求”；请修改原需求文档后"
+                        "重新运行 start，不能直接对旧工作区执行 collect。"
+                    ),
+                }
+            )
+            manifest["review_recommendation"] = recommendation
         manifest["package_status"] = "incomplete"
         _save_manifest(manifest_path, manifest)
         if revision_records:
@@ -8430,11 +8730,21 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument(
         "--input",
         required=True,
-        help="candidate rule-analysis, combined, images, or consistency JSON",
+        help=(
+            "candidate rule-analysis, rule_patch, combined, images, "
+            "or consistency JSON"
+        ),
     )
     validate.add_argument(
         "--kind",
-        choices=("auto", "rule_analysis", "combined", "images", "consistency"),
+        choices=(
+            "auto",
+            "rule_analysis",
+            "rule_patch",
+            "combined",
+            "images",
+            "consistency",
+        ),
         default="auto",
         help="candidate kind; auto detects from JSON",
     )

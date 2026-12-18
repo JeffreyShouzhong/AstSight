@@ -50,6 +50,7 @@
 ```
 
 `rule_updates` 和 `rule_removals` 必须存在，可以是空数组。
+提交前先运行 `rules_skill.py validate --workspace <workspace> --input <patch.json> --kind rule_patch`，避免补丁校验失败后整份重提。
 
 ## 规则
 
