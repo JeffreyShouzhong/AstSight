@@ -40,6 +40,7 @@
   `contract_model.gaps` 表示静态源码无法证明的字段或运行时语义，不得自行补成事实；
 - `schema`：输出的 JSON Schema。以 schema 为准；
 - `output_mode`：`json`（默认，供框架消费）或 `md`（供人工评审）。
+- `confirmations`（可选）：用户已确认的答案。只有提示词中明确提供时才使用。
 
 `rules[].type` 只允许六个值：`business_constraint`、`validation`、`calculation`、
 `state_transition`、`error_handling`、`data_consistency`（或 `other`）。
@@ -55,6 +56,40 @@
 `source.section` 必须取自某个 section 的 `path` 或 `number`；  
 `source.quote` 必须是该 section `text` 中**逐字连续出现**的片段（建议 10–120 字）。  
 引用不成立时规则会被拒绝，不能靠编造通过。
+
+### 已确认决策（`source.kind=confirmed`）
+
+当提示词提供了已确认答案，且某条规则需要该答案才能成立时，必须使用
+`source.kind=confirmed`，不得把确认内容冒充需求原文的 `explicit`。
+
+- `source.doc` 固定为 `confirmations.json`；
+- `source.section` 填问题编号，`source.question_id` 与/或 `source.fingerprint` 指向确认记录；
+- `source.quote` 必须是确认答案中的逐字连续片段；
+- 若规则同时依赖需求原文，可在 `source.based_on` 中保留原文的 `doc` / `section` / `quote`；
+- 规则文本、约束和关系中的 token 必须落在确认答案或 `based_on` 引文中；
+- 已确认的问题不得再次原样输出为待确认问题。
+
+示例：
+
+```json
+{
+  "text": "订单金额包含运费。",
+  "source": {
+    "kind": "confirmed",
+    "doc": "confirmations.json",
+    "section": "Q-01",
+    "question_id": "Q-01",
+    "fingerprint": "IQ-0123456789ab",
+    "quote": "金额包含运费",
+    "based_on": {
+      "doc": "requirements.md",
+      "section": "3.2 订单金额",
+      "quote": "订单金额必须大于 10。"
+    }
+  },
+  "authority": "A"
+}
+```
 
 ### 输入完整性（先读 `context.warnings`）
 
@@ -545,12 +580,14 @@ A 级的意思是"可判定"，不只是"有出处"。以下任一不满足，�
 | `constraints[].exhaustive`     | 仅 `in/not_in` 使用，**且必须显式给出**                                                                                                |
 | `constraints[].error_code`     | 同一字段/条件下应一致；不一致会被框架标为确定性冲突                                                                                                  |
 | `relations`                    | 最多 20 项；只写原文明确关系，表达式只允许 `$response/$request/$step/$op`（`len/sum/avg/min/max/count_distinct/pluck/add/sub/mul/div`） |
-| `relations[].evidence`         | 必须是规则 `source.quote` 的连续子串                                                                                                  |
+| `relations[].evidence`         | 必须是规则 `source.quote` 的连续子串；`confirmed` 来源可落在 `source.quote` 或 `source.based_on.quote`                                  |
 | `relations[].target`           | `body_field` 为响应顶层字段；`db_row` 为 `table.column`                                                                               |
-| `source.doc`                   | 必须是输入中的文档路径                                                                                                                 |
-| `source.section`               | 必须是输入中的 section `path` 或 `number`                                                                                           |
-| `source.quote`                 | 必须是 section 原文连续子串；不得改写、拼接或省略                                                                                               |
-| `source.kind`                  | `explicit`（原文写明）或 `inferred`（业务推断）                                                                                          |
+| `source.doc`                   | 通常必须是输入中的文档路径；`confirmed` 来源固定为 `confirmations.json`                                                                     |
+| `source.section`               | 通常为输入中的 section `path` 或 `number`；`confirmed` 来源为问题编号                                                                    |
+| `source.quote`                 | 通常为 section 原文连续子串；`confirmed` 来源为确认答案连续子串                                                                                 |
+| `source.kind`                  | `explicit`（原文写明）、`inferred`（业务推断）或 `confirmed`（用户确认）                                                                     |
+| `source.question_id` / `fingerprint` | `confirmed` 来源必填其一，用于定位 `confirmations.json` 中的答案                                                                     |
+| `source.based_on`              | `confirmed` 来源可选的原文依据，包含 `doc` / `section` / `quote`                                                                        |
 | `authority`                    | 只能是 `A` 或 `B`                                                                                                               |
 | `impact`                       | `P0-阻断` / `P1-功能` / `P2-体验` / `P3-边缘`                                                                                       |
 | `priority`                     | `P0` / `P1` / `P2` / `P3`                                                                                                   |
@@ -669,3 +706,4 @@ md 模式下，`source.quote` 的逐字校验没有框架兜底，所以每一�
     不是 `type`；写成维度名会被归一化并记 warning，未知值会被逐条拒绝。
 30. 每条规则必须给连续 `rule_id`；`related_rule_ids`/`affected_rule_ids`/`rule_ids`
     只能引用本次实际输出的规则，不得引用未输出的编号。
+31. 已确认答案只能通过 `source.kind=confirmed` 进入规则；不得伪装成需求原文，也不得把已确认的问题原样重复提出。

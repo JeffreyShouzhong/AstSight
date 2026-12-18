@@ -78,7 +78,7 @@ RULE_OPERATORS = {
     "other",
 }
 OPERATOR_ALIASES = {"gte": "min", "lte": "max", "exists": "required"}
-SOURCE_KINDS = {"explicit", "inferred"}
+SOURCE_KINDS = {"explicit", "inferred", "confirmed"}
 CONFLICT_KINDS = {
     "semantic",
     "cross_section",
@@ -105,6 +105,7 @@ CHECK_DIMENSIONS = {
     "performance",
 }
 PRIORITIES = {"P0", "P1", "P2", "P3"}
+CONFIRM_RECOMMENDATION_MAX_ISSUES = 3
 NUMBER_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?![\w.])")
 BACKTICK_RE = re.compile(r"`([^`]{1,120})`")
 ERROR_CODE_RE = re.compile(
@@ -562,6 +563,9 @@ def _invalidate_downstream(
             "image-review.template.json",
             "rules.draft.json",
             "rules.draft.md",
+            "rules.final.json",
+            "rules.final.md",
+            "review-recommendation.json",
         ),
     )
     manifest["package_status"] = "incomplete"
@@ -584,6 +588,9 @@ def _invalidate_rule_results(
         "image-evidence.json",
         "rules.draft.json",
         "rules.draft.md",
+        "rules.final.json",
+        "rules.final.md",
+        "review-recommendation.json",
     ]
     if not keep_initial_consistency:
         names.extend(("consistency.input.json", "consistency.scan.json"))
@@ -600,6 +607,23 @@ def _status_payload(
     manifest: dict[str, Any],
 ) -> dict[str, Any]:
     workspace_path = Path(workspace).expanduser().resolve()
+    review_recommendation: dict[str, Any] = {}
+    recommendation_path = workspace_path / "review-recommendation.json"
+    questions_path = workspace_path / "questions.json"
+    if recommendation_path.is_file():
+        try:
+            candidate = _load_json(recommendation_path)
+            current_questions = (
+                _load_json(questions_path) if questions_path.is_file() else {}
+            )
+            if (
+                not current_questions
+                or candidate.get("question_set_sha256")
+                == current_questions.get("question_set_sha256")
+            ):
+                review_recommendation = candidate
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
     next_stage = _next_stage(manifest)
     prompts = {
         "rule_analysis": "prompt/rule-analysis.md",
@@ -640,6 +664,7 @@ def _status_payload(
         "package_status": manifest.get("package_status"),
         "next_stage": next_stage,
         "next_action": action,
+        "review_recommendation": review_recommendation,
         "stages": manifest.get("stages") or {},
         "workspace": str(workspace_path),
     }
@@ -1165,7 +1190,7 @@ def _read_source(source: str) -> tuple[str, str, str]:
         request = urllib.request.Request(
             source,
             headers={
-                "User-Agent": "requirement-to-rules-v2/1",
+                "User-Agent": "requirement-refiner/1",
                 "Accept": "text/markdown,text/plain;q=0.9,*/*;q=0.5",
             },
         )
@@ -1363,7 +1388,7 @@ def _download_image(url: str, *, allow_file: bool) -> tuple[bytes, str]:
         raise ValueError("unsupported image URL scheme: file")
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "requirement-to-rules-v2/1"},
+        headers={"User-Agent": "requirement-refiner/1"},
     )
     with urllib.request.urlopen(request, timeout=40) as response:
         mime = response.headers.get_content_type()
@@ -1658,6 +1683,19 @@ def _rule_analysis_schema() -> dict[str, Any]:
                                     "enum": sorted(SOURCE_KINDS),
                                 },
                                 "quote_zh": {"type": "string"},
+                                "question_id": {"type": "string"},
+                                "fingerprint": {"type": "string"},
+                                "based_on": {
+                                    "type": "object",
+                                    "required": ["doc", "quote"],
+                                    "properties": {
+                                        "doc": {"type": "string"},
+                                        "section": {"type": ["string", "null"]},
+                                        "number": {"type": ["string", "null"]},
+                                        "quote": {"type": "string"},
+                                        "quote_zh": {"type": "string"},
+                                    },
+                                },
                             },
                         },
                         "authority": {"type": "string", "enum": ["A", "B"]},
@@ -1771,6 +1809,7 @@ def _prompt_markdown(
     context: dict[str, Any],
     schema: dict[str, Any],
     image_schema: dict[str, Any],
+    confirmations: dict[str, Any] | None = None,
 ) -> str:
     reference = SKILL_ROOT / "references" / "rule-analysis.md"
     adapter = SKILL_ROOT / "references" / "skill-rule-analysis-adapter.md"
@@ -1780,7 +1819,7 @@ def _prompt_markdown(
         + adapter.read_text(encoding="utf-8")
     )
     combined_schema = _combined_schema(schema, image_schema)
-    return (
+    prompt = (
         f"{instructions}\n\n"
         "## 一次性组合输出\uff08推荐\uff09\n\n"
         "宿主 Agent 可以同时分析正文和图片\uff0c只返回一个组合 JSON\uff0c"
@@ -1804,6 +1843,38 @@ def _prompt_markdown(
         "```json\n"
         f"{json.dumps(image_schema, ensure_ascii=False, indent=2)}\n"
         "```\n"
+    )
+    if confirmations and confirmations.get("answers"):
+        prompt += (
+            "\n## 已确认决策\n\n"
+            "以下是业务确认人对本次待确认问题的正式回答，与需求原文共同构成规则证据。"
+            "需要确认答案才能成立的规则，`source.kind` 必须填写 `confirmed`，"
+            "`source.doc` 填写 `confirmations.json`，`source.section` 填写问题编号，"
+            "`source.quote` 必须是该确认答案中的逐字片段；"
+            "如果规则还依赖需求原文，可在 `source.based_on` 中保留原文出处与逐字引用。"
+            "已被确认的问题不得再次原样输出为待确认问题。\n\n"
+            "```json\n"
+            f"{json.dumps(confirmations, ensure_ascii=False, indent=2)}\n"
+            "```\n"
+        )
+    return prompt
+
+
+def _write_rule_analysis_prompt(
+    workspace: Path,
+    context: dict[str, Any],
+    confirmations: dict[str, Any] | None = None,
+) -> None:
+    schema = _rule_analysis_schema()
+    image_schema = _image_schema()
+    _write_json(workspace / "schema" / "rule-draft.schema.json", schema)
+    _write_json(
+        workspace / "schema" / "combined-analysis.schema.json",
+        _combined_schema(schema, image_schema),
+    )
+    _write_text(
+        workspace / "prompt" / "rule-analysis.md",
+        _prompt_markdown(context, schema, image_schema, confirmations),
     )
 
 
@@ -1967,10 +2038,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         workspace / "schema" / "combined-analysis.schema.json",
         _combined_schema(schema, image_schema),
     )
-    _write_text(
-        workspace / "prompt" / "rule-analysis.md",
-        _prompt_markdown(context, schema, image_schema),
-    )
+    _write_rule_analysis_prompt(workspace, context)
     manifest["context_id"] = context_id
     manifest["content_sha256"] = canonical_content_hash
     manifest["raw_content_sha256"] = content_hash
@@ -2320,6 +2388,7 @@ def cmd_merge_rule_analysis_chunks(args: argparse.Namespace) -> int:
         context = _load_json(workspace / "context.json")
         chunk_plan = _load_json(workspace / "rule-analysis.chunks.json")
         drafts = [_load_json(Path(path).expanduser()) for path in args.input]
+        confirmations = _load_confirmations(workspace)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -2333,7 +2402,11 @@ def cmd_merge_rule_analysis_chunks(args: argparse.Namespace) -> int:
         context,
         planned_chunk_ids,
     )
-    normalized, evidence, normalize_errors, warnings = _normalize_rule_analysis(merged, context)
+    normalized, evidence, normalize_errors, warnings = _normalize_rule_analysis(
+        merged,
+        context,
+        confirmations,
+    )
     errors.extend(normalize_errors)
     if errors:
         _invalidate_rule_results(
@@ -2579,9 +2652,35 @@ def _validate_relation(
     return errors
 
 
+def _confirmation_index(
+    confirmations: dict[str, Any] | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    by_fingerprint: dict[str, dict[str, Any]] = {}
+    by_question_id: dict[str, dict[str, Any]] = {}
+    if not isinstance(confirmations, dict):
+        return by_fingerprint, by_question_id
+    for item in confirmations.get("answers") or []:
+        if not isinstance(item, dict):
+            continue
+        answer = _normalize_text(item.get("answer"))
+        if not answer:
+            continue
+        normalized = {**item, "answer": answer}
+        fingerprint = str(item.get("fingerprint") or "")
+        question_id = str(
+            item.get("question_id") or item.get("id") or ""
+        )
+        if fingerprint:
+            by_fingerprint[fingerprint] = normalized
+        if question_id:
+            by_question_id[question_id] = normalized
+    return by_fingerprint, by_question_id
+
+
 def _normalize_rules(
     raw_rules: list[Any],
     context: dict[str, Any],
+    confirmations: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
     rules: list[dict[str, Any]] = []
     evidence_rules: list[dict[str, Any]] = []
@@ -2589,6 +2688,9 @@ def _normalize_rules(
     warnings: list[str] = []
     used_ids: set[str] = set()
     next_id = 1
+    confirmations_by_fingerprint, confirmations_by_id = _confirmation_index(
+        confirmations
+    )
 
     for index, raw in enumerate(raw_rules):
         where = f"rules[{index}]"
@@ -2599,17 +2701,154 @@ def _normalize_rules(
         if not isinstance(source, dict):
             errors.append(f"{where}.source is required")
             continue
-        doc = str(source.get("doc") or "")
-        section_ref = str(source.get("section") or source.get("number") or "")
-        section = _find_section(context, doc, section_ref)
-        if section is None:
-            errors.append(f"{where} references unknown section: {doc}#{section_ref}")
+        source_kind = str(source.get("kind") or "explicit")
+        if source_kind in {"implied", "derived"}:
+            warnings.append(
+                f"{where}: source.kind={source_kind!r} normalized to inferred"
+            )
+            source_kind = "inferred"
+        if source_kind not in SOURCE_KINDS:
+            errors.append(f"{where}.source.kind is unsupported: {source_kind!r}")
             continue
-        quote = _normalize_text(source.get("quote"))
-        section_text = _normalize_text(section.get("text"))
-        if not quote or quote not in section_text:
-            errors.append(f"{where}.source.quote does not occur in section")
-            continue
+
+        confirmation_record: dict[str, Any] = {}
+        based_on_record: dict[str, Any] = {}
+        if source_kind == "confirmed":
+            requested_fingerprint = str(source.get("fingerprint") or "")
+            requested_question_id = str(source.get("question_id") or "")
+            section_reference = str(
+                source.get("section") or source.get("number") or ""
+            )
+            if (
+                not requested_fingerprint
+                and not requested_question_id
+                and section_reference
+            ):
+                if section_reference in confirmations_by_fingerprint:
+                    requested_fingerprint = section_reference
+                else:
+                    requested_question_id = section_reference
+
+            fingerprint_record = (
+                confirmations_by_fingerprint.get(requested_fingerprint)
+                if requested_fingerprint
+                else None
+            )
+            id_record = (
+                confirmations_by_id.get(requested_question_id)
+                if requested_question_id
+                else None
+            )
+            if requested_fingerprint and fingerprint_record is None:
+                errors.append(
+                    f"{where}.source.fingerprint is not a confirmed answer: "
+                    f"{requested_fingerprint}"
+                )
+            if requested_question_id and id_record is None:
+                errors.append(
+                    f"{where}.source.question_id is not a confirmed answer: "
+                    f"{requested_question_id}"
+                )
+            if (
+                fingerprint_record is not None
+                and id_record is not None
+                and fingerprint_record.get("fingerprint")
+                != id_record.get("fingerprint")
+            ):
+                errors.append(
+                    f"{where}.source fingerprint and question_id refer to "
+                    "different confirmations"
+                )
+            confirmation_record = (
+                fingerprint_record or id_record or {}
+            )
+            if not confirmation_record:
+                if not requested_fingerprint and not requested_question_id:
+                    errors.append(
+                        f"{where}.source.kind='confirmed' requires "
+                        "question_id or fingerprint"
+                    )
+                continue
+
+            doc = "confirmations.json"
+            section_ref = str(
+                confirmation_record.get("question_id")
+                or requested_question_id
+                or requested_fingerprint
+            )
+            quote = _normalize_text(source.get("quote"))
+            section_text = _normalize_text(confirmation_record.get("answer"))
+            if not quote or quote not in section_text:
+                errors.append(
+                    f"{where}.source.quote does not occur in confirmed answer"
+                )
+                continue
+            grounding_quotes = [quote]
+            grounding_texts = [section_text]
+            raw_based_on = source.get("based_on")
+            if raw_based_on is not None:
+                if not isinstance(raw_based_on, dict):
+                    errors.append(f"{where}.source.based_on must be an object")
+                    continue
+                based_doc = str(raw_based_on.get("doc") or "")
+                based_section_ref = str(
+                    raw_based_on.get("section")
+                    or raw_based_on.get("number")
+                    or ""
+                )
+                based_section = _find_section(
+                    context,
+                    based_doc,
+                    based_section_ref,
+                )
+                if based_section is None:
+                    errors.append(
+                        f"{where}.source.based_on references unknown section: "
+                        f"{based_doc}#{based_section_ref}"
+                    )
+                    continue
+                based_quote = _normalize_text(raw_based_on.get("quote"))
+                based_section_text = _normalize_text(based_section.get("text"))
+                if not based_quote or based_quote not in based_section_text:
+                    errors.append(
+                        f"{where}.source.based_on.quote does not occur in section"
+                    )
+                    continue
+                based_on_record = {
+                    "doc": based_doc,
+                    "section": based_section_ref,
+                    "number": str(based_section.get("number") or "") or None,
+                    "quote": str(raw_based_on.get("quote") or ""),
+                    "quote_zh": str(
+                        raw_based_on.get("quote_zh")
+                        or raw_based_on.get("quote")
+                        or ""
+                    ),
+                }
+                grounding_quotes.append(based_quote)
+                grounding_texts.append(based_section_text)
+            section_number = None
+            section_path = section_ref
+            relation_quote = " ".join(grounding_quotes)
+        else:
+            doc = str(source.get("doc") or "")
+            section_ref = str(source.get("section") or source.get("number") or "")
+            section = _find_section(context, doc, section_ref)
+            if section is None:
+                errors.append(
+                    f"{where} references unknown section: {doc}#{section_ref}"
+                )
+                continue
+            quote = _normalize_text(source.get("quote"))
+            section_text = _normalize_text(section.get("text"))
+            if not quote or quote not in section_text:
+                errors.append(f"{where}.source.quote does not occur in section")
+                continue
+            grounding_quotes = [quote]
+            grounding_texts = [section_text]
+            section_number = str(section.get("number") or "") or None
+            section_path = str(section.get("path") or section_ref)
+            relation_quote = quote
 
         rule_id = str(raw.get("rule_id") or "")
         if not re.fullmatch(r"BR-\d{2,}", rule_id):
@@ -2632,17 +2871,8 @@ def _normalize_rules(
             errors.append(f"{where}.type is unsupported: {rule_type!r}")
             continue
 
-        source_kind = str(source.get("kind") or "explicit")
-        if source_kind in {"implied", "derived"}:
-            warnings.append(
-                f"{where}: source.kind={source_kind!r} normalized to inferred"
-            )
-            source_kind = "inferred"
-        if source_kind not in SOURCE_KINDS:
-            errors.append(f"{where}.source.kind is unsupported: {source_kind!r}")
-            continue
-
-        authority = str(raw.get("authority") or "B")
+        default_authority = "A" if source_kind == "confirmed" else "B"
+        authority = str(raw.get("authority") or default_authority)
         if authority not in {"A", "B"}:
             warnings.append(f"{where}: authority={authority!r} downgraded to B")
             authority = "B"
@@ -2729,7 +2959,11 @@ def _normalize_rules(
                 continue
             relation_where = f"{where}.relations[{relation_index}]"
             errors.extend(
-                _validate_relation(raw_relation, quote=quote, where=relation_where)
+                _validate_relation(
+                    raw_relation,
+                    quote=relation_quote,
+                    where=relation_where,
+                )
             )
             relation = {
                 "relation_id": str(
@@ -2777,14 +3011,40 @@ def _normalize_rules(
             ),
         ]
         for token in dict.fromkeys(tokens):
-            if token in quote:
+            if any(token in grounding_quote for grounding_quote in grounding_quotes):
                 continue
-            if token in section_text:
+            if any(token in grounding_text for grounding_text in grounding_texts):
                 errors.append(f"{where}: token {token!r} is not grounded in quote")
             else:
                 errors.append(f"{where}: token {token!r} appears fabricated")
 
-        key = _rule_key(doc, str(section.get("path") or section_ref), text)
+        key = _rule_key(doc, section_path, text)
+        source_payload = {
+            "doc": doc,
+            "section": section_ref,
+            "number": section_number,
+            "quote": str(source.get("quote") or ""),
+            "kind": source_kind,
+        }
+        if confirmation_record:
+            source_payload.update(
+                {
+                    "question_id": str(
+                        confirmation_record.get("question_id") or ""
+                    ),
+                    "fingerprint": str(
+                        confirmation_record.get("fingerprint") or ""
+                    ),
+                    "confirmed_by": str(
+                        confirmation_record.get("confirmed_by") or ""
+                    ),
+                    "confirmed_at": str(
+                        confirmation_record.get("confirmed_at") or ""
+                    ),
+                }
+            )
+            if based_on_record:
+                source_payload["based_on"] = based_on_record
         rule = {
             "rule_id": rule_id,
             "text": text,
@@ -2793,13 +3053,7 @@ def _normalize_rules(
             "fields": [str(item) for item in raw.get("fields") or []],
             "constraints": constraints,
             "relations": relations,
-            "source": {
-                "doc": doc,
-                "section": section_ref,
-                "number": str(section.get("number") or "") or None,
-                "quote": str(source.get("quote") or ""),
-                "kind": source_kind,
-            },
+            "source": source_payload,
             "authority": authority,
             "impact": str(raw.get("impact") or ""),
             "priority": priority,
@@ -2810,18 +3064,39 @@ def _normalize_rules(
                 {"rule_key": key, **relation}
             )[:12]
         rules.append(rule)
-        evidence_rules.append(
-            {
-                "rule_id": rule_id,
-                "rule_key": key,
-                "image_id": str(raw.get("image_id") or ""),
-                "source_doc": doc,
-                "source_section": section_ref,
-                "quote_original": str(source.get("quote") or ""),
-                "quote_zh": str(source.get("quote_zh") or source.get("quote") or ""),
-                "authority": authority,
-            }
-        )
+        evidence_item = {
+            "rule_id": rule_id,
+            "rule_key": key,
+            "image_id": str(raw.get("image_id") or ""),
+            "source_doc": doc,
+            "source_section": section_ref,
+            "quote_original": str(source.get("quote") or ""),
+            "quote_zh": str(
+                source.get("quote_zh") or source.get("quote") or ""
+            ),
+            "authority": authority,
+        }
+        if confirmation_record:
+            evidence_item.update(
+                {
+                    "source_kind": "confirmed",
+                    "question_id": str(
+                        confirmation_record.get("question_id") or ""
+                    ),
+                    "confirmation_fingerprint": str(
+                        confirmation_record.get("fingerprint") or ""
+                    ),
+                    "confirmed_by": str(
+                        confirmation_record.get("confirmed_by") or ""
+                    ),
+                    "confirmed_at": str(
+                        confirmation_record.get("confirmed_at") or ""
+                    ),
+                }
+            )
+            if based_on_record:
+                evidence_item["based_on"] = based_on_record
+        evidence_rules.append(evidence_item)
     return rules, evidence_rules, errors, warnings
 
 
@@ -2899,6 +3174,7 @@ def _framework_conflicts(
 def _normalize_rule_analysis(
     draft: dict[str, Any],
     context: dict[str, Any],
+    confirmations: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -2916,6 +3192,7 @@ def _normalize_rule_analysis(
     rules, evidence_rules, rule_errors, rule_warnings = _normalize_rules(
         raw_rules,
         context,
+        confirmations,
     )
     errors.extend(rule_errors)
     warnings.extend(rule_warnings)
@@ -3024,6 +3301,18 @@ def _load_json(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _load_confirmations(workspace: Path) -> dict[str, Any]:
+    path = workspace / "confirmations.json"
+    if not path.is_file():
+        return {}
+    payload = _load_json(path)
+    if payload.get("schema_version") != 1:
+        raise ValueError("confirmations.json schema_version must be 1")
+    if not isinstance(payload.get("answers"), list):
+        raise ValueError("confirmations.json answers must be an array")
+    return payload
+
+
 def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
@@ -3033,16 +3322,29 @@ def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).expanduser().resolve()
     _remove_files(
         workspace,
-        ("rule-analysis.json", "evidence.json", "rules.draft.json", "rules.draft.md"),
+        (
+            "rule-analysis.json",
+            "evidence.json",
+            "rules.draft.json",
+            "rules.draft.md",
+            "rules.final.json",
+            "rules.final.md",
+            "review-recommendation.json",
+        ),
     )
     try:
         context = _load_json(workspace / "context.json")
         draft = _load_json(Path(args.input).expanduser())
+        confirmations = _load_confirmations(workspace)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
-    normalized, evidence, errors, warnings = _normalize_rule_analysis(draft, context)
+    normalized, evidence, errors, warnings = _normalize_rule_analysis(
+        draft,
+        context,
+        confirmations,
+    )
     _write_json(workspace / "rule-analysis.input.json", draft)
     _write_json(
         workspace / "diagnostics.json",
@@ -3675,12 +3977,20 @@ def _build_final_consistency_input(
             ["initial consistency scan is stale for its prepared input"],
         )
     draft = _load_json(workspace / "rule-analysis.input.json")
+    try:
+        confirmations = _load_confirmations(workspace)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return {}, [str(exc)]
     merged, merged_context, _, errors = _merge_image_candidates(
         draft,
         context,
         workspace,
     )
-    normalized, _, normalize_errors, _ = _normalize_rule_analysis(merged, merged_context)
+    normalized, _, normalize_errors, _ = _normalize_rule_analysis(
+        merged,
+        merged_context,
+        confirmations,
+    )
     rules = [_consistency_rule(rule) for rule in normalized.get("rules") or []]
     changed_rule_ids = _changed_consistency_rule_ids(workspace, rules)
     return (
@@ -3905,6 +4215,7 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
     try:
         source = _load_json(workspace / input_name)
         payload = _load_json(Path(args.input).expanduser())
+        confirmations = _load_confirmations(workspace)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -3915,6 +4226,9 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
             (
                 "rules.draft.json",
                 "rules.draft.md",
+                "rules.final.json",
+                "rules.final.md",
+                "review-recommendation.json",
                 "consistency.scan.json"
                 if not args.final
                 else "consistency.final.scan.json",
@@ -3936,7 +4250,16 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         workspace,
         (input_name, output_name, "prompt/consistency.md"),
     )
-    _remove_files(workspace, ("rules.draft.json", "rules.draft.md"))
+    _remove_files(
+        workspace,
+        (
+            "rules.draft.json",
+            "rules.draft.md",
+            "rules.final.json",
+            "rules.final.md",
+            "review-recommendation.json",
+        ),
+    )
     manifest["package_status"] = "incomplete"
     _set_stage(manifest, "validate", "pending")
     _set_stage(manifest, "finalize", "pending")
@@ -3962,12 +4285,22 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
                 )
                 _set_stage(manifest, "consistency", "pending")
                 final_input_prepared = True
-    question_bundle = _write_question_bundle(workspace, manifest, payload)
+    question_bundle = _write_question_bundle(
+        workspace,
+        manifest,
+        payload,
+        confirmations,
+    )
     _record_stage_artifacts(
         manifest,
         "consistency",
         workspace,
-        ("questions.json", "questions.md", "questions.csv"),
+        (
+            "questions.json",
+            "questions.md",
+            "questions.csv",
+            "review-recommendation.json",
+        ),
     )
     _save_manifest(manifest_path, manifest)
     _print(
@@ -4190,14 +4523,44 @@ def _render_review(
                 "",
                 f"- 类型\uff1a{rule.get('type') or ''}",
                 f"- 权威等级\uff1a{rule.get('authority') or ''}",
-                f"- 来源\uff1a{source.get('doc') or ''} / {source.get('section') or ''}",
-                "",
-                "> 原文证据\uff1a" + str(source.get("quote") or ""),
-                ">",
-                "> 中文证据\uff1a" + str(evidence_item.get("quote_zh") or source.get("quote") or ""),
-                "",
             ]
         )
+        if source.get("kind") == "confirmed":
+            lines.extend(
+                [
+                    f"- 来源\uff1a已确认决定 / {source.get('question_id') or source.get('section') or ''}",
+                    f"- 确认人\uff1a{source.get('confirmed_by') or ''}",
+                    f"- 确认时间\uff1a{source.get('confirmed_at') or ''}",
+                    "",
+                    "> 确认答案证据\uff1a" + str(source.get("quote") or ""),
+                ]
+            )
+            based_on = source.get("based_on")
+            if isinstance(based_on, dict) and based_on:
+                lines.extend(
+                    [
+                        f"- 关联需求原文\uff1a{based_on.get('doc') or ''} / {based_on.get('section') or ''}",
+                        "",
+                        "> 关联原文证据\uff1a" + str(based_on.get("quote") or ""),
+                    ]
+                )
+            lines.append("")
+        else:
+            lines.extend(
+                [
+                    f"- 来源\uff1a{source.get('doc') or ''} / {source.get('section') or ''}",
+                    "",
+                    "> 原文证据\uff1a" + str(source.get("quote") or ""),
+                    ">",
+                    "> 中文证据\uff1a"
+                    + str(
+                        evidence_item.get("quote_zh")
+                        or source.get("quote")
+                        or ""
+                    ),
+                    "",
+                ]
+            )
     for heading, key in (
         ("冲突", "conflicts"),
         ("待确认问题", "questions"),
@@ -4534,34 +4897,179 @@ def _collect_question_issues(
     return ordered
 
 
+def _build_review_recommendation(
+    issues: list[dict[str, Any]],
+    *,
+    context_id: str,
+    question_set_sha256: str,
+    total_rule_count: int,
+) -> dict[str, Any]:
+    requirement_issues = [
+        item for item in issues if item.get("kind") != "image"
+    ]
+    blocking_requirements = [
+        item for item in requirement_issues if item.get("blocking")
+    ]
+    blocking_conflicts = [
+        item for item in blocking_requirements if item.get("kind") == "conflict"
+    ]
+    blocking_images = [
+        item
+        for item in issues
+        if item.get("kind") == "image" and item.get("blocking")
+    ]
+    affected_rule_ids = sorted(
+        {
+            str(rule_id)
+            for item in requirement_issues
+            for rule_id in item.get("related_rule_ids") or []
+            if str(rule_id).strip()
+        }
+    )
+
+    if not blocking_requirements and not blocking_images:
+        mode = "complete"
+        reason = "没有待确认的阻塞问题，可以输出最终规则。"
+    elif blocking_conflicts or (
+        len(blocking_requirements) > CONFIRM_RECOMMENDATION_MAX_ISSUES
+    ):
+        mode = "revise"
+        reason = (
+            f"存在 {len(blocking_requirements)} 个阻塞问题，"
+            f"其中冲突 {len(blocking_conflicts)} 个；"
+            "建议修改需求文档后重新生成。"
+        )
+    elif blocking_requirements:
+        mode = "confirm"
+        reason = (
+            f"存在 {len(blocking_requirements)} 个局部阻塞问题，"
+            "未发现阻塞性冲突；建议确认后重新生成最终规则。"
+        )
+    else:
+        mode = "review_image"
+        reason = "剩余阻塞项仅涉及图片，请先完成图片评审。"
+
+    return {
+        "schema_version": 1,
+        "context_id": context_id,
+        "question_set_sha256": question_set_sha256,
+        "recommended_mode": mode,
+        "advisory": True,
+        "issue_count": len(issues),
+        "blocking_issue_count": (
+            len(blocking_requirements) + len(blocking_images)
+        ),
+        "blocking_requirement_issue_count": len(blocking_requirements),
+        "blocking_conflict_count": len(blocking_conflicts),
+        "affected_rule_ids": affected_rule_ids,
+        "total_rule_count": total_rule_count,
+        "reason": reason,
+    }
+
+
 def _write_question_bundle(
     workspace: Path,
     manifest: dict[str, Any],
     consistency: dict[str, Any],
+    confirmations: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     issues = _collect_question_issues(workspace, consistency)
+    if confirmations is None:
+        confirmations = _load_confirmations(workspace)
+
+    confirmation_answers: list[dict[str, Any]] = []
+    for item in confirmations.get("answers") or []:
+        if not isinstance(item, dict):
+            continue
+        answer = str(item.get("answer") or "").strip()
+        if not answer:
+            continue
+        confirmation_answers.append(
+            {
+                "id": str(
+                    item.get("question_id") or item.get("id") or ""
+                ),
+                "kind": str(item.get("kind") or ""),
+                "text": str(item.get("question") or item.get("text") or ""),
+                "answer": answer,
+                "confirmed_by": str(item.get("confirmed_by") or ""),
+                "confirmed_at": str(item.get("confirmed_at") or ""),
+                "fingerprint": str(item.get("fingerprint") or ""),
+                "related_rule_ids": [
+                    str(value)
+                    for value in item.get("related_rule_ids") or []
+                ],
+                "note": str(item.get("note") or ""),
+            }
+        )
+
+    confirmed_by_fingerprint = {
+        item["fingerprint"]: item
+        for item in confirmation_answers
+        if item["fingerprint"]
+    }
+    confirmed_by_text = {
+        _normalize_text(item["text"]): item
+        for item in confirmation_answers
+        if _normalize_text(item["text"])
+    }
+
+    open_issues: list[dict[str, Any]] = []
+    for item in issues:
+        confirmation = confirmed_by_fingerprint.get(
+            str(item.get("fingerprint") or "")
+        ) or confirmed_by_text.get(_normalize_text(item.get("text")))
+        if confirmation is None:
+            open_issues.append(item)
+
+    question_set_sha256 = _sha_json(open_issues)
+    try:
+        draft = _load_json(workspace / "rule-analysis.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        draft = {}
+    total_rule_count = len(draft.get("rules") or [])
+    context_id = str(manifest.get("context_id") or "")
+    recommendation = _build_review_recommendation(
+        open_issues,
+        context_id=context_id,
+        question_set_sha256=question_set_sha256,
+        total_rule_count=total_rule_count,
+    )
     payload = {
         "schema_version": 1,
-        "context_id": str(manifest.get("context_id") or ""),
+        "context_id": context_id,
         "requirement_id": str(manifest.get("requirement_id") or ""),
         "version_label": str(manifest.get("version_label") or ""),
         "content_sha256": str(manifest.get("content_sha256") or ""),
         "generated_at": _now(),
-        "question_set_sha256": _sha_json(issues),
-        "issues": issues,
+        "question_set_sha256": question_set_sha256,
+        "issues": open_issues,
+        "resolved": confirmation_answers,
+        "review_recommendation": recommendation,
     }
     _write_json(workspace / "questions.json", payload)
+    _write_json(workspace / "review-recommendation.json", recommendation)
+
+    mode_labels = {
+        "complete": "直接输出规则包",
+        "confirm": "确认后定稿",
+        "revise": "需求变更后重算",
+        "review_image": "先完成图片评审",
+    }
     lines = [
         "# 需求问题清单",
         "",
         f"- 需求版本\uff1a{payload['version_label'] or '未版本化'}",
-        f"- 问题数量\uff1a{len(issues)}",
-        f"- 阻塞问题\uff1a{sum(1 for item in issues if item['blocking'])}",
+        f"- 待处理问题\uff1a{len(open_issues)}",
+        f"- 阻塞问题\uff1a{sum(1 for item in open_issues if item['blocking'])}",
+        f"- 已确认问题\uff1a{len(confirmation_answers)}",
+        f"- 评审建议\uff1a{mode_labels.get(recommendation['recommended_mode'], recommendation['recommended_mode'])}",
+        f"- 建议说明\uff1a{recommendation['reason']}",
         "",
         "| 编号 | 类别 | 问题 | 影响/原因 | 关联规则 | 来源 | 阻塞 |",
         "|---|---|---|---|---|---|---|",
     ]
-    for item in issues:
+    for item in open_issues:
         lines.append(
             "| "
             + " | ".join(
@@ -4580,11 +5088,11 @@ def _write_question_bundle(
             )
             + " |"
         )
-    if not issues:
+    if not open_issues:
         lines.append("| - | - | 无待确认问题 | - | - | - | 否 |")
-    if issues:
+    if open_issues:
         lines.extend(["", "## 原文证据", ""])
-        for item in issues:
+        for item in open_issues:
             evidence = item.get("evidence") or []
             if not evidence:
                 continue
@@ -4594,7 +5102,33 @@ def _write_question_bundle(
                 section = str(entry.get("section") or "").replace("|", r"\|")
                 quote = str(entry.get("quote") or "").replace("|", r"\|")
                 lines.append(f"  - {rid}\uff08{section}\uff09\uff1a{quote}")
+    if confirmation_answers:
+        lines.extend(
+            [
+                "",
+                "## 已确认决定",
+                "",
+                "| 编号 | 问题 | 确认结果 | 确认人 | 确认时间 |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for item in confirmation_answers:
+            lines.append(
+                "| "
+                + " | ".join(
+                    str(value).replace("|", r"\|")
+                    for value in (
+                        item["id"] or "-",
+                        item["text"] or "-",
+                        item["answer"],
+                        item["confirmed_by"] or "-",
+                        item["confirmed_at"] or "-",
+                    )
+                )
+                + " |"
+            )
     _write_text(workspace / "questions.md", "\n".join(lines) + "\n")
+
     csv_buffer = io.StringIO(newline="")
     writer = csv.writer(csv_buffer)
     writer.writerow(
@@ -4609,9 +5143,13 @@ def _write_question_bundle(
             "evidence",
             "blocking",
             "fingerprint",
+            "answer",
+            "confirmed_by",
+            "confirmed_at",
+            "note",
         ]
     )
-    for item in issues:
+    for item in open_issues:
         evidence = "\uff1b".join(
             f"{entry.get('rule_id') or ''}:{entry.get('section') or ''}|{entry.get('quote') or ''}"
             for entry in item.get("evidence") or []
@@ -4628,6 +5166,10 @@ def _write_question_bundle(
                 evidence,
                 "true" if item.get("blocking") else "false",
                 item.get("fingerprint") or "",
+                "",
+                "",
+                "",
+                "",
             ]
         )
     _write_text(workspace / "questions.csv", csv_buffer.getvalue())
@@ -4644,7 +5186,8 @@ def _write_question_bundle(
                     if isinstance(item, dict)
                 }
                 current_issues = {
-                    str(item.get("fingerprint") or ""): item for item in issues
+                    str(item.get("fingerprint") or ""): item
+                    for item in open_issues
                 }
                 comparison = {
                     "schema_version": 1,
@@ -4669,6 +5212,254 @@ def _write_question_bundle(
     return payload
 
 
+def _read_confirmations_input(
+    path: Path,
+    questions: dict[str, Any],
+) -> dict[str, Any]:
+    if path.suffix.lower() == ".csv":
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            answers: list[dict[str, Any]] = []
+            for row in reader:
+                answer = str(row.get("answer") or "").strip()
+                if not answer:
+                    continue
+                answers.append(
+                    {
+                        "question_id": str(
+                            row.get("id") or row.get("question_id") or ""
+                        ).strip(),
+                        "fingerprint": str(row.get("fingerprint") or "").strip(),
+                        "answer": answer,
+                        "confirmed_by": str(
+                            row.get("confirmed_by") or ""
+                        ).strip(),
+                        "confirmed_at": str(
+                            row.get("confirmed_at") or ""
+                        ).strip(),
+                        "note": str(row.get("note") or "").strip(),
+                    }
+                )
+        return {
+            "schema_version": 1,
+            "context_id": str(questions.get("context_id") or ""),
+            "question_set_sha256": str(
+                questions.get("question_set_sha256") or ""
+            ),
+            "answers": answers,
+        }
+    return _load_json(path)
+
+
+def cmd_confirm(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        context = _load_json(workspace / "context.json")
+        questions = _load_json(workspace / "questions.json")
+        payload = _read_confirmations_input(
+            Path(args.input).expanduser(),
+            questions,
+        )
+        existing = _load_confirmations(workspace)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    errors: list[str] = []
+    if payload.get("schema_version") != 1:
+        errors.append("schema_version must be 1")
+    context_id = str(context.get("context_id") or "")
+    payload_context_id = str(payload.get("context_id") or "")
+    if payload_context_id and payload_context_id != context_id:
+        errors.append("confirmation context_id does not match workspace")
+    current_question_hash = str(questions.get("question_set_sha256") or "")
+    payload_question_hash = str(payload.get("question_set_sha256") or "")
+    if payload_question_hash and payload_question_hash != current_question_hash:
+        errors.append("confirmation question_set_sha256 is stale")
+
+    current_issues = [
+        item
+        for item in questions.get("issues") or []
+        if isinstance(item, dict)
+    ]
+    by_fingerprint = {
+        str(item.get("fingerprint") or ""): item
+        for item in current_issues
+        if item.get("fingerprint")
+    }
+    by_id = {
+        str(item.get("id") or ""): item
+        for item in current_issues
+        if item.get("id")
+    }
+    if not current_issues:
+        errors.append("no open questions are available to confirm")
+
+    default_reviewer = str(
+        getattr(args, "reviewer", "") or payload.get("confirmed_by") or ""
+    ).strip()
+    default_note = str(
+        getattr(args, "note", "") or payload.get("note") or ""
+    ).strip()
+    normalized_answers: list[dict[str, Any]] = []
+    seen_fingerprints: set[str] = set()
+    for index, item in enumerate(payload.get("answers") or []):
+        where = f"answers[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{where} must be an object")
+            continue
+        answer = _normalize_text(item.get("answer"))
+        if not answer:
+            errors.append(f"{where}.answer must not be empty")
+            continue
+        fingerprint = str(
+            item.get("fingerprint") or item.get("question_fingerprint") or ""
+        ).strip()
+        question_id = str(
+            item.get("question_id") or item.get("id") or ""
+        ).strip()
+        fingerprint_issue = by_fingerprint.get(fingerprint) if fingerprint else None
+        id_issue = by_id.get(question_id) if question_id else None
+        if fingerprint and fingerprint_issue is None:
+            errors.append(
+                f"{where}.fingerprint is not in the current question set"
+            )
+            continue
+        if question_id and id_issue is None:
+            errors.append(
+                f"{where}.question_id is not in the current question set"
+            )
+            continue
+        if (
+            fingerprint_issue is not None
+            and id_issue is not None
+            and fingerprint_issue.get("fingerprint") != id_issue.get("fingerprint")
+        ):
+            errors.append(
+                f"{where} fingerprint and question_id refer to different issues"
+            )
+            continue
+        issue = fingerprint_issue or id_issue
+        if issue is None:
+            errors.append(
+                f"{where} requires a question_id or fingerprint from the current question set"
+            )
+            continue
+        if issue.get("kind") == "image":
+            errors.append(
+                f"{where} refers to an image issue; use `review` instead"
+            )
+            continue
+        issue_fingerprint = str(issue.get("fingerprint") or "")
+        if issue_fingerprint in seen_fingerprints:
+            errors.append(
+                f"{where} duplicates confirmation for {issue_fingerprint}"
+            )
+            continue
+        seen_fingerprints.add(issue_fingerprint)
+        reviewer = str(
+            item.get("confirmed_by") or default_reviewer
+        ).strip()
+        if not reviewer:
+            errors.append(
+                f"{where}.confirmed_by is required (or pass --reviewer)"
+            )
+            continue
+        confirmed_at = str(
+            item.get("confirmed_at")
+            or payload.get("confirmed_at")
+            or _now()
+        ).strip()
+        normalized_answers.append(
+            {
+                "fingerprint": issue_fingerprint,
+                "question_id": str(issue.get("id") or ""),
+                "question": str(issue.get("text") or ""),
+                "kind": str(issue.get("kind") or ""),
+                "related_rule_ids": [
+                    str(value)
+                    for value in issue.get("related_rule_ids") or []
+                ],
+                "question_set_sha256": current_question_hash,
+                "answer": answer,
+                "confirmed_by": reviewer,
+                "confirmed_at": confirmed_at,
+                "note": str(item.get("note") or default_note).strip(),
+            }
+        )
+
+    if not normalized_answers and not errors:
+        errors.append("at least one non-empty answer is required")
+    if errors:
+        _print({"confirmed": False, "errors": errors})
+        return 2
+
+    merged_answers: dict[str, dict[str, Any]] = {}
+    for item in existing.get("answers") or []:
+        if not isinstance(item, dict):
+            continue
+        fingerprint = str(item.get("fingerprint") or "")
+        if fingerprint:
+            merged_answers[fingerprint] = item
+    for item in normalized_answers:
+        merged_answers[item["fingerprint"]] = item
+    answers_list = list(merged_answers.values())
+    confirmations = {
+        "schema_version": 1,
+        "context_id": context_id,
+        "updated_at": _now(),
+        "confirmed_by": normalized_answers[-1]["confirmed_by"],
+        "confirmed_at": normalized_answers[-1]["confirmed_at"],
+        "note": default_note,
+        "answers": answers_list,
+    }
+    _write_json(workspace / "confirmations.json", confirmations)
+
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("rule_analysis", "consistency", "validate", "finalize"),
+        remove_rule_analysis_evidence=True,
+    )
+    _remove_files(workspace, ("rule-analysis.input.json",))
+    _write_rule_analysis_prompt(workspace, context, confirmations)
+    _record_stage_artifacts(
+        manifest,
+        "rule_analysis",
+        workspace,
+        ("confirmations.json", "prompt/rule-analysis.md"),
+    )
+    manifest["confirmations"] = {
+        "count": len(answers_list),
+        "updated_at": confirmations["updated_at"],
+    }
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "confirmed": True,
+            "answers": len(normalized_answers),
+            "total_confirmations": len(answers_list),
+            "next_stage": _next_stage(manifest),
+            "next_action": {
+                "stage": "rule_analysis",
+                "kind": "rule_analysis",
+                "prompt": "prompt/rule-analysis.md",
+                "description": (
+                    "Regenerate the rule analysis from the requirement "
+                    "document plus confirmed decisions."
+                ),
+            },
+            "workspace": str(workspace),
+        }
+    )
+    return 0
+
+
 def cmd_finalize(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
@@ -4682,10 +5473,19 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         getattr(args, "note", "")
         or "确认问题后按现状归档\uff0c不修改需求文档。"
     ).strip()
-    _remove_files(workspace, ("rules.draft.json", "rules.draft.md"))
+    _remove_files(
+        workspace,
+        (
+            "rules.draft.json",
+            "rules.draft.md",
+            "rules.final.json",
+            "rules.final.md",
+        ),
+    )
     try:
         context = _load_json(workspace / "context.json")
         draft = _load_json(workspace / "rule-analysis.input.json")
+        confirmations = _load_confirmations(workspace)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         manifest["package_status"] = "incomplete"
         _set_stage(manifest, "validate", "failed")
@@ -4700,6 +5500,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     normalized, evidence, errors, warnings = _normalize_rule_analysis(
         merged_draft,
         merged_context,
+        confirmations,
     )
     errors.extend(image_errors)
     evidence_by_image: dict[str, list[str]] = {}
@@ -4757,6 +5558,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         workspace,
         manifest,
         consistency_scan,
+        confirmations,
     )
     if archive_requested and not archive_reviewer:
         errors.append("--reviewer is required when using --archive")
@@ -4779,6 +5581,11 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         _print({"finalized": False, "errors": errors})
         return 2
 
+    open_issues = list(question_bundle.get("issues") or [])
+    blocking_open_issues = [
+        item for item in open_issues if item.get("blocking")
+    ]
+    confirmation_count = len(confirmations.get("answers") or [])
     _write_json(workspace / "rules.draft.json", normalized)
     evidence["consistency"] = consistency_scan
     _write_json(workspace / "evidence.json", evidence)
@@ -4793,7 +5600,8 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "archived_by": archive_reviewer,
             "note": archive_note,
             "decision": "accepted_without_requirement_revision",
-            "open_issues": question_bundle.get("issues") or [],
+            "open_issues": open_issues,
+            "confirmations_applied": confirmation_count,
             "question_set_sha256": question_bundle.get(
                 "question_set_sha256"
             ),
@@ -4809,7 +5617,11 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     package_status = (
         "archived"
         if archive_requested
-        else ("incomplete" if image_incomplete else "complete")
+        else (
+            "incomplete"
+            if image_incomplete or blocking_open_issues
+            else "complete"
+        )
     )
     review_text = _render_review(
         normalized,
@@ -4829,6 +5641,14 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         workspace / "rules.draft.md",
         review_text,
     )
+    if package_status == "complete":
+        _write_json(workspace / "rules.final.json", normalized)
+        _write_text(workspace / "rules.final.md", review_text)
+    else:
+        _remove_files(
+            workspace,
+            ("rules.final.json", "rules.final.md"),
+        )
     _record_stage_artifacts(
         manifest,
         "validate",
@@ -4842,6 +5662,8 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         (
             "rules.draft.json",
             "rules.draft.md",
+            "rules.final.json",
+            "rules.final.md",
             "evidence.json",
             "context.merged.json",
             "image-evidence.json",
@@ -4849,6 +5671,8 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "questions.json",
             "questions.md",
             "questions.csv",
+            "review-recommendation.json",
+            "confirmations.json",
             "version-comparison.json",
             "archive.json",
         ),
@@ -4859,8 +5683,15 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "archived_by": archive_reviewer,
             "note": archive_note,
             "decision": archive_record["decision"],
-            "open_issue_count": len(archive_record["open_issues"]),
+            "open_issue_count": len(open_issues),
+            "confirmations_applied": confirmation_count,
         }
+    manifest["review_recommendation"] = (
+        question_bundle.get("review_recommendation") or {}
+    )
+    manifest["confirmations"] = {
+        "applied": confirmation_count,
+    }
     manifest["package_status"] = package_status
     _set_stage(manifest, "finalize", "complete")
     _save_manifest(manifest_path, manifest)
@@ -4869,7 +5700,14 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "finalized": True,
             "package_status": package_status,
             "archived": bool(archive_record),
-            "open_issues": len(question_bundle.get("issues") or []),
+            "open_issues": len(open_issues),
+            "blocking_open_issues": len(blocking_open_issues),
+            "resolved_issues": len(question_bundle.get("resolved") or []),
+            "confirmations": confirmation_count,
+            "final_rules": package_status == "complete",
+            "recommended_mode": (
+                question_bundle.get("review_recommendation") or {}
+            ).get("recommended_mode"),
             "workspace": str(workspace),
         }
     )
@@ -4884,14 +5722,14 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{install,start,status,submit,review,finish}",
+        metavar="{install,start,status,submit,review,confirm,finish}",
     )
 
     install = commands.add_parser("install", help="install the portable Skill")
     install.add_argument(
         "--target",
         required=True,
-        help="target skills root; creates requirement-to-rules-v2 below it",
+        help="target skills root; creates requirement-refiner below it",
     )
     install.add_argument(
         "--agent",
@@ -5095,6 +5933,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="auto reviews images; manual requires decisions",
     )
     review.set_defaults(handler=cmd_review_images)
+
+    confirm = commands.add_parser(
+        "confirm",
+        help="ingest confirmed answers and prepare rule regeneration",
+    )
+    confirm.add_argument("--workspace", required=True, help="analysis workspace")
+    confirm.add_argument(
+        "--input",
+        required=True,
+        help="confirmation JSON or filled questions.csv",
+    )
+    confirm.add_argument(
+        "--reviewer",
+        help="confirmer name; may be omitted when the input provides confirmed_by",
+    )
+    confirm.add_argument(
+        "--note",
+        help="optional decision note applied to confirmation records",
+    )
+    confirm.set_defaults(handler=cmd_confirm)
 
     finalize = commands.add_parser("finalize")
     finalize.add_argument("--workspace", required=True, help="analysis workspace")

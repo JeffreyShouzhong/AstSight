@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import csv
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -258,7 +260,7 @@ def test_installed_skill_can_initialize_analysis_workspace(tmp_path: Path) -> No
     result = run_cli("install", "--target", str(install_root))
     assert result.returncode == 0, result.stderr
 
-    installed = install_root / "需求拆解分析"
+    installed = install_root / "requirement-refiner"
     installed_cli = installed / "scripts" / "rules_skill.py"
     assert (installed / "SKILL.md").is_file()
     assert installed_cli.is_file()
@@ -300,7 +302,7 @@ def test_status_and_resume_recognize_existing_workspace(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
 
-    installed_cli = install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+    installed_cli = install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     init = subprocess.run(
         [
             sys.executable,
@@ -394,7 +396,7 @@ def test_markdown_url_produces_rule_analysis_review_package(tmp_path: Path) -> N
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+            install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
         )
 
         init = subprocess.run(
@@ -563,7 +565,7 @@ def test_complete_rule_analysis_contract_creates_bilingual_evidence_and_conflict
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -862,7 +864,7 @@ def test_html_images_are_snapshotted_and_observed_by_host_model(
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+            install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -998,7 +1000,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+            install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -1218,7 +1220,7 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1415,7 +1417,7 @@ def test_agent_adapters_share_one_implementation_and_legacy_is_deprecated(
     implementations = [
         (
             root
-            / "需求拆解分析"
+            / "requirement-refiner"
             / "scripts"
             / "rules_skill.py"
         ).read_bytes()
@@ -1431,12 +1433,12 @@ def test_agent_adapters_share_one_implementation_and_legacy_is_deprecated(
         manifest = json.loads(
             (
                 root
-                / "需求拆解分析"
+                / "requirement-refiner"
                 / ".install-manifest.json"
             ).read_text(encoding="utf-8")
         )
         assert manifest["agent"] == agent
-        assert manifest["name"] == "需求拆解分析"
+        assert manifest["name"] == "requirement-refiner"
 
     legacy = (
         Path(__file__).resolve().parents[3]
@@ -1446,7 +1448,7 @@ def test_agent_adapters_share_one_implementation_and_legacy_is_deprecated(
         / "SKILL.md"
     ).read_text(encoding="utf-8")
     assert "已弃用" in legacy
-    assert "需求拆解分析" in legacy
+    assert "requirement-refiner" in legacy
     assert "disable-model-invocation: true" in legacy
 
 
@@ -1460,7 +1462,7 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1614,7 +1616,7 @@ def test_consistency_input_excludes_original_relation_evidence(tmp_path: Path) -
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1744,7 +1746,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -1976,7 +1978,7 @@ def test_merge_rule_analysis_chunks_rejects_missing_planned_chunk(tmp_path: Path
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2098,7 +2100,7 @@ def test_plan_rule_analysis_chunks_splits_oversized_section_without_truncation(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2181,7 +2183,7 @@ def test_review_markdown_shows_consistency_and_unresolved_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2502,7 +2504,7 @@ def test_collect_is_cached_and_force_invalidates_downstream(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2616,7 +2618,7 @@ def test_local_directory_with_single_document_collects_relative_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2689,7 +2691,7 @@ def test_html_collection_preserves_tables_code_and_responsive_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2752,7 +2754,7 @@ def test_rule_tokens_outside_quote_are_hard_errors(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -2869,7 +2871,7 @@ def test_remote_html_cannot_exfiltrate_local_file_images(tmp_path: Path) -> None
         install = run_cli("install", "--target", str(install_root))
         assert install.returncode == 0, install.stderr
         installed_cli = (
-            install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+            install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
         )
         init = subprocess.run(
             [
@@ -2931,7 +2933,7 @@ def test_final_consistency_requires_initial_scan(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3043,7 +3045,7 @@ def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3146,7 +3148,7 @@ def test_image_review_preserves_initial_consistency_scan(tmp_path: Path) -> None
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3361,7 +3363,7 @@ def test_review_policy_auto_ignores_only_confident_non_rule_images(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     init = subprocess.run(
         [
@@ -3511,7 +3513,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     started = subprocess.run(
         [
@@ -3716,7 +3718,7 @@ def test_submit_combined_analysis_ingests_images_before_rule_analysis(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     started = subprocess.run(
         [
@@ -3883,7 +3885,7 @@ def test_start_versions_requirement_directory_and_status_lookup(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
 
     def start() -> subprocess.CompletedProcess[str]:
@@ -3995,7 +3997,7 @@ def test_question_bundle_and_archive_without_requirement_revision(
     install = run_cli("install", "--target", str(install_root))
     assert install.returncode == 0, install.stderr
     installed_cli = (
-        install_root / "需求拆解分析" / "scripts" / "rules_skill.py"
+        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
     )
     started = subprocess.run(
         [
@@ -4184,5 +4186,336 @@ def test_version_comparison_reports_resolved_new_and_persisting_issues(
     assert new_fingerprint in {
         item["fingerprint"] for item in comparison["new"]
     }
+
+
+def _start_order_workspace(
+    tmp_path: Path,
+    *,
+    question_count: int = 1,
+) -> tuple[Path, Path, dict, dict, Path]:
+    project = tmp_path / "project"
+    project.mkdir()
+    requirements = project / "requirements.md"
+    requirements.write_text(
+        "# 订单\n\n## 金额\n\n订单金额必须大于 10。\n",
+        encoding="utf-8",
+    )
+    started = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = Path(json.loads(started.stdout)["workspace"])
+    context = json.loads(
+        (workspace / "context.json").read_text(encoding="utf-8")
+    )
+    document = context["documents"][0]
+    section = next(
+        item for item in document["sections"] if item["text"].strip()
+    )
+    questions = [
+        {
+            "id": f"Q-{index:02d}",
+            "text": f"金额口径问题 {index}？",
+            "reason": "需求未说明金额口径。",
+            "impact": "影响边界规则。",
+            "source": f"{document['doc']}#{section['path']}",
+            "related_rule_ids": [],
+        }
+        for index in range(1, question_count + 1)
+    ]
+    draft = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "一条订单金额规则。",
+        "rules": [
+            {
+                "rule_id": "BR-01",
+                "text": "订单金额必须大于 10。",
+                "source": {
+                    "doc": document["doc"],
+                    "section": section["path"],
+                    "quote": "订单金额必须大于 10。",
+                    "kind": "explicit",
+                },
+            }
+        ],
+        "questions": questions,
+        "gaps": [],
+        "conflicts": [],
+    }
+    draft_path = tmp_path / "rule-analysis.json"
+    draft_path.write_text(
+        json.dumps(draft, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(draft_path),
+        cwd=project,
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    finish_consistency(CLI, workspace, tmp_path)
+    return project, workspace, context, document, requirements
+
+
+def test_many_questions_recommend_requirement_revision(
+    tmp_path: Path,
+) -> None:
+    project, workspace, _, _, _ = _start_order_workspace(
+        tmp_path,
+        question_count=4,
+    )
+    finalized = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finalized.returncode == 0, finalized.stderr
+    payload = json.loads(finalized.stdout)
+    recommendation = json.loads(
+        (workspace / "review-recommendation.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["package_status"] == "incomplete"
+    assert payload["final_rules"] is False
+    assert payload["recommended_mode"] == "revise"
+    assert recommendation["recommended_mode"] == "revise"
+    assert recommendation["blocking_requirement_issue_count"] == 4
+    assert (workspace / "rules.draft.json").is_file()
+    assert not (workspace / "rules.final.json").exists()
+    assert "需求变更后重算" in (
+        workspace / "questions.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_confirm_small_issue_regenerates_final_rules(
+    tmp_path: Path,
+) -> None:
+    project, workspace, context, document, _ = _start_order_workspace(
+        tmp_path,
+        question_count=1,
+    )
+    recommendations = json.loads(
+        (workspace / "review-recommendation.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert recommendations["recommended_mode"] == "confirm"
+    questions = json.loads(
+        (workspace / "questions.json").read_text(encoding="utf-8")
+    )
+    issue = questions["issues"][0]
+    confirmations = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "question_set_sha256": questions["question_set_sha256"],
+        "confirmed_by": "产品经理",
+        "answers": [
+            {
+                "question_id": issue["id"],
+                "fingerprint": issue["fingerprint"],
+                "answer": "金额包含运费。",
+                "note": "本次确认不修改需求文档。",
+            }
+        ],
+    }
+    confirmations_path = tmp_path / "confirmations.json"
+    confirmations_path.write_text(
+        json.dumps(confirmations, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    confirmed = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(confirmations_path),
+        cwd=project,
+    )
+    assert confirmed.returncode == 0, confirmed.stderr
+    confirmed_payload = json.loads(confirmed.stdout)
+    assert confirmed_payload["confirmed"] is True
+    assert confirmed_payload["next_stage"] == "rule_analysis"
+    prompt = (workspace / "prompt" / "rule-analysis.md").read_text(
+        encoding="utf-8"
+    )
+    assert "已确认决策" in prompt
+    assert issue["fingerprint"] in prompt
+
+    section = next(
+        item for item in document["sections"] if item["text"].strip()
+    )
+    regenerated = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "根据已确认决定重新生成规则。",
+        "rules": [
+            {
+                "rule_id": "BR-01",
+                "text": "订单金额必须大于 10。",
+                "source": {
+                    "doc": document["doc"],
+                    "section": section["path"],
+                    "quote": "订单金额必须大于 10。",
+                    "kind": "explicit",
+                },
+            },
+            {
+                "rule_id": "BR-02",
+                "text": "订单金额必须大于 10 且包含运费。",
+                "type": "calculation",
+                "source": {
+                    "kind": "confirmed",
+                    "doc": "confirmations.json",
+                    "section": issue["id"],
+                    "question_id": issue["id"],
+                    "fingerprint": issue["fingerprint"],
+                    "quote": "金额包含运费。",
+                    "based_on": {
+                        "doc": document["doc"],
+                        "section": section["path"],
+                        "quote": "订单金额必须大于 10。",
+                    },
+                },
+                "authority": "A",
+            },
+        ],
+        "questions": [],
+        "gaps": [],
+        "conflicts": [],
+    }
+    regenerated_path = tmp_path / "regenerated-rule-analysis.json"
+    regenerated_path.write_text(
+        json.dumps(regenerated, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(regenerated_path),
+        cwd=project,
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    finish_consistency(CLI, workspace, tmp_path)
+    finalized = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finalized.returncode == 0, finalized.stderr
+    final_payload = json.loads(finalized.stdout)
+    assert final_payload["package_status"] == "complete"
+    assert final_payload["final_rules"] is True
+    assert final_payload["open_issues"] == 0
+    assert final_payload["resolved_issues"] == 1
+
+    final_rules = json.loads(
+        (workspace / "rules.final.json").read_text(encoding="utf-8")
+    )
+    confirmed_rule = next(
+        rule for rule in final_rules["rules"] if rule["rule_id"] == "BR-02"
+    )
+    assert confirmed_rule["source"]["kind"] == "confirmed"
+    assert confirmed_rule["source"]["question_id"] == issue["id"]
+    assert confirmed_rule["source"]["fingerprint"] == issue["fingerprint"]
+    assert confirmed_rule["source"]["confirmed_by"] == "产品经理"
+    assert confirmed_rule["source"]["based_on"]["quote"] == "订单金额必须大于 10。"
+    final_review = (workspace / "rules.final.md").read_text(encoding="utf-8")
+    assert "已确认决定" in final_review
+    assert "确认答案证据" in final_review
+
+    questions = json.loads(
+        (workspace / "questions.json").read_text(encoding="utf-8")
+    )
+    assert questions["issues"] == []
+    assert len(questions["resolved"]) == 1
+    manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["package_status"] == "complete"
+    assert manifest["confirmations"]["applied"] == 1
+
+
+def test_confirm_accepts_filled_questions_csv_and_rejects_stale_input(
+    tmp_path: Path,
+) -> None:
+    project, workspace, context, _, _ = _start_order_workspace(
+        tmp_path,
+        question_count=1,
+    )
+    questions_path = workspace / "questions.csv"
+    with questions_path.open(
+        "r",
+        encoding="utf-8",
+        newline="",
+    ) as handle:
+        rows = list(csv.DictReader(handle))
+        fieldnames = list(rows[0].keys())
+    assert rows[0]["answer"] == ""
+    rows[0]["answer"] = "金额包含运费。"
+    rows[0]["confirmed_by"] = "产品经理"
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    questions_path.write_text(output.getvalue(), encoding="utf-8")
+
+    confirmed = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(questions_path),
+        cwd=project,
+    )
+    assert confirmed.returncode == 0, confirmed.stderr
+    recorded = json.loads(
+        (workspace / "confirmations.json").read_text(encoding="utf-8")
+    )
+    assert recorded["answers"][0]["answer"] == "金额包含运费。"
+    assert recorded["answers"][0]["confirmed_by"] == "产品经理"
+
+    stale = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "question_set_sha256": "stale-question-set",
+        "answers": [
+            {
+                "question_id": rows[0]["id"],
+                "fingerprint": rows[0]["fingerprint"],
+                "answer": "金额不包含运费。",
+                "confirmed_by": "产品经理",
+            }
+        ],
+    }
+    stale_path = tmp_path / "stale-confirmations.json"
+    stale_path.write_text(
+        json.dumps(stale, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    rejected = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(stale_path),
+        cwd=project,
+    )
+    assert rejected.returncode == 2
+    assert "question_set_sha256 is stale" in (
+        rejected.stdout + rejected.stderr
+    )
 
 
