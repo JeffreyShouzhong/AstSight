@@ -95,7 +95,7 @@ $requirement-refiner 这个需求的问题已确认，不修改需求文档，�
 | 文件 | 用途 |
 |---|---|
 | `questions.md` | 产品经理阅读问题、证据和评审建议 |
-| `questions.csv` | 线下填写确认结果 |
+| `questions.xlsx` | 线下填写确认结果（回答、确认人、确认时间、备注） |
 | `review-recommendation.json` | 机器可读的处理建议 |
 | `confirmations.json` | 确认答案、确认人和时间的正式记录 |
 | `version-comparison.json` | 对比本版与上一版的问题变化 |

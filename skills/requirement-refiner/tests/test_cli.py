@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import csv
 import importlib.util
-import io
 import json
 import subprocess
 import sys
 import threading
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -39,61 +38,58 @@ def finish_consistency(
     workspace: Path,
     tmp_path: Path,
 ) -> None:
-    def run_scan(*, final: bool) -> None:
-        prepare_args = [
+    prepare = subprocess.run(
+        [
             sys.executable,
             str(installed_cli),
             "prepare-consistency",
             "--workspace",
             str(workspace),
-        ]
-        if final:
-            prepare_args.append("--final")
-        prepare = subprocess.run(
-            prepare_args,
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-            check=False,
-        )
-        assert prepare.returncode == 0, prepare.stderr
-        source_name = "consistency.final.input.json" if final else "consistency.input.json"
-        source = json.loads((workspace / source_name).read_text(encoding="utf-8"))
-        assert all("source" not in rule for rule in source["rules"])
-        serialized_input = json.dumps(source, ensure_ascii=False)
-        assert "quote" not in serialized_input
-        assert "http://" not in serialized_input
-        assert "https://" not in serialized_input
-        scan = {
-            "schema_version": 1,
-            "context_id": source["context_id"],
-            "summary": "固定夹具扫描。",
-            "groups": [
-                {
-                    "key": rule["rule_id"],
-                    "dimension": "entity",
-                    "rule_ids": [rule["rule_id"]],
-                    "relations_checked": [
-                        "mutual_exclusion",
-                        "redundancy",
-                        "gap",
-                        "mismatch",
-                    ],
-                    "conclusion": "clean",
-                    "note": "固定夹具单规则组。",
-                }
-                for rule in source["rules"]
-            ],
-            "conflicts": [],
-            "questions": [],
-        }
-        suffix = "final" if final else "initial"
-        scan_path = tmp_path / f"{workspace.name}-consistency-{suffix}.json"
-        scan_path.write_text(
-            json.dumps(scan, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        ingest_args = [
+        ],
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert prepare.returncode == 0, prepare.stderr
+    source = json.loads(
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
+    )
+    assert all("source" not in rule for rule in source["rules"])
+    serialized_input = json.dumps(source, ensure_ascii=False)
+    assert "quote" not in serialized_input
+    assert "http://" not in serialized_input
+    assert "https://" not in serialized_input
+    scan = {
+        "schema_version": 1,
+        "context_id": source["context_id"],
+        "summary": "固定夹具扫描。",
+        "groups": [
+            {
+                "key": rule["rule_id"],
+                "dimension": "entity",
+                "rule_ids": [rule["rule_id"]],
+                "relations_checked": [
+                    "mutual_exclusion",
+                    "redundancy",
+                    "gap",
+                    "mismatch",
+                ],
+                "conclusion": "clean",
+                "note": "固定夹具单规则组。",
+            }
+            for rule in source["rules"]
+        ],
+        "conflicts": [],
+        "questions": [],
+    }
+    scan_path = tmp_path / f"{workspace.name}-consistency.json"
+    scan_path.write_text(
+        json.dumps(scan, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    ingest = subprocess.run(
+        [
             sys.executable,
             str(installed_cli),
             "submit",
@@ -103,20 +99,13 @@ def finish_consistency(
             str(scan_path),
             "--kind",
             "consistency",
-        ]
-        if final:
-            ingest_args.append("--final")
-        ingest = subprocess.run(
-            ingest_args,
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-            check=False,
-        )
-        assert ingest.returncode == 0, ingest.stderr
-
-    run_scan(final=False)
-    run_scan(final=True)
+        ],
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
+    assert ingest.returncode == 0, ingest.stderr
 
 
 def test_duplicate_explicit_rule_ids_are_rejected() -> None:
@@ -172,6 +161,63 @@ def test_duplicate_explicit_rule_ids_are_rejected() -> None:
     )
 
     assert "rules[1].rule_id is duplicated: BR-01" in errors
+
+
+def test_xlsx_reader_supports_shared_strings(tmp_path: Path) -> None:
+    module = load_cli_module()
+    workbook_path = tmp_path / "shared-strings.xlsx"
+    with zipfile.ZipFile(workbook_path, "w") as archive:
+        archive.writestr(
+            "xl/workbook.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Questions" sheetId="1" r:id="rId1"/></sheets>'
+                "</workbook>"
+            ),
+        )
+        archive.writestr(
+            "xl/_rels/workbook.xml.rels",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                'Target="worksheets/sheet1.xml"/>'
+                "</Relationships>"
+            ),
+        )
+        archive.writestr(
+            "xl/sharedStrings.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<si><t>id</t></si><si><t>answer</t></si>"
+                "<si><t>Q-01</t></si><si><t>金额包含运费。</t></si>"
+                "</sst>"
+            ),
+        )
+        archive.writestr(
+            "xl/worksheets/sheet1.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<sheetData><row r="1">'
+                '<c r="A1" t="s"><v>0</v></c>'
+                '<c r="B1" t="s"><v>1</v></c>'
+                '</row><row r="2">'
+                '<c r="A2" t="s"><v>2</v></c>'
+                '<c r="B2" t="s"><v>3</v></c>'
+                "</row></sheetData></worksheet>"
+            ),
+        )
+
+    rows = module._read_xlsx_rows(workbook_path)
+    assert rows == [
+        ["id", "answer"],
+        ["Q-01", "金额包含运费。"],
+    ]
 
 
 def test_consistency_validation_enforces_group_coverage_and_output_contract() -> None:
@@ -1170,8 +1216,8 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         image_evidence = json.loads(
             (workspace / "image-evidence.json").read_text(encoding="utf-8")
         )
-        final_consistency_input = json.loads(
-            (workspace / "consistency.final.input.json").read_text(encoding="utf-8")
+        consistency_input = json.loads(
+            (workspace / "consistency.input.json").read_text(encoding="utf-8")
         )
         assert len(main_draft["rules"]) == 1
         merged = main_draft["rules"][0]
@@ -1185,7 +1231,14 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         assert image_evidence["images"][0]["derived_rule_ids"] == [
             merged["rule_id"]
         ]
-        assert final_consistency_input["changed_rule_ids"] == [merged["rule_id"]]
+        assert [rule["rule_id"] for rule in consistency_input["rules"]] == [
+            merged["rule_id"]
+        ]
+        assert (
+            consistency_input["rules"][0]["source_section"]
+            == "图片 IMG-001（视觉转写）"
+        )
+        assert not (workspace / "consistency.final.input.json").exists()
         assert document["doc"] == url
     finally:
         server.shutdown()
@@ -1560,10 +1613,10 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
     assert (workspace / "rules.draft.json").is_file()
     assert (workspace / "rules.draft.md").is_file()
 
-    initial_input_path = workspace / "consistency.input.json"
-    initial_input_text = initial_input_path.read_text(encoding="utf-8")
-    initial_input_path.unlink()
-    missing_initial = subprocess.run(
+    consistency_input_path = workspace / "consistency.input.json"
+    consistency_input_text = consistency_input_path.read_text(encoding="utf-8")
+    consistency_input_path.unlink()
+    missing_scan = subprocess.run(
         [
             sys.executable,
             str(installed_cli),
@@ -1577,13 +1630,13 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
         capture_output=True,
         check=False,
     )
-    assert missing_initial.returncode == 2
-    missing_initial_output = missing_initial.stderr + missing_initial.stdout
-    assert "initial consistency scan is required" in missing_initial_output
-    assert "Traceback" not in missing_initial_output
-    initial_input_path.write_text(initial_input_text, encoding="utf-8")
+    assert missing_scan.returncode == 2
+    missing_scan_output = missing_scan.stderr + missing_scan.stdout
+    assert "consistency scan is required before finalize" in missing_scan_output
+    assert "Traceback" not in missing_scan_output
+    consistency_input_path.write_text(consistency_input_text, encoding="utf-8")
 
-    (workspace / "consistency.final.scan.json").unlink()
+    (workspace / "consistency.scan.json").unlink()
     failed_finalize = subprocess.run(
         [
             sys.executable,
@@ -1857,7 +1910,7 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         assert result.returncode == 0, result.stderr
 
     ingest_observations("流程图显示待支付订单可以取消。", "observations-1.json")
-    assert (workspace / "consistency.input.json").is_file()
+    assert not (workspace / "consistency.input.json").exists()
     review = {
         "schema_version": 1,
         "context_id": context["context_id"],
@@ -1893,56 +1946,10 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
         check=False,
     )
     assert reviewed.returncode == 0, reviewed.stderr
+    assert (workspace / "consistency.input.json").is_file()
 
     ingest_observations("流程图内容已重新解读。", "observations-2.json")
-    initial_prepare = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "prepare-consistency",
-            "--workspace",
-            str(workspace),
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    assert initial_prepare.returncode == 0, initial_prepare.stderr
-    initial_source = json.loads(
-        (workspace / "consistency.input.json").read_text(encoding="utf-8")
-    )
-    initial_scan = {
-        "schema_version": 1,
-        "context_id": initial_source["context_id"],
-        "summary": "无规则可比较。",
-        "groups": [],
-        "conflicts": [],
-        "questions": [],
-    }
-    initial_scan_path = tmp_path / "initial-scan.json"
-    initial_scan_path.write_text(
-        json.dumps(initial_scan, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    initial_ingest = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "ingest-consistency",
-            "--workspace",
-            str(workspace),
-            "--input",
-            str(initial_scan_path),
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    assert initial_ingest.returncode == 0, initial_ingest.stderr
+    assert not (workspace / "consistency.input.json").exists()
     prepare = subprocess.run(
         [
             sys.executable,
@@ -1950,7 +1957,6 @@ def test_image_review_becomes_stale_when_observations_change(tmp_path: Path) -> 
             "prepare-consistency",
             "--workspace",
             str(workspace),
-            "--final",
         ],
         cwd=tmp_path,
         text=True,
@@ -2326,87 +2332,8 @@ def test_review_markdown_shows_consistency_and_unresolved_images(
         check=False,
     )
     assert ingest_rule_analysis.returncode == 0, ingest_rule_analysis.stderr
-    initial_prepare = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "prepare-consistency",
-            "--workspace",
-            str(workspace),
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    assert initial_prepare.returncode == 0, initial_prepare.stderr
-    initial_source = json.loads(
-        (workspace / "consistency.input.json").read_text(encoding="utf-8")
-    )
-    initial_rule_id = initial_source["rules"][0]["rule_id"]
-    initial_scan = {
-        "schema_version": 1,
-        "context_id": initial_source["context_id"],
-        "summary": "初始扫描无冲突。",
-        "groups": [
-            {
-                "key": "order.status",
-                "dimension": "field",
-                "rule_ids": [initial_rule_id],
-                "relations_checked": [
-                    "mutual_exclusion",
-                    "redundancy",
-                    "gap",
-                    "mismatch",
-                ],
-                "conclusion": "clean",
-                "note": "初始规则单独成立。",
-            }
-        ],
-        "conflicts": [],
-        "questions": [],
-    }
-    initial_scan_path = tmp_path / "review-initial.json"
-    initial_scan_path.write_text(
-        json.dumps(initial_scan, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    initial_ingest = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "ingest-consistency",
-            "--workspace",
-            str(workspace),
-            "--input",
-            str(initial_scan_path),
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    assert initial_ingest.returncode == 0, initial_ingest.stderr
-    prepare = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "prepare-consistency",
-            "--workspace",
-            str(workspace),
-            "--final",
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    assert prepare.returncode == 0, prepare.stderr
     source = json.loads(
-        (workspace / "consistency.final.input.json").read_text(encoding="utf-8")
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
     )
     rule_id = source["rules"][0]["rule_id"]
     scan = {
@@ -2458,7 +2385,6 @@ def test_review_markdown_shows_consistency_and_unresolved_images(
             str(workspace),
             "--input",
             str(scan_path),
-            "--final",
         ],
         cwd=tmp_path,
         text=True,
@@ -2920,8 +2846,9 @@ def test_remote_html_cannot_exfiltrate_local_file_images(tmp_path: Path) -> None
         thread.join(timeout=2)
 
 
-def test_final_consistency_requires_initial_scan(tmp_path: Path) -> None:
-    install_root = tmp_path / "agent-skills"
+def test_single_consistency_scan_is_prepared_automatically(
+    tmp_path: Path,
+) -> None:
     project = tmp_path / "project"
     requirements = project / "requirements.md"
     requirements.parent.mkdir(parents=True)
@@ -2929,47 +2856,20 @@ def test_final_consistency_requires_initial_scan(tmp_path: Path) -> None:
         "# 需求\n\n订单状态只能是 `paid`。\n",
         encoding="utf-8",
     )
-
-    install = run_cli("install", "--target", str(install_root))
-    assert install.returncode == 0, install.stderr
-    installed_cli = (
-        install_root / "requirement-refiner" / "scripts" / "rules_skill.py"
+    started = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirements),
+        "--analysis-id",
+        "single-scan-01",
+        cwd=project,
     )
-    init = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "init",
-            "--project",
-            str(project),
-            "--input",
-            str(requirements),
-            "--analysis-id",
-            "consistency-required-01",
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
+    assert started.returncode == 0, started.stderr
+    workspace = (
+        project / ".requirement-rules" / "runs" / "single-scan-01"
     )
-    assert init.returncode == 0, init.stderr
-    workspace = project / ".requirement-rules" / "runs" / "consistency-required-01"
-    collect = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "collect",
-            "--workspace",
-            str(workspace),
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    assert collect.returncode == 0, collect.stderr
     context = json.loads((workspace / "context.json").read_text(encoding="utf-8"))
     document = context["documents"][0]
     draft = {
@@ -2993,43 +2893,87 @@ def test_final_consistency_requires_initial_scan(tmp_path: Path) -> None:
     }
     draft_path = tmp_path / "rule_analysis.json"
     draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
-    ingest = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "ingest-rules",
-            "--workspace",
-            str(workspace),
-            "--input",
-            str(draft_path),
-        ],
+    ingest = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(draft_path),
         cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
     )
     assert ingest.returncode == 0, ingest.stderr
+    assert (workspace / "consistency.input.json").is_file()
+    assert not (workspace / "consistency.final.input.json").exists()
+    consistency_prompt = (
+        workspace / "prompt" / "consistency.md"
+    ).read_text(encoding="utf-8")
+    assert len(consistency_prompt.encode("utf-8")) < 20_000
+    assert "核心契约" in consistency_prompt
+    assert "consistency-scan.md" in consistency_prompt
 
-    prepare = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "prepare-consistency",
-            "--workspace",
-            str(workspace),
-            "--final",
+    source = json.loads(
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
+    )
+    rule_id = source["rules"][0]["rule_id"]
+    scan = {
+        "schema_version": 1,
+        "context_id": source["context_id"],
+        "summary": "单次扫描无冲突。",
+        "groups": [
+            {
+                "key": "order.status",
+                "dimension": "field",
+                "rule_ids": [rule_id],
+                "relations_checked": [
+                    "mutual_exclusion",
+                    "redundancy",
+                    "gap",
+                    "mismatch",
+                ],
+                "conclusion": "clean",
+                "note": "单条规则。",
+            }
         ],
-        cwd=tmp_path,
-        text=True,
+        "conflicts": [],
+        "questions": [],
+    }
+    scan_path = tmp_path / "single-scan.json"
+    scan_path.write_text(
+        json.dumps(scan, ensure_ascii=False),
         encoding="utf-8",
-        capture_output=True,
-        check=False,
     )
-    assert prepare.returncode == 2
-    assert "initial consistency scan is required" in (
-        prepare.stderr + prepare.stdout
+    submitted = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(scan_path),
+        "--kind",
+        "consistency",
+        cwd=project,
     )
+    assert submitted.returncode == 0, submitted.stderr
+    assert not (workspace / "consistency.final.input.json").exists()
+    assert not (workspace / "consistency.final.scan.json").exists()
+    status = run_cli(
+        "status",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)["next_stage"] == "validate"
+    finished = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finished.returncode == 0, finished.stderr
+    manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["package_status"] == "complete"
 
 
 def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
@@ -3134,7 +3078,9 @@ def test_constraint_value_cardinality_is_validated(tmp_path: Path) -> None:
     assert "between requires exactly 2 values" in combined
 
 
-def test_image_review_preserves_initial_consistency_scan(tmp_path: Path) -> None:
+def test_image_review_rebuilds_single_consistency_input(
+    tmp_path: Path,
+) -> None:
     install_root = tmp_path / "agent-skills"
     project = tmp_path / "project"
     requirements = project / "requirements.md"
@@ -3258,21 +3204,7 @@ def test_image_review_preserves_initial_consistency_scan(tmp_path: Path) -> None
         check=False,
     )
     assert ingest_rule_analysis.returncode == 0, ingest_rule_analysis.stderr
-    initial_prepare = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "prepare-consistency",
-            "--workspace",
-            str(workspace),
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    assert initial_prepare.returncode == 0, initial_prepare.stderr
+    assert (workspace / "consistency.input.json").is_file()
     initial_scan = {
         "schema_version": 1,
         "context_id": context["context_id"],
@@ -3286,23 +3218,18 @@ def test_image_review_preserves_initial_consistency_scan(tmp_path: Path) -> None
         json.dumps(initial_scan, ensure_ascii=False),
         encoding="utf-8",
     )
-    initial_ingest = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "ingest-consistency",
-            "--workspace",
-            str(workspace),
-            "--input",
-            str(initial_scan_path),
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
+    initial_ingest = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(initial_scan_path),
+        "--kind",
+        "consistency",
+        cwd=project,
     )
     assert initial_ingest.returncode == 0, initial_ingest.stderr
+    assert (workspace / "consistency.scan.json").is_file()
 
     review = {
         "schema_version": 1,
@@ -3337,8 +3264,8 @@ def test_image_review_preserves_initial_consistency_scan(tmp_path: Path) -> None
     )
     assert reviewed.returncode == 0, reviewed.stderr
     assert (workspace / "consistency.input.json").is_file()
-    assert (workspace / "consistency.scan.json").is_file()
-    assert (workspace / "consistency.final.input.json").is_file()
+    assert not (workspace / "consistency.scan.json").exists()
+    assert not (workspace / "consistency.final.input.json").exists()
     saved_review = json.loads(
         (workspace / "image-review.json").read_text(encoding="utf-8")
     )
@@ -3500,6 +3427,46 @@ def test_review_policy_auto_ignores_only_confident_non_rule_images(
     assert decisions[flow["image_id"]]["decided_by"] == "reviewer"
 
 
+def test_rule_analysis_prompt_is_compact_and_keeps_full_contract(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    requirements = project / "requirements.md"
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text(
+        "# 需求\n\n订单状态只能是 `paid`。\n",
+        encoding="utf-8",
+    )
+    started = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirements),
+        "--analysis-id",
+        "prompt-size-01",
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = (
+        project / ".requirement-rules" / "runs" / "prompt-size-01"
+    )
+    prompt = (workspace / "prompt" / "rule-analysis.md").read_text(
+        encoding="utf-8"
+    )
+    assert len(prompt.encode("utf-8")) < 50_000
+    assert "核心契约" in prompt
+    assert "rule-analysis.md" in prompt
+    assert "E1" in prompt
+    assert "E10" in prompt
+    assert "C12" in prompt
+    assert "source.kind=confirmed" in prompt
+    assert prompt.count('"title":"CombinedAnalysis"') == 1
+    assert prompt.count('"title":"RuleDraft"') == 1
+    assert prompt.count('"title":"ImageObservations"') == 1
+    assert "## 图片观察格式" not in prompt
+
+
 def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     install_root = tmp_path / "agent-skills"
     project = tmp_path / "project"
@@ -3594,7 +3561,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     initial_scan = {
         "schema_version": 1,
         "context_id": context["context_id"],
-        "summary": "初始扫描无冲突。",
+        "summary": "单次扫描无冲突。",
         "groups": [
             {
                 "key": "order.status",
@@ -3635,11 +3602,11 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
         check=False,
     )
     assert submitted_initial.returncode == 0, submitted_initial.stderr
-    assert (workspace / "consistency.final.input.json").is_file(), submitted_initial.stdout
+    assert not (workspace / "consistency.final.input.json").exists()
     manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["stages"]["images"]["status"] == "complete"
     assert manifest["stages"]["image_review"]["status"] == "complete"
-    assert manifest["stages"]["consistency"]["status"] == "pending"
+    assert manifest["stages"]["consistency"]["status"] == "complete"
 
     status = subprocess.run(
         [
@@ -3657,32 +3624,7 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     )
     assert status.returncode == 0, status.stderr
     status_payload = json.loads(status.stdout)
-    assert status_payload["next_stage"] == "consistency"
-    assert status_payload["next_action"]["prompt"] == "prompt/consistency.md"
-
-    final_scan_path = tmp_path / "final-consistency.json"
-    final_scan_path.write_text(
-        json.dumps(initial_scan, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    submitted_final = subprocess.run(
-        [
-            sys.executable,
-            str(installed_cli),
-            "submit",
-            "--workspace",
-            str(workspace),
-            "--input",
-            str(final_scan_path),
-            "--final",
-        ],
-        cwd=tmp_path,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
-    assert submitted_final.returncode == 0, submitted_final.stderr
+    assert status_payload["next_stage"] == "validate"
     finished = subprocess.run(
         [
             sys.executable,
@@ -3822,17 +3764,22 @@ def test_submit_combined_analysis_ingests_images_before_rule_analysis(
     consistency_input = json.loads(
         (workspace / "consistency.input.json").read_text(encoding="utf-8")
     )
-    assert consistency_input["rules"][0]["image_id"] == image["image_id"]
-    candidate_rule_id = consistency_input["rules"][0]["rule_id"]
+    merged_rule = consistency_input["rules"][0]
+    assert merged_rule["text"] == "待支付订单可以取消。"
+    assert (
+        merged_rule["source_section"]
+        == f"图片 {image['image_id']}（视觉转写）"
+    )
+    rule_id = merged_rule["rule_id"]
     initial_scan = {
         "schema_version": 1,
         "context_id": context["context_id"],
-        "summary": "组合分析初始扫描。",
+        "summary": "组合分析单次扫描。",
         "groups": [
             {
                 "key": "order.status",
                 "dimension": "entity",
-                "rule_ids": [candidate_rule_id],
+                "rule_ids": [rule_id],
                 "relations_checked": [
                     "mutual_exclusion",
                     "redundancy",
@@ -3840,7 +3787,7 @@ def test_submit_combined_analysis_ingests_images_before_rule_analysis(
                     "mismatch",
                 ],
                 "conclusion": "clean",
-                "note": "单条图片候选。",
+                "note": "单条已确认图片规则。",
             }
         ],
         "conflicts": [],
@@ -3868,7 +3815,11 @@ def test_submit_combined_analysis_ingests_images_before_rule_analysis(
         check=False,
     )
     assert submitted_initial.returncode == 0, submitted_initial.stderr
-    assert (workspace / "consistency.final.input.json").is_file()
+    assert not (workspace / "consistency.final.input.json").exists()
+    manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["stages"]["consistency"]["status"] == "complete"
 
 
 def test_start_versions_requirement_directory_and_status_lookup(
@@ -4069,7 +4020,8 @@ def test_question_bundle_and_archive_without_requirement_revision(
     finish_consistency(installed_cli, workspace, tmp_path)
     assert (workspace / "questions.json").is_file()
     assert (workspace / "questions.md").is_file()
-    assert (workspace / "questions.csv").is_file()
+    assert (workspace / "questions.xlsx").is_file()
+    assert not (workspace / "questions.csv").exists()
 
     archived = subprocess.run(
         [
@@ -4448,36 +4400,44 @@ def test_confirm_small_issue_regenerates_final_rules(
     assert manifest["confirmations"]["applied"] == 1
 
 
-def test_confirm_accepts_filled_questions_csv_and_rejects_stale_input(
+def test_confirm_accepts_filled_questions_xlsx_and_rejects_stale_input(
     tmp_path: Path,
 ) -> None:
+    module = load_cli_module()
     project, workspace, context, _, _ = _start_order_workspace(
         tmp_path,
         question_count=1,
     )
-    questions_path = workspace / "questions.csv"
-    with questions_path.open(
-        "r",
-        encoding="utf-8",
-        newline="",
-    ) as handle:
-        rows = list(csv.DictReader(handle))
-        fieldnames = list(rows[0].keys())
-    assert rows[0]["answer"] == ""
-    rows[0]["answer"] = "金额包含运费。"
-    rows[0]["confirmed_by"] = "产品经理"
-    output = io.StringIO(newline="")
-    writer = csv.DictWriter(output, fieldnames=fieldnames)
-    writer.writeheader()
-    writer.writerows(rows)
-    questions_path.write_text(output.getvalue(), encoding="utf-8")
+    questions_path = workspace / "questions.xlsx"
+    assert questions_path.is_file()
+    assert not (workspace / "questions.csv").exists()
+    with zipfile.ZipFile(questions_path) as archive:
+        assert archive.testzip() is None
+        assert {
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "xl/workbook.xml",
+            "xl/styles.xml",
+            "xl/worksheets/sheet1.xml",
+        }.issubset(archive.namelist())
+    rows = module._read_xlsx_rows(questions_path)
+    headers = rows[0]
+    id_index = headers.index("id")
+    fingerprint_index = headers.index("fingerprint")
+    answer_index = headers.index("answer")
+    reviewer_index = headers.index("confirmed_by")
+    assert rows[1][answer_index] == ""
+    rows[1][answer_index] = "金额包含运费。"
+    rows[1][reviewer_index] = "产品经理"
+    filled_path = tmp_path / "filled-questions.xlsx"
+    module._write_xlsx_rows(filled_path, headers, rows[1:])
 
     confirmed = run_cli(
         "confirm",
         "--workspace",
         str(workspace),
         "--input",
-        str(questions_path),
+        str(filled_path),
         cwd=project,
     )
     assert confirmed.returncode == 0, confirmed.stderr
@@ -4493,8 +4453,8 @@ def test_confirm_accepts_filled_questions_csv_and_rejects_stale_input(
         "question_set_sha256": "stale-question-set",
         "answers": [
             {
-                "question_id": rows[0]["id"],
-                "fingerprint": rows[0]["fingerprint"],
+                "question_id": rows[1][id_index],
+                "fingerprint": rows[1][fingerprint_index],
                 "answer": "金额不包含运费。",
                 "confirmed_by": "产品经理",
             }

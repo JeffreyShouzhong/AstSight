@@ -62,7 +62,7 @@ $requirement-refiner 分析这个需求：<需求URL或本地路径>
 | 文件 | 用途 |
 |---|---|
 | `review-recommendation.json` | 确认定稿或需求修订的建议 |
-| `questions.md` / `questions.csv` | 待确认问题及可填写的确认答案 |
+| `questions.md` / `questions.xlsx` | 待确认问题及可在 Excel/WPS 中填写的确认答案 |
 | `confirmations.json` | 确认结果、确认人和时间的记录 |
 | `rules.draft.md` / `rules.draft.json` | 未定稿规则草稿 |
 | `rules.final.md` / `rules.final.json` | 无阻塞问题时的最终规则 |

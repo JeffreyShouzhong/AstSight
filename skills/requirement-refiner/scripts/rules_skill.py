@@ -9,11 +9,14 @@ import hashlib
 import html as html_lib
 import io
 import json
+import posixpath
 import re
 import shutil
 import sys
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from contextlib import redirect_stdout
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -30,8 +33,8 @@ STAGES = (
     "collect",
     "images",
     "rule_analysis",
-    "consistency",
     "image_review",
+    "consistency",
     "validate",
     "finalize",
 )
@@ -133,6 +136,306 @@ OP_ARITY = {
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+_XLSX_ILLEGAL_XML_RE = re.compile(
+    r"[\x00-\x08\x0B\x0C\x0E-\x1F]"
+)
+
+
+def _xlsx_column_name(index: int) -> str:
+    name = ""
+    value = index + 1
+    while value:
+        value, remainder = divmod(value - 1, 26)
+        name = chr(65 + remainder) + name
+    return name
+
+
+def _xlsx_column_index(reference: str) -> int:
+    match = re.match(r"([A-Za-z]+)", str(reference or ""))
+    if match is None:
+        return 0
+    value = 0
+    for char in match.group(1).upper():
+        value = value * 26 + ord(char) - 64
+    return max(0, value - 1)
+
+
+def _xlsx_xml_text(value: Any) -> str:
+    text = _XLSX_ILLEGAL_XML_RE.sub("", str(value or ""))
+    return html_lib.escape(text, quote=False)
+
+
+def _write_xlsx_rows(
+    path: Path,
+    headers: list[str],
+    rows: list[list[Any]],
+    *,
+    sheet_name: str = "待确认问题",
+    column_widths: dict[str, float] | None = None,
+    input_headers: set[str] | None = None,
+) -> None:
+    input_headers = input_headers or set()
+    column_widths = column_widths or {}
+    column_count = max(1, len(headers))
+    row_count = max(1, len(rows) + 1)
+    columns_xml: list[str] = []
+    for index, header in enumerate(headers, start=1):
+        width = column_widths.get(header, 20)
+        columns_xml.append(
+            f'<col min="{index}" max="{index}" width="{width}" '
+            'customWidth="1"/>'
+        )
+
+    def _cell_xml(
+        row_index: int,
+        column_index: int,
+        value: Any,
+        *,
+        header: bool = False,
+    ) -> str:
+        reference = f"{_xlsx_column_name(column_index)}{row_index}"
+        style = 1 if header else (
+            3 if headers[column_index] in input_headers else 2
+        )
+        text = _xlsx_xml_text(value)
+        if not text:
+            return f'<c r="{reference}" s="{style}"/>'
+        return (
+            f'<c r="{reference}" s="{style}" t="inlineStr">'
+            f'<is><t xml:space="preserve">{text}</t></is></c>'
+        )
+
+    row_xml: list[str] = []
+    header_cells = "".join(
+        _cell_xml(1, index, header, header=True)
+        for index, header in enumerate(headers)
+    )
+    row_xml.append(
+        f'<row r="1" ht="24" customHeight="1">{header_cells}</row>'
+    )
+    for row_number, row in enumerate(rows, start=2):
+        cells = "".join(
+            _cell_xml(
+                row_number,
+                column_index,
+                row[column_index] if column_index < len(row) else "",
+            )
+            for column_index in range(column_count)
+        )
+        row_xml.append(f'<row r="{row_number}">{cells}</row>')
+
+    last_column = _xlsx_column_name(column_count - 1)
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<dimension ref="A1:{last_column}{row_count}"/>'
+        '<sheetViews><sheetView workbookViewId="0">'
+        '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+        "</sheetView></sheetViews>"
+        '<sheetFormatPr defaultRowHeight="15"/>'
+        f"<cols>{''.join(columns_xml)}</cols>"
+        f"<sheetData>{''.join(row_xml)}</sheetData>"
+        f'<autoFilter ref="A1:{last_column}{row_count}"/>'
+        "</worksheet>"
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheets><sheet name="{html_lib.escape(sheet_name, quote=True)}" '
+        'sheetId="1" r:id="rId1"/></sheets>'
+        "</workbook>"
+    )
+    workbook_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+        'Target="styles.xml"/>'
+        "</Relationships>"
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        "</Types>"
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="4"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFD9EAF7"/>'
+        '<bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/>'
+        '<bgColor indexed="64"/></patternFill></fill></fills>'
+        '<borders count="1"><border/></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="4">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" '
+        'applyFont="1" applyFill="1" applyAlignment="1">'
+        '<alignment horizontal="center" vertical="center" wrapText="1"/></xf>'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" '
+        'applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>'
+        '<xf numFmtId="49" fontId="0" fillId="3" borderId="0" xfId="0" '
+        'applyFill="1" applyAlignment="1">'
+        '<alignment vertical="top" wrapText="1"/></xf>'
+        "</cellXfs>"
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+        "</styleSheet>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(
+        buffer,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+    ) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", root_rels)
+        archive.writestr("xl/workbook.xml", workbook_xml)
+        archive.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        archive.writestr("xl/styles.xml", styles_xml)
+        archive.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    path.write_bytes(buffer.getvalue())
+
+
+def _xlsx_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _xlsx_resolve_target(target: str) -> str:
+    normalized = target.replace("\\", "/")
+    if normalized.startswith("/"):
+        return normalized.lstrip("/")
+    return posixpath.normpath(posixpath.join("xl", normalized))
+
+
+def _read_xlsx_rows(path: Path) -> list[list[str]]:
+    with zipfile.ZipFile(path, "r") as archive:
+        names = set(archive.namelist())
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            shared_root = ET.fromstring(
+                archive.read("xl/sharedStrings.xml")
+            )
+            for item in shared_root:
+                if _xlsx_local_name(item.tag) != "si":
+                    continue
+                shared_strings.append(
+                    "".join(
+                        node.text or ""
+                        for node in item.iter()
+                        if _xlsx_local_name(node.tag) == "t"
+                    )
+                )
+
+        sheet_path = ""
+        if "xl/workbook.xml" in names:
+            workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+            relation_id = ""
+            for node in workbook.iter():
+                if _xlsx_local_name(node.tag) != "sheet":
+                    continue
+                for key, value in node.attrib.items():
+                    if _xlsx_local_name(key) == "id":
+                        relation_id = value
+                        break
+                break
+            rels_path = "xl/_rels/workbook.xml.rels"
+            if relation_id and rels_path in names:
+                rels = ET.fromstring(archive.read(rels_path))
+                for node in rels:
+                    if node.attrib.get("Id") != relation_id:
+                        continue
+                    candidate = _xlsx_resolve_target(
+                        str(node.attrib.get("Target") or "")
+                    )
+                    if candidate in names:
+                        sheet_path = candidate
+                    break
+        if not sheet_path:
+            candidates = sorted(
+                name
+                for name in names
+                if name.startswith("xl/worksheets/")
+                and name.endswith(".xml")
+            )
+            if not candidates:
+                raise ValueError("xlsx workbook has no worksheet")
+            sheet_path = candidates[0]
+
+        root = ET.fromstring(archive.read(sheet_path))
+        rows: list[list[str]] = []
+        for row_node in root.iter():
+            if _xlsx_local_name(row_node.tag) != "row":
+                continue
+            values: dict[int, str] = {}
+            next_column = 0
+            for cell in row_node:
+                if _xlsx_local_name(cell.tag) != "c":
+                    continue
+                reference = str(cell.attrib.get("r") or "")
+                column = (
+                    _xlsx_column_index(reference)
+                    if reference
+                    else next_column
+                )
+                next_column = column + 1
+                cell_type = str(cell.attrib.get("t") or "")
+                value = ""
+                if cell_type == "inlineStr":
+                    value = "".join(
+                        node.text or ""
+                        for node in cell.iter()
+                        if _xlsx_local_name(node.tag) == "t"
+                    )
+                else:
+                    raw_value = next(
+                        (
+                            node.text or ""
+                            for node in cell.iter()
+                            if _xlsx_local_name(node.tag) == "v"
+                        ),
+                        "",
+                    )
+                    if cell_type == "s":
+                        try:
+                            value = shared_strings[int(raw_value)]
+                        except (ValueError, IndexError):
+                            value = ""
+                    elif cell_type == "b":
+                        value = "true" if raw_value == "1" else "false"
+                    else:
+                        value = raw_value
+                values[column] = value
+            if not values or not any(value.strip() for value in values.values()):
+                continue
+            width = max(values) + 1
+            rows.append([values.get(index, "") for index in range(width)])
+        return rows
 
 
 def _stable_analysis_id(source: str) -> str:
@@ -579,9 +882,10 @@ def _invalidate_rule_results(
     *,
     stages: tuple[str, ...],
     remove_rule_analysis_evidence: bool = False,
-    keep_initial_consistency: bool = False,
 ) -> None:
     names = [
+        "consistency.input.json",
+        "consistency.scan.json",
         "consistency.final.input.json",
         "consistency.final.scan.json",
         "context.merged.json",
@@ -592,8 +896,6 @@ def _invalidate_rule_results(
         "rules.final.md",
         "review-recommendation.json",
     ]
-    if not keep_initial_consistency:
-        names.extend(("consistency.input.json", "consistency.scan.json"))
     if remove_rule_analysis_evidence:
         names.extend(("rule-analysis.json", "evidence.json"))
     _remove_files(workspace, tuple(names))
@@ -641,7 +943,7 @@ def _status_payload(
             "Run `review` with a reviewer decision.",
             "review",
         ),
-        "validate": ("Run `finish` after the final consistency scan.", "finish"),
+        "validate": ("Run `finish` after the consistency scan.", "finish"),
         "finalize": ("Run `finish` to render the review package.", "finish"),
     }
     action = None
@@ -1160,7 +1462,6 @@ def cmd_submit(args: argparse.Namespace) -> int:
             handler_args = argparse.Namespace(
                 workspace=args.workspace,
                 input=input_path,
-                final=args.final,
             )
         elif kind == "review":
             handler = cmd_review_images
@@ -1811,7 +2112,8 @@ def _prompt_markdown(
     image_schema: dict[str, Any],
     confirmations: dict[str, Any] | None = None,
 ) -> str:
-    reference = SKILL_ROOT / "references" / "rule-analysis.md"
+    reference = SKILL_ROOT / "references" / "rule-analysis-core.md"
+    full_reference = SKILL_ROOT / "references" / "rule-analysis.md"
     adapter = SKILL_ROOT / "references" / "skill-rule-analysis-adapter.md"
     instructions = (
         reference.read_text(encoding="utf-8")
@@ -1819,29 +2121,30 @@ def _prompt_markdown(
         + adapter.read_text(encoding="utf-8")
     )
     combined_schema = _combined_schema(schema, image_schema)
+    combined_schema_json = json.dumps(
+        combined_schema,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
     prompt = (
         f"{instructions}\n\n"
-        "## 一次性组合输出\uff08推荐\uff09\n\n"
-        "宿主 Agent 可以同时分析正文和图片\uff0c只返回一个组合 JSON\uff0c"
-        "然后在提交时直接使用 `submit`。图片观察放在 `image_observations`\uff0c"
-        "正文规则放在 `rule_analysis`。\n\n"
+        "## 深入参考\n\n"
+        "默认按以上核心契约执行。遇到复杂状态机、资金/权益/结算公式、跨章节约束、"
+        "大量规则或不确定如何判定时，先读取完整参考："
+        f"`{full_reference.as_posix()}`。\n\n"
+        "## 输出格式（CombinedAnalysis）\n\n"
+        "推荐一次同时分析正文和图片\uff0c只输出一个组合 JSON object\uff0c"
+        "然后直接使用 `submit`。正文规则放在 `rule_analysis`\uff0c"
+        "逐图观察放在 `image_observations`\uff1b如分两次提交\uff0c"
+        "两个字段的节点本身分别就是对应提交对象，结构仍以上述 schema 为准。\n\n"
+        "若 context 中列出了图片\uff0c宿主 Agent 必须使用自身视觉能力逐张查看本地图片\uff1b"
+        "Skill 不执行 OCR 或视觉推理。\n\n"
         "```json\n"
-        f"{json.dumps(combined_schema, ensure_ascii=False, indent=2)}\n"
-        "```\n\n"
-        "## 输出格式\n\n"
-        "只输出一个 JSON object\uff0c并严格满足以下 schema\uff1a\n\n"
-        "```json\n"
-        f"{json.dumps(schema, ensure_ascii=False, indent=2)}\n"
+        f"{combined_schema_json}\n"
         "```\n\n"
         "## 本次输入上下文\n\n"
-        "若 context 中列出了图片\uff0c宿主 Agent 必须使用自身视觉能力逐张查看本地图片\uff0c"
-        "并把结构化观察写入 image-observations.json。Skill 不执行 OCR 或视觉推理。\n\n"
         "```json\n"
         f"{json.dumps(context, ensure_ascii=False, indent=2)}\n"
-        "```\n\n"
-        "## 图片观察格式\n\n"
-        "```json\n"
-        f"{json.dumps(image_schema, ensure_ascii=False, indent=2)}\n"
         "```\n"
     )
     if confirmations and confirmations.get("answers"):
@@ -2233,11 +2536,32 @@ def cmd_plan_rule_analysis_chunks(args: argparse.Namespace) -> int:
             "images": context.get("images") or [],
             "warnings": context.get("warnings") or [],
         }
-        reference = (SKILL_ROOT / "references" / "rule-analysis.md").read_text(encoding="utf-8")
+        reference = (
+            SKILL_ROOT / "references" / "rule-analysis-core.md"
+        ).read_text(encoding="utf-8")
+        adapter = (
+            SKILL_ROOT / "references" / "skill-rule-analysis-adapter.md"
+        ).read_text(encoding="utf-8")
+        full_reference = (
+            SKILL_ROOT / "references" / "rule-analysis.md"
+        ).as_posix()
+        compact_schema = json.dumps(
+            _rule_analysis_schema(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
         _write_text(
             workspace / "prompt" / "chunks" / f"{chunk['chunk_id']}.md",
             reference
-            + "\n\n## 分块输入\n\n```json\n"
+            + "\n\n"
+            + adapter
+            + "\n\n## 深入参考\n\n"
+            + "遇到复杂规则或不确定判定时读取完整参考："
+            + f"`{full_reference}`。\n\n"
+            + "## RuleDraft Schema\n\n```json\n"
+            + compact_schema
+            + "\n```\n\n"
+            + "## 分块输入\n\n```json\n"
             + json.dumps(chunk_context, ensure_ascii=False, indent=2)
             + "\n```\n\n"
             + '输出 rule-analysis JSON 时\uff0c顶层必须包含 "chunk_id": '
@@ -2454,12 +2778,17 @@ def cmd_merge_rule_analysis_chunks(args: argparse.Namespace) -> int:
         stages=("consistency", "validate", "finalize"),
     )
     _set_stage(manifest, "rule_analysis", "complete")
+    consistency_input_prepared, consistency_prepare_errors = (
+        _maybe_prepare_consistency_input(workspace, manifest, context)
+    )
     _save_manifest(manifest_path, manifest)
     _print(
         {
             "merged": True,
             "chunks": len(drafts),
             "rules": len(normalized.get("rules") or []),
+            "consistency_input_prepared": consistency_input_prepared,
+            "consistency_prepare_errors": consistency_prepare_errors,
         }
     )
     return 0
@@ -3386,25 +3715,18 @@ def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
         stages=("consistency", "validate", "finalize"),
     )
     _set_stage(manifest, "rule_analysis", "complete")
-    consistency_input_prepared = False
-    if (
-        (manifest.get("stages", {}).get("images") or {}).get("status")
-        == "complete"
-    ):
-        _write_consistency_input(
-            workspace,
-            "consistency.input.json",
-            _build_initial_consistency_input(workspace, context),
-        )
-        consistency_input_prepared = True
     _save_manifest(manifest_path, manifest)
     auto_review_result: dict[str, Any] = {
         "reviewed": False,
         "skipped": True,
     }
+    images_complete = (
+        (manifest.get("stages", {}).get("images") or {}).get("status")
+        == "complete"
+    )
     if (
         _auto_review_enabled(args)
-        and consistency_input_prepared
+        and images_complete
         and (manifest.get("stages", {}).get("image_review") or {}).get("status")
         != "complete"
     ):
@@ -3424,11 +3746,22 @@ def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
                 "errors": auto_review_result,
             }
     _, manifest = _load_manifest(args.workspace)
+    consistency_input_prepared = (
+        workspace / "consistency.input.json"
+    ).is_file()
+    consistency_prepare_errors: list[str] = []
+    if not consistency_input_prepared:
+        consistency_input_prepared, consistency_prepare_errors = (
+            _maybe_prepare_consistency_input(workspace, manifest, context)
+        )
+        if consistency_input_prepared:
+            _save_manifest(manifest_path, manifest)
     _print(
         {
             "ingested": True,
             "rules": len(normalized.get("rules") or []),
             "consistency_input_prepared": consistency_input_prepared,
+            "consistency_prepare_errors": consistency_prepare_errors,
             "auto_review": auto_review_result,
             "next_stage": _next_stage(manifest),
         }
@@ -3558,31 +3891,21 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
         stages=("image_review", "consistency", "validate", "finalize"),
     )
     _set_stage(manifest, "images", "complete")
-    consistency_input_prepared = False
-    if (
-        (manifest.get("stages", {}).get("rule_analysis") or {}).get("status")
-        == "complete"
-    ):
-        _write_consistency_input(
-            workspace,
-            "consistency.input.json",
-            _build_initial_consistency_input(workspace, context),
-        )
-        consistency_input_prepared = True
     _save_manifest(manifest_path, manifest)
     auto_review_result: dict[str, Any] = {
         "reviewed": False,
         "skipped": True,
     }
-    if _auto_review_enabled(args) and consistency_input_prepared:
-        if manual_review_valid:
-            _set_stage(manifest, "image_review", "complete")
-            auto_review_result = {
-                "reviewed": True,
-                "cached": True,
-                "policy": "manual",
-            }
-        elif manual_review_present:
+    if manual_review_valid:
+        _set_stage(manifest, "image_review", "complete")
+        _save_manifest(manifest_path, manifest)
+        auto_review_result = {
+            "reviewed": True,
+            "cached": True,
+            "policy": "manual",
+        }
+    elif _auto_review_enabled(args):
+        if manual_review_present:
             auto_review_result = {
                 "reviewed": False,
                 "skipped": True,
@@ -3606,6 +3929,16 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
                     "errors": auto_review_result,
                 }
     _, manifest = _load_manifest(args.workspace)
+    consistency_input_prepared = (
+        workspace / "consistency.input.json"
+    ).is_file()
+    consistency_prepare_errors: list[str] = []
+    if not consistency_input_prepared:
+        consistency_input_prepared, consistency_prepare_errors = (
+            _maybe_prepare_consistency_input(workspace, manifest, context)
+        )
+        if consistency_input_prepared:
+            _save_manifest(manifest_path, manifest)
     incomplete = any(
         not item.get("complete") or bool(item.get("uncertainty"))
         for item in observed.values()
@@ -3616,6 +3949,7 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
             "images": len(observed),
             "incomplete": incomplete,
             "consistency_input_prepared": consistency_input_prepared,
+            "consistency_prepare_errors": consistency_prepare_errors,
             "auto_review": auto_review_result,
             "next_stage": _next_stage(manifest),
         }
@@ -3793,7 +4127,6 @@ def cmd_review_images(args: argparse.Namespace) -> int:
             workspace,
             manifest,
             stages=("consistency", "validate", "finalize"),
-            keep_initial_consistency=True,
         )
         _set_stage(manifest, "image_review", "failed")
         _save_manifest(manifest_path, manifest)
@@ -3820,20 +4153,11 @@ def cmd_review_images(args: argparse.Namespace) -> int:
         workspace,
         manifest,
         stages=("consistency", "validate", "finalize"),
-        keep_initial_consistency=True,
     )
-    final_payload, final_prepare_errors = _build_final_consistency_input(
-        workspace,
-        context,
-    )
-    consistency_input_prepared = not final_prepare_errors
-    if consistency_input_prepared:
-        _write_consistency_input(
-            workspace,
-            "consistency.final.input.json",
-            final_payload,
-        )
     _set_stage(manifest, "image_review", "complete")
+    consistency_input_prepared, consistency_prepare_errors = (
+        _maybe_prepare_consistency_input(workspace, manifest, context)
+    )
     _save_manifest(manifest_path, manifest)
     _print(
         {
@@ -3843,7 +4167,7 @@ def cmd_review_images(args: argparse.Namespace) -> int:
                 item["decision"] == "defer" for item in decisions.values()
             ),
             "consistency_input_prepared": consistency_input_prepared,
-            "consistency_prepare_errors": final_prepare_errors,
+            "consistency_prepare_errors": consistency_prepare_errors,
             "auto_ignored": sum(
                 item["decision"] == "ignore"
                 for item in decisions.values()
@@ -3891,97 +4215,39 @@ def _consistency_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, 
     return item
 
 
-def _build_initial_consistency_input(
-    workspace: Path,
+def _consistency_payload(
+    normalized: dict[str, Any],
     context: dict[str, Any],
 ) -> dict[str, Any]:
-    draft_path = workspace / "rule-analysis.json"
-    if not draft_path.is_file():
-        draft_path = workspace / "rule-analysis.input.json"
-    draft = _load_json(draft_path)
-    rules = [
-        _consistency_rule(rule)
-        for rule in draft.get("rules") or []
-        if isinstance(rule, dict)
-    ]
-    observations_path = workspace / "image-observations.json"
-    if observations_path.is_file():
-        observations = _load_json(observations_path)
-        for image in observations.get("images") or []:
-            image_id = str(image.get("image_id") or "")
-            for index, candidate in enumerate(image.get("candidate_rules") or [], start=1):
-                if not isinstance(candidate, dict):
-                    continue
-                item = _consistency_rule(candidate, image_id=image_id)
-                item["rule_id"] = f"{image_id}-C{index:02d}"
-                item["source_section"] = f"图片 {image_id}"
-                rules.append(item)
     return {
         "schema_version": 1,
         "context_id": str(context.get("context_id") or ""),
-        "mode": "candidates",
+        "mode": "final",
         "changed_rule_ids": [],
-        "rules": rules,
-        "conflicts": draft.get("conflicts") or [],
-        "questions": draft.get("questions") or [],
-        "gaps": draft.get("gaps") or [],
+        "rules": [
+            _consistency_rule(rule)
+            for rule in normalized.get("rules") or []
+            if isinstance(rule, dict)
+        ],
+        "conflicts": normalized.get("conflicts") or [],
+        "questions": normalized.get("questions") or [],
+        "gaps": normalized.get("gaps") or [],
     }
 
 
-def _changed_consistency_rule_ids(
-    workspace: Path,
-    rules: list[dict[str, Any]],
-) -> list[str]:
-    initial_input = _load_json(workspace / "consistency.input.json")
-    initial_signatures = {
-        _consistency_input_hash(
-            {
-                key: value
-                for key, value in _consistency_rule(rule).items()
-                if key != "rule_id"
-            }
-        )
-        for rule in initial_input.get("rules") or []
-        if isinstance(rule, dict)
-    }
-    return [
-        str(rule.get("rule_id") or "")
-        for rule in rules
-        if _consistency_input_hash(
-            {
-                key: value
-                for key, value in rule.items()
-                if key != "rule_id"
-            }
-        )
-        not in initial_signatures
-    ]
-
-
-def _build_final_consistency_input(
+def _build_consistency_input(
     workspace: Path,
     context: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str]]:
-    initial_input_path = workspace / "consistency.input.json"
-    initial_scan_path = workspace / "consistency.scan.json"
-    if not initial_input_path.is_file() or not initial_scan_path.is_file():
-        return (
-            {},
-            ["initial consistency scan is required before preparing the final scan"],
-        )
-    initial_input = _load_json(initial_input_path)
-    initial_scan = _load_json(initial_scan_path)
-    if initial_input.get("input_sha256") != initial_scan.get("input_sha256"):
-        return (
-            {},
-            ["initial consistency scan is stale for its prepared input"],
-        )
-    draft = _load_json(workspace / "rule-analysis.input.json")
+    draft_path = workspace / "rule-analysis.input.json"
+    if not draft_path.is_file():
+        draft_path = workspace / "rule-analysis.json"
     try:
+        draft = _load_json(draft_path)
         confirmations = _load_confirmations(workspace)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return {}, [str(exc)]
-    merged, merged_context, _, errors = _merge_image_candidates(
+    merged, merged_context, _, image_errors = _merge_image_candidates(
         draft,
         context,
         workspace,
@@ -3991,21 +4257,37 @@ def _build_final_consistency_input(
         merged_context,
         confirmations,
     )
-    rules = [_consistency_rule(rule) for rule in normalized.get("rules") or []]
-    changed_rule_ids = _changed_consistency_rule_ids(workspace, rules)
-    return (
-        {
-            "schema_version": 1,
-            "context_id": str(context.get("context_id") or ""),
-            "mode": "final",
-            "changed_rule_ids": changed_rule_ids,
-            "rules": rules,
-            "conflicts": normalized.get("conflicts") or [],
-            "questions": normalized.get("questions") or [],
-            "gaps": normalized.get("gaps") or [],
-        },
-        [*errors, *normalize_errors],
+    errors = [*image_errors, *normalize_errors]
+    if errors:
+        return {}, errors
+    return _consistency_payload(normalized, context), []
+
+
+def _maybe_prepare_consistency_input(
+    workspace: Path,
+    manifest: dict[str, Any],
+    context: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    stages = manifest.get("stages") or {}
+    required = ("images", "rule_analysis", "image_review")
+    if any(
+        (stages.get(stage) or {}).get("status") != "complete"
+        for stage in required
+    ):
+        return False, []
+    payload, errors = _build_consistency_input(workspace, context)
+    if errors:
+        return False, errors
+    _write_consistency_input(
+        workspace,
+        "consistency.input.json",
+        payload,
     )
+    manifest["package_status"] = "incomplete"
+    _set_stage(manifest, "consistency", "pending")
+    _set_stage(manifest, "validate", "pending")
+    _set_stage(manifest, "finalize", "pending")
+    return True, []
 
 
 def _write_consistency_input(
@@ -4017,12 +4299,17 @@ def _write_consistency_input(
         {key: value for key, value in payload.items() if key != "input_sha256"}
     )
     _write_json(workspace / output_name, payload)
-    reference = SKILL_ROOT / "references" / "consistency-scan.md"
+    reference = SKILL_ROOT / "references" / "consistency-scan-core.md"
+    full_reference = SKILL_ROOT / "references" / "consistency-scan.md"
     adapter = SKILL_ROOT / "references" / "skill-consistency-adapter.md"
     prompt = (
         reference.read_text(encoding="utf-8")
         + "\n\n"
         + adapter.read_text(encoding="utf-8")
+        + "\n\n## 深入参考\n\n"
+        + "默认按以上核心契约完成全量扫描。遇到复杂连锁冲突、不可达分支或难判断的"
+        + "关系时，先读取完整参考："
+        + f"`{full_reference.as_posix()}`。\n"
         + "\n\n## 本次规则输入\n\n```json\n"
         + json.dumps(payload, ensure_ascii=False, indent=2)
         + "\n```\n"
@@ -4037,21 +4324,15 @@ def cmd_prepare_consistency(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
-    if args.final:
-        _remove_files(
-            workspace,
-            ("consistency.final.input.json", "consistency.final.scan.json"),
-        )
-    else:
-        _remove_files(
-            workspace,
-            (
-                "consistency.input.json",
-                "consistency.scan.json",
-                "consistency.final.input.json",
-                "consistency.final.scan.json",
-            ),
-        )
+    _remove_files(
+        workspace,
+        (
+            "consistency.input.json",
+            "consistency.scan.json",
+            "consistency.final.input.json",
+            "consistency.final.scan.json",
+        ),
+    )
     manifest["package_status"] = "incomplete"
     _set_stage(manifest, "consistency", "pending")
     _set_stage(manifest, "validate", "pending")
@@ -4062,25 +4343,19 @@ def cmd_prepare_consistency(args: argparse.Namespace) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    if args.final:
-        payload, errors = _build_final_consistency_input(workspace, context)
-        output_name = "consistency.final.input.json"
-    else:
-        payload = _build_initial_consistency_input(workspace, context)
-        errors = []
-        output_name = "consistency.input.json"
+    payload, errors = _build_consistency_input(workspace, context)
     if errors:
         _set_stage(manifest, "consistency", "failed")
         _save_manifest(manifest_path, manifest)
         _print({"prepared": False, "errors": errors})
         return 2
-    _write_consistency_input(workspace, output_name, payload)
+    _write_consistency_input(workspace, "consistency.input.json", payload)
     _print(
         {
             "prepared": True,
             "mode": payload["mode"],
             "rules": len(payload["rules"]),
-            "input": output_name,
+            "input": "consistency.input.json",
         }
     )
     return 0
@@ -4211,7 +4486,7 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
-    input_name = "consistency.final.input.json" if args.final else "consistency.input.json"
+    input_name = "consistency.input.json"
     try:
         source = _load_json(workspace / input_name)
         payload = _load_json(Path(args.input).expanduser())
@@ -4229,9 +4504,7 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
                 "rules.final.json",
                 "rules.final.md",
                 "review-recommendation.json",
-                "consistency.scan.json"
-                if not args.final
-                else "consistency.final.scan.json",
+                "consistency.scan.json",
             ),
         )
         manifest["package_status"] = "incomplete"
@@ -4242,7 +4515,7 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         _print({"ingested": False, "errors": errors})
         return 2
     payload["input_sha256"] = str(source.get("input_sha256") or "")
-    output_name = "consistency.final.scan.json" if args.final else "consistency.scan.json"
+    output_name = "consistency.scan.json"
     _write_json(workspace / output_name, payload)
     _record_stage_artifacts(
         manifest,
@@ -4264,27 +4537,6 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
     _set_stage(manifest, "validate", "pending")
     _set_stage(manifest, "finalize", "pending")
     _set_stage(manifest, "consistency", "complete")
-    final_input_prepared = False
-    if not args.final:
-        images = _load_json(workspace / "images.json")
-        image_review_complete = (
-            (manifest.get("stages", {}).get("image_review") or {}).get("status")
-            == "complete"
-        )
-        if not images.get("images") or image_review_complete:
-            context = _load_json(workspace / "context.json")
-            final_payload, final_errors = _build_final_consistency_input(
-                workspace,
-                context,
-            )
-            if not final_errors:
-                _write_consistency_input(
-                    workspace,
-                    "consistency.final.input.json",
-                    final_payload,
-                )
-                _set_stage(manifest, "consistency", "pending")
-                final_input_prepared = True
     question_bundle = _write_question_bundle(
         workspace,
         manifest,
@@ -4298,7 +4550,7 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         (
             "questions.json",
             "questions.md",
-            "questions.csv",
+            "questions.xlsx",
             "review-recommendation.json",
         ),
     )
@@ -4308,7 +4560,6 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
             "ingested": True,
             "mode": source.get("mode"),
             "conflicts": len(payload.get("conflicts") or []),
-            "final_input_prepared": final_input_prepared,
             "questions": len(question_bundle.get("issues") or []),
             "next_stage": _next_stage(manifest),
         }
@@ -5129,32 +5380,29 @@ def _write_question_bundle(
             )
     _write_text(workspace / "questions.md", "\n".join(lines) + "\n")
 
-    csv_buffer = io.StringIO(newline="")
-    writer = csv.writer(csv_buffer)
-    writer.writerow(
-        [
-            "id",
-            "kind",
-            "question",
-            "reason",
-            "impact",
-            "related_rule_ids",
-            "source",
-            "evidence",
-            "blocking",
-            "fingerprint",
-            "answer",
-            "confirmed_by",
-            "confirmed_at",
-            "note",
-        ]
-    )
+    question_headers = [
+        "id",
+        "kind",
+        "question",
+        "reason",
+        "impact",
+        "related_rule_ids",
+        "source",
+        "evidence",
+        "blocking",
+        "fingerprint",
+        "answer",
+        "confirmed_by",
+        "confirmed_at",
+        "note",
+    ]
+    question_rows: list[list[Any]] = []
     for item in open_issues:
         evidence = "\uff1b".join(
             f"{entry.get('rule_id') or ''}:{entry.get('section') or ''}|{entry.get('quote') or ''}"
             for entry in item.get("evidence") or []
         )
-        writer.writerow(
+        question_rows.append(
             [
                 item["id"],
                 item["kind"],
@@ -5172,7 +5420,34 @@ def _write_question_bundle(
                 "",
             ]
         )
-    _write_text(workspace / "questions.csv", csv_buffer.getvalue())
+    _write_xlsx_rows(
+        workspace / "questions.xlsx",
+        question_headers,
+        question_rows,
+        column_widths={
+            "id": 10,
+            "kind": 12,
+            "question": 42,
+            "reason": 30,
+            "impact": 30,
+            "related_rule_ids": 20,
+            "source": 24,
+            "evidence": 56,
+            "blocking": 10,
+            "fingerprint": 18,
+            "answer": 42,
+            "confirmed_by": 16,
+            "confirmed_at": 22,
+            "note": 32,
+        },
+        input_headers={
+            "answer",
+            "confirmed_by",
+            "confirmed_at",
+            "note",
+        },
+    )
+    _remove_files(workspace, ("questions.csv",))
 
     parent_value = str(manifest.get("parent_workspace") or "")
     if parent_value:
@@ -5212,42 +5487,90 @@ def _write_question_bundle(
     return payload
 
 
-def _read_confirmations_input(
-    path: Path,
+def _confirmation_header_key(value: Any) -> str:
+    normalized = re.sub(r"[\s_-]+", "", str(value or "").strip().lower())
+    aliases = {
+        "id": "question_id",
+        "questionid": "question_id",
+        "question_id": "question_id",
+        "编号": "question_id",
+        "问题编号": "question_id",
+        "fingerprint": "fingerprint",
+        "指纹": "fingerprint",
+        "问题指纹": "fingerprint",
+        "answer": "answer",
+        "回答": "answer",
+        "确认结果": "answer",
+        "确认答案": "answer",
+        "confirmedby": "confirmed_by",
+        "确认人": "confirmed_by",
+        "confirmedat": "confirmed_at",
+        "确认时间": "confirmed_at",
+        "note": "note",
+        "备注": "note",
+    }
+    return aliases.get(normalized, "")
+
+
+def _confirmation_payload_from_rows(
+    rows: list[list[Any]],
     questions: dict[str, Any],
 ) -> dict[str, Any]:
-    if path.suffix.lower() == ".csv":
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            answers: list[dict[str, Any]] = []
-            for row in reader:
-                answer = str(row.get("answer") or "").strip()
-                if not answer:
-                    continue
-                answers.append(
-                    {
-                        "question_id": str(
-                            row.get("id") or row.get("question_id") or ""
-                        ).strip(),
-                        "fingerprint": str(row.get("fingerprint") or "").strip(),
-                        "answer": answer,
-                        "confirmed_by": str(
-                            row.get("confirmed_by") or ""
-                        ).strip(),
-                        "confirmed_at": str(
-                            row.get("confirmed_at") or ""
-                        ).strip(),
-                        "note": str(row.get("note") or "").strip(),
-                    }
-                )
+    if not rows:
         return {
             "schema_version": 1,
             "context_id": str(questions.get("context_id") or ""),
             "question_set_sha256": str(
                 questions.get("question_set_sha256") or ""
             ),
-            "answers": answers,
+            "answers": [],
         }
+    headers = [_confirmation_header_key(value) for value in rows[0]]
+    answers: list[dict[str, Any]] = []
+    for row in rows[1:]:
+        values: dict[str, str] = {}
+        for index, key in enumerate(headers):
+            if key and index < len(row):
+                values[key] = str(row[index] or "").strip()
+        answer = values.get("answer", "")
+        if not answer:
+            continue
+        answers.append(
+            {
+                "question_id": values.get("question_id", ""),
+                "fingerprint": values.get("fingerprint", ""),
+                "answer": answer,
+                "confirmed_by": values.get("confirmed_by", ""),
+                "confirmed_at": values.get("confirmed_at", ""),
+                "note": values.get("note", ""),
+            }
+        )
+    return {
+        "schema_version": 1,
+        "context_id": str(questions.get("context_id") or ""),
+        "question_set_sha256": str(
+            questions.get("question_set_sha256") or ""
+        ),
+        "answers": answers,
+    }
+
+
+def _read_confirmations_input(
+    path: Path,
+    questions: dict[str, Any],
+) -> dict[str, Any]:
+    suffix = path.suffix.lower()
+    if suffix in {".xlsx", ".xlsm"}:
+        return _confirmation_payload_from_rows(
+            _read_xlsx_rows(path),
+            questions,
+        )
+    if suffix == ".csv":
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            return _confirmation_payload_from_rows(
+                [list(row) for row in csv.reader(handle)],
+                questions,
+            )
     return _load_json(path)
 
 
@@ -5514,46 +5837,19 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         image_id = str((item.get("image") or {}).get("image_id") or "")
         item["derived_rule_ids"] = evidence_by_image.get(image_id, [])
     image_incomplete = bool(_unresolved_image_reasons(image_evidence))
-    current_rules = [_consistency_rule(rule) for rule in normalized.get("rules") or []]
-    try:
-        initial_consistency_input = _load_json(workspace / "consistency.input.json")
-        initial_consistency_scan = _load_json(workspace / "consistency.scan.json")
-    except (OSError, ValueError, json.JSONDecodeError):
-        initial_consistency_input = {}
-        initial_consistency_scan = {}
-        errors.append("initial consistency scan is required before finalize")
-    if (
-        initial_consistency_input
-        and initial_consistency_input.get("input_sha256")
-        != initial_consistency_scan.get("input_sha256")
-    ):
-        errors.append("initial consistency scan is stale for its prepared input")
-    current_consistency = {
-        "schema_version": 1,
-        "context_id": str(context.get("context_id") or ""),
-        "mode": "final",
-        "changed_rule_ids": (
-            _changed_consistency_rule_ids(workspace, current_rules)
-            if initial_consistency_input
-            else []
-        ),
-        "rules": current_rules,
-        "conflicts": normalized.get("conflicts") or [],
-        "questions": normalized.get("questions") or [],
-        "gaps": normalized.get("gaps") or [],
-    }
+    current_consistency = _consistency_payload(normalized, context)
     current_consistency_hash = _consistency_input_hash(current_consistency)
     try:
-        prepared_consistency = _load_json(workspace / "consistency.final.input.json")
-        consistency_scan = _load_json(workspace / "consistency.final.scan.json")
+        prepared_consistency = _load_json(workspace / "consistency.input.json")
+        consistency_scan = _load_json(workspace / "consistency.scan.json")
     except (OSError, ValueError, json.JSONDecodeError):
         prepared_consistency = {}
         consistency_scan = {}
-        errors.append("final consistency scan is required before finalize")
+        errors.append("consistency scan is required before finalize")
     if prepared_consistency and prepared_consistency.get("input_sha256") != current_consistency_hash:
-        errors.append("final consistency scan is stale for the current rule set")
+        errors.append("consistency scan is stale for the current rule set")
     if consistency_scan and consistency_scan.get("input_sha256") != current_consistency_hash:
-        errors.append("final consistency scan hash does not match the current rule set")
+        errors.append("consistency scan hash does not match the current rule set")
     question_bundle = _write_question_bundle(
         workspace,
         manifest,
@@ -5670,7 +5966,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "diagnostics.json",
             "questions.json",
             "questions.md",
-            "questions.csv",
+            "questions.xlsx",
             "review-recommendation.json",
             "confirmations.json",
             "version-comparison.json",
@@ -5794,11 +6090,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="submission kind; auto detects from JSON",
     )
     submit.add_argument(
-        "--final",
-        action="store_true",
-        help="mark consistency scan submission as the final scan",
-    )
-    submit.add_argument(
         "--no-auto-review",
         action="store_true",
         help="disable automatic image review after rule-analysis/images ingestion",
@@ -5886,7 +6177,6 @@ def build_parser() -> argparse.ArgumentParser:
         "prepare-consistency",
     )
     prepare_consistency.add_argument("--workspace", required=True, help="analysis workspace")
-    prepare_consistency.add_argument("--final", action="store_true")
     prepare_consistency.set_defaults(handler=cmd_prepare_consistency)
 
     ingest_consistency = commands.add_parser(
@@ -5894,7 +6184,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ingest_consistency.add_argument("--workspace", required=True, help="analysis workspace")
     ingest_consistency.add_argument("--input", required=True, help="consistency scan JSON file")
-    ingest_consistency.add_argument("--final", action="store_true")
     ingest_consistency.set_defaults(handler=cmd_ingest_consistency)
 
     review_images = commands.add_parser(
@@ -5942,7 +6231,7 @@ def build_parser() -> argparse.ArgumentParser:
     confirm.add_argument(
         "--input",
         required=True,
-        help="confirmation JSON or filled questions.csv",
+        help="confirmation JSON or filled questions.xlsx",
     )
     confirm.add_argument(
         "--reviewer",
