@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repo = [IO.Path]::GetFullPath($RepoRoot)
-$source = Join-Path $repo "skills\requirement-to-rules-v2"
+$source = Join-Path $repo "skills\requirement-refiner"
 if (-not (Test-Path -LiteralPath $source -PathType Container)) {
   throw "Skill source directory not found: $source"
 }

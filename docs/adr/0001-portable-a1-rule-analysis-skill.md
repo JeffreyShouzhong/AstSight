@@ -12,7 +12,7 @@
 
 ## Consequences
 
-- 通用 Skill 的权威源使用与 Agent 无关的 `SKILL.md + scripts + references + templates` 结构，目标目录为 `skills/requirement-to-rules-v2/`；Claude 等 Agent 的安装入口只作为适配层。
+- 通用 Skill 的权威源使用与 Agent 无关的 `SKILL.md + scripts + references + templates` 结构，目标目录为 `skills/requirement-refiner/`；Claude 等 Agent 的安装入口只作为适配层。
 - Skill 文档只能描述所需能力，例如网页获取、浏览器访问、视觉读取和文件操作，不硬编码某一家 Agent 的工具名称、SDK、模型配置或凭据。
 - 宿主 Agent 模型负责语义抽取和图片理解并输出候选；确定性脚本负责 quote grounding、枚举归一化、关系与约束校验、交叉引用和冲突检测；人工可在显式策略下覆盖图片决定。
 - 默认输出 `.requirement-rules/a1/<analysis_id>/` 评审包，包含输入快照、哈希、分阶段状态、A1/A1b 产物、图片证据、评审决定、兼容 `RuleDraft` 的主草稿和中文 Markdown 评审文件。

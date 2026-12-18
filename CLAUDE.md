@@ -70,7 +70,7 @@ python -m pytest
 Skill 变更：
 
 ```bash
-cd skills/requirement-to-rules-v2
+cd skills/requirement-refiner
 python -m pytest -q
 ```
 

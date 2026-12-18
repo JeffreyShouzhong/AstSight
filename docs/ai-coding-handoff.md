@@ -9,7 +9,7 @@
 | 项目 | 内容 |
 |---|---|
 | 项目名称 | AstSight |
-| 模块/仓库地址 | `engine/`、`skills/requirement-to-rules-v2/`；https://github.com/JeffreyShouzhong/AstSight |
+| 模块/仓库地址 | `engine/`、`skills/requirement-refiner/`；https://github.com/JeffreyShouzhong/AstSight |
 | 交接人 / 接手人 | 待填写 / 待填写 |
 | 交接日期 | 2026-12-03 |
 | 交接时提交 | `4338cac` |
@@ -244,7 +244,7 @@ python -m pytest --basetemp=C:/tmp/pt
 ### Requirement-to-Rules Skill 回归
 
 ```bash
-cd skills/requirement-to-rules-v2
+cd skills/requirement-refiner
 python -m pytest -q
 ```
 
