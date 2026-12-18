@@ -38,7 +38,7 @@ $requirement-refiner 分析这个需求：<需求URL或本地路径>
   Q-01：<确认结果>
   ```
 
-  Agent 会把答案记录到 `confirmations.json`，基于需求原文和确认结果重新生成规则，输出 `rules.final.*`。
+  Agent 会把答案记录到 `confirmations.json`，只增量更新受影响规则、复用未修改规则和已有图片评审，再执行一次完整一致性扫描并输出 `rules.final.*`。
 
 - 需求要改：修改原需求文档，再重新分析（同一条指令，传同一个路径）。内容变了会自动生成新版本并对比上一版。
 

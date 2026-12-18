@@ -852,6 +852,11 @@ def _invalidate_downstream(
             "rule-analysis.input.json",
             "rule-analysis.json",
             "rule-analysis.chunks.json",
+            "confirmations.json",
+            "confirmation-base.json",
+            "confirmation-context.json",
+            "schema/rule-analysis-patch.schema.json",
+            "prompt/rule-analysis.full.md",
             "consistency.input.json",
             "consistency.scan.json",
             "consistency.final.input.json",
@@ -872,6 +877,8 @@ def _invalidate_downstream(
         ),
     )
     manifest["package_status"] = "incomplete"
+    manifest.pop("confirmation_patch", None)
+    manifest.pop("confirmations", None)
     for stage in stages:
         _set_stage(manifest, stage, "pending")
 
@@ -960,6 +967,15 @@ def _status_payload(
         prompt = prompts.get(next_stage)
         if prompt:
             action["prompt"] = prompt
+        if (
+            next_stage == "rule_analysis"
+            and (manifest.get("confirmation_patch") or {}).get("available")
+        ):
+            action["kind"] = "rule_patch"
+            action["description"] = (
+                "Read the confirmation patch prompt and submit a "
+                "RuleAnalysisPatch."
+            )
     return {
         "analysis_id": manifest.get("analysis_id"),
         "input": manifest.get("input"),
@@ -1322,6 +1338,8 @@ def _detect_submission_kind(payload: dict[str, Any]) -> str:
         ):
             return "review"
         return "images"
+    if "rule_updates" in payload or "rule_removals" in payload:
+        return "rule_patch"
     if "groups" in payload:
         return "consistency"
     if isinstance(payload.get("rules"), list):
@@ -1459,6 +1477,12 @@ def cmd_submit(args: argparse.Namespace) -> int:
             )
         elif kind == "consistency":
             handler = cmd_ingest_consistency
+            handler_args = argparse.Namespace(
+                workspace=args.workspace,
+                input=input_path,
+            )
+        elif kind == "rule_patch":
+            handler = cmd_ingest_rule_patch
             handler_args = argparse.Namespace(
                 workspace=args.workspace,
                 input=input_path,
@@ -2179,6 +2203,97 @@ def _write_rule_analysis_prompt(
         workspace / "prompt" / "rule-analysis.md",
         _prompt_markdown(context, schema, image_schema, confirmations),
     )
+
+
+def _rule_patch_schema() -> dict[str, Any]:
+    analysis_schema = _rule_analysis_schema()
+    properties = analysis_schema["properties"]
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "RuleAnalysisPatch",
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "schema_version",
+            "context_id",
+            "rule_updates",
+            "rule_removals",
+        ],
+        "properties": {
+            "schema_version": {"type": "integer", "const": 1},
+            "context_id": {"type": "string", "minLength": 1},
+            "summary": {"type": "string"},
+            "rule_updates": {
+                "type": "array",
+                "maxItems": MAX_RULES,
+                "items": properties["rules"]["items"],
+            },
+            "rule_removals": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "pattern": r"^BR-\d{2,}$",
+                },
+            },
+            "questions": properties["questions"],
+            "gaps": properties["gaps"],
+            "conflicts": properties["conflicts"],
+        },
+    }
+
+
+def _write_confirmation_patch_prompt(workspace: Path) -> None:
+    core = (
+        SKILL_ROOT / "references" / "rule-analysis-core.md"
+    ).read_text(encoding="utf-8")
+    patch_reference = (
+        SKILL_ROOT / "references" / "rule-confirmation-patch.md"
+    ).read_text(encoding="utf-8")
+    adapter = (
+        SKILL_ROOT / "references" / "skill-rule-analysis-adapter.md"
+    ).read_text(encoding="utf-8")
+    full_reference = (
+        SKILL_ROOT / "references" / "rule-analysis.md"
+    ).as_posix()
+    schema = _rule_patch_schema()
+    _write_json(
+        workspace / "schema" / "rule-analysis-patch.schema.json",
+        schema,
+    )
+    compact_schema = json.dumps(
+        schema,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    base_path = workspace / "confirmation-base.json"
+    context_path = workspace / "confirmation-context.json"
+    confirmations_path = workspace / "confirmations.json"
+    questions_path = workspace / "questions.json"
+    full_prompt_path = workspace / "prompt" / "rule-analysis.full.md"
+    prompt = (
+        f"{core}\n\n"
+        f"{patch_reference}\n\n"
+        f"{adapter}\n\n"
+        "## 本次确认任务\n\n"
+        f"- 当前有效规则基线：`{base_path.as_posix()}`\n"
+        f"- 确认用上下文（已含图片转写、不再要求看原图）：`{context_path.as_posix()}`\n"
+        f"- 需求问题清单：`{questions_path.as_posix()}`\n"
+        f"- 确认结果：`{confirmations_path.as_posix()}`\n"
+        f"- 输出 schema：`{(workspace / 'schema' / 'rule-analysis-patch.schema.json').as_posix()}`\n"
+        f"- 完整分析兜底 Prompt：`{full_prompt_path.as_posix()}`\n"
+        f"- 完整规则参考：`{full_reference}`\n\n"
+        "只输出一个符合 `RuleAnalysisPatch` 的 JSON object，不要输出 Markdown 围栏或解释文字。"
+        "未修改规则会自动从基线复用，不要复制进 `rule_updates`。"
+        "图片派生规则（基线中带 `image_id`）由图片评审维护，不要在补丁中修改或删除；"
+        "如确认结果确实必须改变图片派生规则，改用完整分析兜底 Prompt 并提交完整规则分析。"
+        "确认结果必须通过 `source.kind=confirmed` 进入规则；"
+        "已确认的问题不要继续留在 `questions` 中。\n\n"
+        "## 补丁 Schema\n\n"
+        "```json\n"
+        f"{compact_schema}\n"
+        "```\n"
+    )
+    _write_text(workspace / "prompt" / "rule-analysis.md", prompt)
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
@@ -3388,6 +3503,8 @@ def _normalize_rules(
             "priority": priority,
             "reasoning": str(raw.get("reasoning") or ""),
         }
+        if raw.get("image_id"):
+            rule["image_id"] = str(raw.get("image_id"))
         for relation in relations:
             relation["relation_key"] = "RR-" + _sha_json(
                 {"rule_key": key, **relation}
@@ -4609,9 +4726,24 @@ def _merge_image_candidates(
     }
     if review.get("observations_sha256") != _sha_json(observations):
         errors.append("image review is stale for current observations")
+    review_ready = not errors
     document = (merged_context.get("documents") or [{}])[0]
     doc_url = str(document.get("doc") or "")
     sections = document.setdefault("sections", [])
+    existing_rules = merged.setdefault("rules", [])
+    by_image_text: dict[tuple[str, str], int] = {}
+    by_section_text: dict[tuple[str, str], int] = {}
+    for index, rule in enumerate(existing_rules):
+        if not isinstance(rule, dict):
+            continue
+        text_key = _normalize_text(rule.get("text"))
+        image_id = str(rule.get("image_id") or "")
+        if image_id:
+            by_image_text[(image_id, text_key)] = index
+        source = rule.get("source")
+        if isinstance(source, dict) and source.get("section") and text_key:
+            by_section_text[(str(source.get("section")), text_key)] = index
+    valid_image_keys: set[tuple[str, str]] = set()
 
     for image in image_items:
         image_id = str(image.get("image_id") or "")
@@ -4650,8 +4782,39 @@ def _merge_image_candidates(
                     "kind": "inferred",
                 }
                 merged_rule["image_id"] = image_id
-                merged.setdefault("rules", []).append(merged_rule)
+                text_key = _normalize_text(merged_rule.get("text"))
+                valid_image_keys.add((image_id, text_key))
+                index = by_image_text.get((image_id, text_key))
+                if index is None:
+                    index = by_section_text.get((section_path, text_key))
+                if index is not None:
+                    existing = existing_rules[index]
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("rule_id")
+                    ):
+                        merged_rule["rule_id"] = existing["rule_id"]
+                    existing_rules[index] = merged_rule
+                else:
+                    existing_rules.append(merged_rule)
+                    index = len(existing_rules) - 1
+                by_image_text[(image_id, text_key)] = index
+                by_section_text[(section_path, text_key)] = index
         evidence["images"].append(item_evidence)
+    if review_ready:
+        merged["rules"] = [
+            rule
+            for rule in existing_rules
+            if not (
+                isinstance(rule, dict)
+                and rule.get("image_id")
+                and (
+                    str(rule.get("image_id")),
+                    _normalize_text(rule.get("text")),
+                )
+                not in valid_image_keys
+            )
+        ]
     return merged, merged_context, evidence, errors
 
 
@@ -5574,6 +5737,377 @@ def _read_confirmations_input(
     return _load_json(path)
 
 
+def _reviewed_image_summaries(workspace: Path) -> list[dict[str, Any]]:
+    review_path = workspace / "image-review.json"
+    if not review_path.is_file():
+        return []
+    try:
+        review = _load_json(review_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return []
+    summaries: list[dict[str, Any]] = []
+    for item in review.get("images") or []:
+        if not isinstance(item, dict):
+            continue
+        summaries.append(
+            {
+                "image_id": str(item.get("image_id") or ""),
+                "decision": str(item.get("decision") or ""),
+                "confirmed_transcript_zh": str(
+                    item.get("confirmed_transcript_zh") or ""
+                ),
+                "notes": str(item.get("notes") or ""),
+                "decided_by": str(item.get("decided_by") or ""),
+                "reason": str(item.get("reason") or ""),
+            }
+        )
+    return summaries
+
+
+def _build_confirmation_base(
+    workspace: Path,
+    context: dict[str, Any],
+    existing_confirmations: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    draft_path = workspace / "rule-analysis.input.json"
+    if not draft_path.is_file():
+        draft_path = workspace / "rule-analysis.json"
+    if not draft_path.is_file():
+        draft_path = workspace / "confirmation-base.json"
+    if not draft_path.is_file():
+        return {}, {}, ["rule analysis is required before confirming"]
+    try:
+        draft = _load_json(draft_path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return {}, {}, [str(exc)]
+
+    source_context = context
+    if (
+        draft_path.name == "confirmation-base.json"
+        and (workspace / "confirmation-context.json").is_file()
+    ):
+        try:
+            source_context = _load_json(
+                workspace / "confirmation-context.json"
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            source_context = context
+    merged_draft, merged_context, _, image_errors = (
+        _merge_image_candidates(draft, source_context, workspace)
+    )
+    normalized, _, errors, _ = _normalize_rule_analysis(
+        merged_draft,
+        merged_context,
+        existing_confirmations,
+    )
+    if not errors and not image_errors:
+        return normalized, merged_context, []
+
+    normalized_path = workspace / "rule-analysis.json"
+    if normalized_path.is_file():
+        try:
+            fallback = _load_json(normalized_path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            fallback = {}
+        if fallback:
+            fallback_context = json.loads(
+                json.dumps(context, ensure_ascii=False)
+            )
+            fallback_context["images"] = []
+            if image_errors:
+                fallback["rules"] = [
+                    rule
+                    for rule in fallback.get("rules") or []
+                    if not (isinstance(rule, dict) and rule.get("image_id"))
+                ]
+            return fallback, fallback_context, []
+    return {}, {}, [*image_errors, *errors]
+
+
+def _filter_confirmed_issues(
+    items: list[Any],
+    kind: str,
+    confirmations: dict[str, Any],
+) -> list[Any]:
+    confirmed_texts = {
+        _normalize_text(item.get("question") or item.get("text"))
+        for item in confirmations.get("answers") or []
+        if isinstance(item, dict)
+        and _normalize_text(item.get("question") or item.get("text"))
+    }
+    filtered: list[Any] = []
+    for item in items:
+        if not isinstance(item, dict):
+            filtered.append(item)
+            continue
+        if kind == "questions":
+            text = item.get("text")
+        elif kind == "gaps":
+            text = item.get("desc")
+        elif kind == "conflicts":
+            text = item.get("topic")
+        else:
+            text = ""
+        if _normalize_text(text) in confirmed_texts:
+            continue
+        filtered.append(item)
+    return filtered
+
+
+def cmd_ingest_rule_patch(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        base = _load_json(workspace / "confirmation-base.json")
+        confirmation_context = _load_json(
+            workspace / "confirmation-context.json"
+        )
+        confirmations = _load_confirmations(workspace)
+        patch = _load_json(Path(args.input).expanduser())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    errors: list[str] = []
+    if patch.get("schema_version") != 1:
+        errors.append("schema_version must be 1")
+    if str(patch.get("context_id") or "") != str(
+        base.get("context_id") or ""
+    ):
+        errors.append("patch context_id does not match confirmation base")
+    raw_updates = patch.get("rule_updates", [])
+    raw_removals = patch.get("rule_removals", [])
+    if not isinstance(raw_updates, list):
+        errors.append("rule_updates must be an array")
+        raw_updates = []
+    if not isinstance(raw_removals, list):
+        errors.append("rule_removals must be an array")
+        raw_removals = []
+    for field in ("questions", "gaps", "conflicts"):
+        if field in patch and not isinstance(patch.get(field), list):
+            errors.append(f"{field} must be an array when provided")
+    if errors:
+        _print({"ingested": False, "errors": errors})
+        return 2
+
+    base_rules = [
+        json.loads(json.dumps(rule, ensure_ascii=False))
+        for rule in base.get("rules") or []
+        if isinstance(rule, dict)
+    ]
+    by_id = {
+        str(rule.get("rule_id") or ""): index
+        for index, rule in enumerate(base_rules)
+    }
+    image_rule_ids = {
+        str(rule.get("rule_id") or "")
+        for rule in base_rules
+        if rule.get("image_id")
+    }
+    removed_ids: list[str] = []
+    for raw_id in raw_removals:
+        rule_id = str(raw_id or "")
+        if rule_id in image_rule_ids:
+            errors.append(
+                f"image-derived rule cannot be removed by confirmation patch: "
+                f"{rule_id}"
+            )
+        elif rule_id not in by_id:
+            errors.append(f"unknown rule_id in rule_removals: {rule_id}")
+        elif rule_id in removed_ids:
+            errors.append(f"duplicate rule_id in rule_removals: {rule_id}")
+        else:
+            removed_ids.append(rule_id)
+    if errors:
+        _print({"ingested": False, "errors": errors})
+        return 2
+
+    removed_set = set(removed_ids)
+    rules = [
+        rule
+        for rule in base_rules
+        if str(rule.get("rule_id") or "") not in removed_set
+    ]
+    by_id = {
+        str(rule.get("rule_id") or ""): index
+        for index, rule in enumerate(rules)
+    }
+    update_ids: list[str] = []
+    added_ids: list[str] = []
+    for index, item in enumerate(raw_updates):
+        if not isinstance(item, dict):
+            errors.append(f"rule_updates[{index}] must be an object")
+            continue
+        if item.get("image_id"):
+            errors.append(
+                f"rule_updates[{index}] cannot manage image-derived rules"
+            )
+            continue
+        rule_id = str(item.get("rule_id") or "")
+        if rule_id and rule_id in image_rule_ids:
+            errors.append(
+                f"image-derived rule cannot be updated by confirmation patch: "
+                f"{rule_id}"
+            )
+            continue
+        if rule_id and rule_id in removed_set:
+            errors.append(
+                f"rule_id appears in both rule_updates and rule_removals: "
+                f"{rule_id}"
+            )
+            continue
+        if rule_id and rule_id in update_ids:
+            errors.append(f"duplicate rule_id in rule_updates: {rule_id}")
+            continue
+        if rule_id and rule_id in by_id:
+            rules[by_id[rule_id]] = item
+            update_ids.append(rule_id)
+        else:
+            rules.append(item)
+            if rule_id:
+                by_id[rule_id] = len(rules) - 1
+            added_ids.append(rule_id or "(assigned)")
+    if errors:
+        _print({"ingested": False, "errors": errors})
+        return 2
+
+    merged_draft = {
+        "schema_version": 1,
+        "context_id": str(base.get("context_id") or ""),
+        "summary": str(patch.get("summary") or base.get("summary") or ""),
+        "rules": rules,
+        "questions": _filter_confirmed_issues(
+            patch.get("questions", base.get("questions") or []),
+            "questions",
+            confirmations,
+        ),
+        "gaps": _filter_confirmed_issues(
+            patch.get("gaps", base.get("gaps") or []),
+            "gaps",
+            confirmations,
+        ),
+        "conflicts": _filter_confirmed_issues(
+            patch.get("conflicts", base.get("conflicts") or []),
+            "conflicts",
+            confirmations,
+        ),
+    }
+    normalized, evidence, normalize_errors, warnings = (
+        _normalize_rule_analysis(
+            merged_draft,
+            confirmation_context,
+            confirmations,
+        )
+    )
+    errors.extend(normalize_errors)
+    known_ids = {
+        str(rule.get("rule_id") or "")
+        for rule in normalized.get("rules") or []
+        if isinstance(rule, dict)
+    }
+    for index, item in enumerate(normalized.get("questions") or []):
+        unknown = sorted(
+            str(value)
+            for value in item.get("related_rule_ids") or []
+            if str(value) not in known_ids
+        )
+        if unknown:
+            errors.append(
+                f"questions[{index}] references removed rule ids: {unknown}"
+            )
+    for index, item in enumerate(normalized.get("gaps") or []):
+        unknown = sorted(
+            str(value)
+            for value in item.get("affected_rule_ids") or []
+            if str(value) not in known_ids
+        )
+        if unknown:
+            errors.append(
+                f"gaps[{index}] references removed rule ids: {unknown}"
+            )
+    for index, item in enumerate(normalized.get("conflicts") or []):
+        unknown = sorted(
+            str(value)
+            for value in item.get("rule_ids") or []
+            if str(value) not in known_ids
+        )
+        if unknown:
+            errors.append(
+                f"conflicts[{index}] references removed rule ids: {unknown}"
+            )
+
+    diagnostics = {
+        "valid": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "stage": "rule_analysis_patch",
+    }
+    _write_json(workspace / "diagnostics.json", diagnostics)
+    if errors:
+        manifest["package_status"] = "incomplete"
+        _set_stage(manifest, "rule_analysis", "failed")
+        _save_manifest(manifest_path, manifest)
+        _print({"ingested": False, "errors": errors})
+        return 2
+
+    _write_json(workspace / "rule-analysis.input.json", merged_draft)
+    _write_json(workspace / "rule-analysis.json", normalized)
+    _write_json(workspace / "evidence.json", evidence)
+    _record_stage_artifacts(
+        manifest,
+        "rule_analysis",
+        workspace,
+        (
+            "confirmation-base.json",
+            "confirmation-context.json",
+            "confirmations.json",
+            "rule-analysis.input.json",
+            "rule-analysis.json",
+            "evidence.json",
+            "diagnostics.json",
+            "prompt/rule-analysis.md",
+            "schema/rule-analysis-patch.schema.json",
+        ),
+    )
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("consistency", "validate", "finalize"),
+    )
+    _set_stage(manifest, "rule_analysis", "complete")
+    manifest["confirmation_patch"] = {
+        "status": "applied",
+        "updated_rules": len(update_ids),
+        "added_rules": len(added_ids),
+        "removed_rules": len(removed_ids),
+    }
+    _save_manifest(manifest_path, manifest)
+    context = _load_json(workspace / "context.json")
+    consistency_input_prepared, consistency_prepare_errors = (
+        _maybe_prepare_consistency_input(workspace, manifest, context)
+    )
+    if consistency_input_prepared:
+        _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "ingested": True,
+            "rules": len(normalized.get("rules") or []),
+            "updated_rules": update_ids,
+            "added_rules": added_ids,
+            "removed_rules": removed_ids,
+            "warnings": warnings,
+            "consistency_input_prepared": consistency_input_prepared,
+            "consistency_prepare_errors": consistency_prepare_errors,
+            "next_stage": _next_stage(manifest),
+        }
+    )
+    return 0
+
+
 def cmd_confirm(args: argparse.Namespace) -> int:
     try:
         manifest_path, manifest = _load_manifest(args.workspace)
@@ -5722,6 +6256,15 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         _print({"confirmed": False, "errors": errors})
         return 2
 
+    base_analysis, base_context, base_errors = _build_confirmation_base(
+        workspace,
+        context,
+        existing,
+    )
+    if base_errors:
+        _print({"confirmed": False, "errors": base_errors})
+        return 2
+
     merged_answers: dict[str, dict[str, Any]] = {}
     for item in existing.get("answers") or []:
         if not isinstance(item, dict):
@@ -5741,6 +6284,18 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         "note": default_note,
         "answers": answers_list,
     }
+    _write_json(workspace / "confirmation-base.json", base_analysis)
+    confirmation_context = json.loads(
+        json.dumps(base_context, ensure_ascii=False)
+    )
+    confirmation_context["images"] = []
+    confirmation_context["reviewed_images"] = _reviewed_image_summaries(
+        workspace
+    )
+    _write_json(
+        workspace / "confirmation-context.json",
+        confirmation_context,
+    )
     _write_json(workspace / "confirmations.json", confirmations)
 
     _invalidate_rule_results(
@@ -5750,16 +6305,36 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         remove_rule_analysis_evidence=True,
     )
     _remove_files(workspace, ("rule-analysis.input.json",))
-    _write_rule_analysis_prompt(workspace, context, confirmations)
+    _write_confirmation_patch_prompt(workspace)
+    _write_text(
+        workspace / "prompt" / "rule-analysis.full.md",
+        _prompt_markdown(
+            context,
+            _rule_analysis_schema(),
+            _image_schema(),
+            confirmations,
+        ),
+    )
     _record_stage_artifacts(
         manifest,
         "rule_analysis",
         workspace,
-        ("confirmations.json", "prompt/rule-analysis.md"),
+        (
+            "confirmations.json",
+            "confirmation-base.json",
+            "confirmation-context.json",
+            "schema/rule-analysis-patch.schema.json",
+            "prompt/rule-analysis.md",
+            "prompt/rule-analysis.full.md",
+        ),
     )
     manifest["confirmations"] = {
         "count": len(answers_list),
         "updated_at": confirmations["updated_at"],
+    }
+    manifest["confirmation_patch"] = {
+        "available": True,
+        "answers": len(answers_list),
     }
     _save_manifest(manifest_path, manifest)
     _print(
@@ -5770,11 +6345,12 @@ def cmd_confirm(args: argparse.Namespace) -> int:
             "next_stage": _next_stage(manifest),
             "next_action": {
                 "stage": "rule_analysis",
-                "kind": "rule_analysis",
+                "kind": "rule_patch",
                 "prompt": "prompt/rule-analysis.md",
+                "full_analysis_prompt": "prompt/rule-analysis.full.md",
                 "description": (
-                    "Regenerate the rule analysis from the requirement "
-                    "document plus confirmed decisions."
+                    "Apply confirmed decisions to affected rules and submit "
+                    "a RuleAnalysisPatch."
                 ),
             },
             "workspace": str(workspace),
@@ -6066,7 +6642,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     submit = commands.add_parser(
         "submit",
-        help="submit rule-analysis, images, consistency scan, chunk, or review JSON",
+        help="submit rule-analysis, rule patch, images, consistency scan, chunk, or review JSON",
     )
     submit.add_argument("--workspace", required=True, help="analysis workspace")
     submit.add_argument(
@@ -6081,13 +6657,14 @@ def build_parser() -> argparse.ArgumentParser:
             "auto",
             "combined",
             "rule_analysis",
+            "rule_patch",
             "images",
             "consistency",
             "chunks",
             "review",
         ),
         default="auto",
-        help="submission kind; auto detects from JSON",
+        help="submission kind; auto detects from JSON, including rule_patch",
     )
     submit.add_argument(
         "--no-auto-review",

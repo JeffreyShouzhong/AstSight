@@ -4297,30 +4297,32 @@ def test_confirm_small_issue_regenerates_final_rules(
     confirmed_payload = json.loads(confirmed.stdout)
     assert confirmed_payload["confirmed"] is True
     assert confirmed_payload["next_stage"] == "rule_analysis"
+    assert confirmed_payload["next_action"]["kind"] == "rule_patch"
     prompt = (workspace / "prompt" / "rule-analysis.md").read_text(
         encoding="utf-8"
     )
+    assert "RuleAnalysisPatch" in prompt
     assert "已确认决策" in prompt
-    assert issue["fingerprint"] in prompt
+    assert (workspace / "confirmation-base.json").is_file()
+    assert (workspace / "confirmation-context.json").is_file()
+    assert (workspace / "prompt" / "rule-analysis.full.md").is_file()
+    base_analysis = json.loads(
+        (workspace / "confirmation-base.json").read_text(encoding="utf-8")
+    )
+    assert [rule["rule_id"] for rule in base_analysis["rules"]] == ["BR-01"]
+    saved_confirmations = json.loads(
+        (workspace / "confirmations.json").read_text(encoding="utf-8")
+    )
+    assert saved_confirmations["answers"][0]["fingerprint"] == issue["fingerprint"]
 
     section = next(
         item for item in document["sections"] if item["text"].strip()
     )
-    regenerated = {
+    patch = {
         "schema_version": 1,
         "context_id": context["context_id"],
-        "summary": "根据已确认决定重新生成规则。",
-        "rules": [
-            {
-                "rule_id": "BR-01",
-                "text": "订单金额必须大于 10。",
-                "source": {
-                    "doc": document["doc"],
-                    "section": section["path"],
-                    "quote": "订单金额必须大于 10。",
-                    "kind": "explicit",
-                },
-            },
+        "summary": "根据已确认决定增量更新规则。",
+        "rule_updates": [
             {
                 "rule_id": "BR-02",
                 "text": "订单金额必须大于 10 且包含运费。",
@@ -4341,13 +4343,14 @@ def test_confirm_small_issue_regenerates_final_rules(
                 "authority": "A",
             },
         ],
+        "rule_removals": [],
         "questions": [],
         "gaps": [],
         "conflicts": [],
     }
-    regenerated_path = tmp_path / "regenerated-rule-analysis.json"
-    regenerated_path.write_text(
-        json.dumps(regenerated, ensure_ascii=False),
+    patch_path = tmp_path / "rule-analysis.patch.json"
+    patch_path.write_text(
+        json.dumps(patch, ensure_ascii=False),
         encoding="utf-8",
     )
     submitted = run_cli(
@@ -4355,10 +4358,24 @@ def test_confirm_small_issue_regenerates_final_rules(
         "--workspace",
         str(workspace),
         "--input",
-        str(regenerated_path),
+        str(patch_path),
         cwd=project,
     )
     assert submitted.returncode == 0, submitted.stderr
+    submitted_payload = json.loads(submitted.stdout)
+    assert submitted_payload["kind"] == "rule_patch"
+    assert submitted_payload["result"]["ingested"] is True
+    assert submitted_payload["result"]["updated_rules"] == []
+    assert submitted_payload["result"]["added_rules"] == ["BR-02"]
+    partial_analysis = json.loads(
+        (workspace / "rule-analysis.json").read_text(encoding="utf-8")
+    )
+    assert [rule["rule_id"] for rule in partial_analysis["rules"]] == [
+        "BR-01",
+        "BR-02",
+    ]
+    assert partial_analysis["rules"][0] == base_analysis["rules"][0]
+    assert (workspace / "consistency.input.json").is_file()
     finish_consistency(CLI, workspace, tmp_path)
     finalized = run_cli(
         "finish",
@@ -4398,6 +4415,243 @@ def test_confirm_small_issue_regenerates_final_rules(
     )
     assert manifest["package_status"] == "complete"
     assert manifest["confirmations"]["applied"] == 1
+
+
+def test_confirm_patch_reuses_reviewed_images_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    requirements = project / "requirements.md"
+    requirements.write_text(
+        "# 订单\n\n## 金额\n\n订单金额必须大于 10。\n\n![流程图](flow.png)\n",
+        encoding="utf-8",
+    )
+    (project / "flow.png").write_bytes(b"flow-image")
+    started = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirements),
+        "--analysis-id",
+        "confirm-image-01",
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = (
+        project / ".requirement-rules" / "runs" / "confirm-image-01"
+    )
+    context = json.loads(
+        (workspace / "context.json").read_text(encoding="utf-8")
+    )
+    document = context["documents"][0]
+    section = next(
+        item for item in document["sections"] if item["text"].strip()
+    )
+    image = json.loads(
+        (workspace / "images.json").read_text(encoding="utf-8")
+    )["images"][0]
+    observations = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "images": [
+            {
+                "image_id": image["image_id"],
+                "sha256": image["sha256"],
+                "content_kind": "flow_diagram",
+                "relevance": "rule_bearing",
+                "confidence": 0.98,
+                "observations_zh": "流程图显示订单可以取消。",
+                "candidate_rules": [
+                    {
+                        "text": "订单可以取消。",
+                        "type": "business_constraint",
+                        "entities": ["订单"],
+                        "fields": ["status"],
+                        "constraints": [],
+                        "relations": [],
+                    }
+                ],
+                "complete": True,
+                "uncertainty": [],
+            }
+        ],
+    }
+    observations_path = tmp_path / "image-observations.json"
+    observations_path.write_text(
+        json.dumps(observations, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted_images = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(observations_path),
+        cwd=project,
+    )
+    assert submitted_images.returncode == 0, submitted_images.stderr
+    draft = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "一条订单金额规则。",
+        "rules": [
+            {
+                "rule_id": "BR-01",
+                "text": "订单金额必须大于 10。",
+                "source": {
+                    "doc": document["doc"],
+                    "section": section["path"],
+                    "quote": "订单金额必须大于 10。",
+                    "kind": "explicit",
+                },
+            }
+        ],
+        "questions": [
+            {
+                "id": "Q-01",
+                "text": "金额是否包含运费？",
+                "reason": "需求未说明金额口径。",
+                "impact": "影响金额规则。",
+                "source": f"{document['doc']}#{section['path']}",
+                "related_rule_ids": ["BR-01"],
+            }
+        ],
+        "gaps": [],
+        "conflicts": [],
+    }
+    draft_path = tmp_path / "rule-analysis.json"
+    draft_path.write_text(
+        json.dumps(draft, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted_rules = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(draft_path),
+        cwd=project,
+    )
+    assert submitted_rules.returncode == 0, submitted_rules.stderr
+    finish_consistency(CLI, workspace, tmp_path)
+    questions = json.loads(
+        (workspace / "questions.json").read_text(encoding="utf-8")
+    )
+    issue = questions["issues"][0]
+    confirmations = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "question_set_sha256": questions["question_set_sha256"],
+        "confirmed_by": "产品经理",
+        "answers": [
+            {
+                "question_id": issue["id"],
+                "fingerprint": issue["fingerprint"],
+                "answer": "金额包含运费。",
+            }
+        ],
+    }
+    confirmations_path = tmp_path / "confirmations.json"
+    confirmations_path.write_text(
+        json.dumps(confirmations, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    confirmed = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(confirmations_path),
+        cwd=project,
+    )
+    assert confirmed.returncode == 0, confirmed.stderr
+    base = json.loads(
+        (workspace / "confirmation-base.json").read_text(encoding="utf-8")
+    )
+    assert any(item.get("image_id") == image["image_id"] for item in base["rules"])
+    confirmation_context = json.loads(
+        (workspace / "confirmation-context.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert confirmation_context["images"] == []
+    assert confirmation_context["reviewed_images"][0]["decision"] == "accept"
+    assert any(
+        f"图片 {image['image_id']}" in item.get("path", "")
+        for item in confirmation_context["documents"][0]["sections"]
+    )
+    prompt = (workspace / "prompt" / "rule-analysis.md").read_text(
+        encoding="utf-8"
+    )
+    assert "不需要也不应重新查看原图" in prompt
+
+    patch = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "补充确认金额口径。",
+        "rule_updates": [
+            {
+                "rule_id": "BR-03",
+                "text": "订单金额包含运费。",
+                "type": "calculation",
+                "source": {
+                    "kind": "confirmed",
+                    "doc": "confirmations.json",
+                    "section": issue["id"],
+                    "question_id": issue["id"],
+                    "fingerprint": issue["fingerprint"],
+                    "quote": "金额包含运费。",
+                    "based_on": {
+                        "doc": document["doc"],
+                        "section": section["path"],
+                        "quote": "订单金额必须大于 10。",
+                    },
+                },
+                "authority": "A",
+            }
+        ],
+        "rule_removals": [],
+        "questions": [],
+        "gaps": [],
+        "conflicts": [],
+    }
+    patch_path = tmp_path / "rule-analysis.patch.json"
+    patch_path.write_text(
+        json.dumps(patch, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    patched = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(patch_path),
+        cwd=project,
+    )
+    assert patched.returncode == 0, patched.stderr
+    consistency_input = json.loads(
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
+    )
+    image_section = f"图片 {image['image_id']}（视觉转写）"
+    assert sum(
+        1
+        for rule in consistency_input["rules"]
+        if rule.get("source_section") == image_section
+    ) == 1
+    assert len(
+        {rule["rule_id"] for rule in consistency_input["rules"]}
+    ) == len(consistency_input["rules"])
+    finish_consistency(CLI, workspace, tmp_path)
+    finalized = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finalized.returncode == 0, finalized.stderr
+    assert json.loads(finalized.stdout)["package_status"] == "complete"
 
 
 def test_confirm_accepts_filled_questions_xlsx_and_rejects_stale_input(
