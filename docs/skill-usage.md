@@ -21,7 +21,7 @@ $requirement-refiner 分析这个需求：<需求URL或本地路径>
 
 **2. 看问题清单和评审建议**
 
-分析完先看 `questions.md` 和 `review-recommendation.json`。每条问题都带关联规则和原文证据，方便回到原文核对：
+分析完先看 `待确认问题清单.md` 和 `评审建议.json`。每条问题都带关联规则、原文位置和原文证据，方便回到原文核对：
 
 - 没有阻塞问题时直接定稿。
 - 少量局部问题（默认建议 1–3 个阻塞问题，且没有阻塞性冲突）建议直接确认后定稿。
@@ -38,7 +38,7 @@ $requirement-refiner 分析这个需求：<需求URL或本地路径>
   Q-01：<确认结果>
   ```
 
-  Agent 会把答案记录到 `confirmations.json`，只增量更新受影响规则、复用未修改规则和已有图片评审，再执行一次完整一致性扫描并输出 `rules.final.*`。
+  Agent 会把答案记录到 `确认记录.json`，只增量更新受影响规则、复用未修改规则和已有图片评审，再执行一次完整一致性扫描并输出 `最终规则.*`。
 
 - 需求要改：修改原需求文档，再重新分析（同一条指令，传同一个路径）。内容变了会自动生成新版本并对比上一版。
 
@@ -61,12 +61,12 @@ $requirement-refiner 分析这个需求：<需求URL或本地路径>
 
 | 文件 | 用途 |
 |---|---|
-| `review-recommendation.json` | 确认定稿或需求修订的建议 |
-| `questions.md` / `questions.xlsx` | 待确认问题及可在 Excel/WPS 中填写的确认答案 |
-| `confirmations.json` | 确认结果、确认人和时间的记录 |
-| `rules.draft.md` / `rules.draft.json` | 未定稿规则草稿 |
-| `rules.final.md` / `rules.final.json` | 无阻塞问题时的最终规则 |
-| `archive.json` | 明确接受未决问题时的归档记录 |
+| `评审建议.json` | 确认定稿或需求修订的建议 |
+| `待确认问题清单.md` / `待确认问题清单.xlsx` | 待确认问题及可在 Excel/WPS 中填写的确认答案 |
+| `确认记录.json` | 确认结果、确认人和时间的记录 |
+| `规则草稿.md` / `规则草稿.json` | 未定稿规则草稿 |
+| `最终规则.md` / `最终规则.json` | 无阻塞问题时的最终规则 |
+| `归档记录.json` | 明确接受未决问题时的归档记录 |
 
 ## 二、业务用例：business-test-case-design
 

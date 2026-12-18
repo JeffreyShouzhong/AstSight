@@ -16,7 +16,7 @@
 
 只有提示词明确提供已确认答案时才能使用：
 
-- `source.doc="confirmations.json"`，`source.section` 填问题编号；
+- `source.doc="确认记录.json"`，`source.section` 填问题编号；
 - 用 `source.question_id` 和/或 `source.fingerprint` 指向确认记录；
 - `source.quote` 必须是确认答案中的逐字片段；
 - 同时依赖需求原文时，在 `source.based_on` 保留原文的 `doc` / `section` / `quote`；
@@ -28,6 +28,7 @@
 - `sections_collapsed:<doc>`：整篇只有一个大 section，禁止用整篇充当 quote；每条 quote 只覆盖规则所需最小片段，并输出 `kind=document_structure` gap。
 - `section_path_flat:<doc>`：缺少标题层级，规则与章节映射不可靠；同样输出 `document_structure` gap，不得把流程图/范围清单当详细规则来源。
 - `declared_scope_uncovered:<doc>`：声明覆盖但正文没有对应功能小节；每个缺失页面输出 `document_structure` gap（`check_dimension=normal_flow`），不得臆测详细规则。
+- `duplicate_section_path:<doc>#<path>`：存在同名章节；同一个 path 可凭 quote 精确定位，编号唯一时优先用 `number`，仍应在 `summary` 提醒证据定位存在重复标题。
 
 ## 三分流判据
 
@@ -54,8 +55,9 @@
 - `A`：文档显式写明且含具体数字、枚举、状态码、错误码或字段定义；具体值必须逐字出现在 `quote` 中。`A` 还必须满足：性能/容量带测量条件、数值是 `constraint`、不是清单/流程/背景、主体明确；任一不满足降为 `B`。
 - `B`：需要一步业务推断，或显式约束缺少具体值；标 `source.kind=inferred`。不得输出 `C`/`D`。
 - `CONFIG.*`、示例值、估算值不得写成固定值；一条规则同时含固定阈值和示例时拆分，或把示例留在「如……」。缺值不要用行业默认补齐，标 B、加 `【待确认：需求未定义】` 并进入 `questions`/`gaps`。
-- 规则文本中的数字、反引号内容、错误码，以及 `constraints.values` / `error_code` / `pattern`，都必须逐字出现在 `source.quote` 中；只出现在本 section 其他位置也算未落地，缺失则整条拒绝。
+- 规则文本中的数字（含中文数字）、反引号内容、错误码，以及 `constraints.values` / `error_code` / `pattern`，都必须逐字出现在 `source.quote` 中；数字按完整数字边界匹配，`50` 不得命中 `150`，只出现在本 section 其他位置也算未落地，缺失则整条拒绝。
 - 枚举写进 `constraints`（`operator=in`）并放在反引号里；`in`/`not_in` 必须显式给出 `exhaustive`。`values` 每项只放最小判定 token，保持原文写法（如 `X/x`、单位“分”），不放句子、派生表达式、SQL 或英文别名；禁止自造正则。布尔字段按原文判定词，不写 `true`/`false`。`operator=other` 时 `values` 必须为空。表达不了就留空结构化字段，把语义写进 `text`；连语义也不足时进入 `gaps`。
+- 同一字段的 `min`/`max` 比较值应使用相同单位；不同单位或无法解析为数值时，框架不会臆测大小关系，而是记录 warning。
 
 ## 执行顺序
 
@@ -138,13 +140,17 @@
 
 - `conflict` 必须能复现为「A 说 X，B 说 not-X」；先查术语底稿；`severity` 必须对应后果链，不确定用 `null`/`minor`，不要冒充 `silent`。
 - `question` 只用于需要业务决策或外部事实的情况；答案已在文档（含定义/附录）中的不得提问，文档没写的进入 `gaps`。
+- `questions[].suggested_resolution`、`gaps[].suggested_resolution`、`conflicts[].suggested_resolution` 是给确认清单的候选处理方案，不是已确认结论，也不能冒充需求原文或规则。只有在现有证据足以给出具体方案时填写；没有依据时留空，不得为了填表而编造。
 
 ## 输出语义约束
 
 - 只输出单个 JSON object，不要 Markdown 围栏或解释文字；实际结构以随提示提供的 JSON Schema 为准。
 - `text` 为 1–500 字的一句话，需体现条件与结果；`type`、`impact`、`priority`、`authority` 使用 schema 枚举。
+- `rule_id` 按输出顺序必须从 `BR-01` 连续编号；完全相同的规则会按规则指纹合并并记 warning，不能靠重复编号绕过。
 - `entities` / `fields` 各不超过 50 项；`constraints` 最多 50 项，`field` 必填；`values` 最多 20 项；同字段同条件的不同错误码会触发框架冲突。
 - `questions[].source` 使用 `doc#section`，`questions[].related_rule_ids`、`gaps[].affected_rule_ids`、`conflicts[].rule_ids` 填本次输出中的关联规则；`gaps[].check_dimension` 使用上述 12 维度枚举；`conflicts[].rule_ids` 会在输出中换算为 `rule_key`。
+- `questions[].id` 必须唯一，`questions[].text` 不得为空；`gaps[].kind` 只允许 `implicit/missing/document_structure/tech_choice`，`desc` 与 `reason` 不得为空，`implicit/missing` 必须填写 `check_dimension`。
+- `gaps[].blocking`：会阻止最终规则定稿的缺口标 `true`，例如结构缺陷或核心权限、并发、幂等、安全缺失；明确不适用或低优先级展示项标 `false`。未提供时，`kind=document_structure` 及 `kind=missing` 且 `check_dimension` 属于权限/并发/幂等/安全的缺口按阻塞处理。
 - `relations` 只在文档明确写出相等/大小/计算关系时使用，最多 20 项；不要顺手补公式。表达式只允许 `$response`、`$request`、`$step` 与 `$op`，`$op` 仅允许 `len/sum/avg/min/max/count_distinct/pluck/add/sub/mul/div`。
 - `$request` 只表示本次请求；`$step` 只表示另一动作/接口的响应，格式 `<alias>.<field>`；没有“上一个动作请求字段”节点，表达不了就进 gap/question。
 - `pluck` 第二个参数只能是单个字段名；比例公式按原文顺序展开，不自行约分；无具体字段的“平均/最大/最小/去重数”进 gap，不猜字段。
@@ -181,3 +187,4 @@
 19. `rules[].type` 只从六个规则类型选；权限/安全/幂等/并发属于 `check_dimension`。
 20. 每条规则必须有连续 `rule_id`；所有规则引用只能指向本次实际输出。
 21. 已确认答案只能通过 `source.kind=confirmed` 进入规则；不得伪装成原文，也不得重复提出已确认问题。
+22. `suggested_resolution` 只是给确认清单的候选方案，不是确认结论；没有证据时留空，不得编造。

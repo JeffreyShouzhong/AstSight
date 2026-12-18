@@ -23,7 +23,9 @@
 
 前提链和口径链必须按业务流转手工串联，不能只靠字段词面匹配；它们能发现字段名不同但结论互相矛盾的问题。
 
-数量要求：至少 `max(8, 规则数 ÷ 10)` 组，且六个维度都必须有组；规则数不足时，每个维度至少有明确说明。分组完成后在 `groups[]` 标 `dimension`，说明每个维度的覆盖情况；某维度为空须在 `summary` 解释原因。
+`groups[].dimension` 分别使用 `field`、`entity`、`action`、`metric`、`premise_chain`、`caliber_chain`。
+
+数量要求：规则数达到 8 条时，至少 `max(8, ceil(规则数 ÷ 10))` 组；每组至少 2 条不同规则。六个维度应各有组；某维度为空必须在 `summary` 明确说明。规则数不足 8 条时，可不凑组，但六个维度都要在 `summary` 说明。
 
 ## 第二步：逐组检查四类关系
 
@@ -58,9 +60,9 @@
 - `schema_version=1`
 - `context_id` 照抄输入
 - `summary`：扫描规则数、组数、冲突数、问题数，并说明未覆盖的维度或孤立规则
-- `groups[]`：`key`、`dimension`（`field/entity/action/metric`）、`rule_ids`、`relations_checked`、`conclusion`（`conflict/question/clean`）、`note`，`key` 与 `note` 为字符串
-- `conflicts[]`：`topic`、`kind`、`severity`、`rule_ids`、`reason`
-- `questions[]`：`id`、`text`、`reason`、`impact`、`related_rule_ids`
+- `groups[]`：`key`、`dimension`（`field/entity/action/metric/premise_chain/caliber_chain`）、`rule_ids`、`relations_checked`、`conclusion`（`conflict/question/clean`）、`note`，`key` 与 `note` 为字符串
+- `conflicts[]`：`topic`、`kind`、`severity`、`rule_ids`、`reason`，可选 `suggested_resolution`
+- `questions[]`：`id`、`text`、`reason`、`impact`、`related_rule_ids`，可选 `suggested_resolution`
 
 字段约束：
 
@@ -69,6 +71,7 @@
 - `conflicts[].severity`：`loss` / `silent` / `rights` / `untestable` / `minor`；
 - `conflicts[].rule_ids` 必须对应输入规则，至少两条（`unreachable` 可一条）；
 - `questions[].related_rule_ids` 填被阻塞的规则；
+- `suggested_resolution` 只填写有明确依据的候选处理方案，供 `待确认问题清单.xlsx` 参考；没有把握就不填，不得冒充确认结论；
 - `groups` 必须覆盖所有规则；每条规则至少出现在一组，或在 `summary` 解释为什么孤立；
 - 已有 `conflicts/questions/gaps` 的主题不得重复输出。
 

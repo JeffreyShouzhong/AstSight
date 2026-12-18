@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import threading
+import xml.etree.ElementTree as ET
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -60,15 +61,22 @@ def finish_consistency(
     assert "quote" not in serialized_input
     assert "http://" not in serialized_input
     assert "https://" not in serialized_input
-    scan = {
-        "schema_version": 1,
-        "context_id": source["context_id"],
-        "summary": "固定夹具扫描。",
-        "groups": [
+    rule_ids = [rule["rule_id"] for rule in source["rules"]]
+    dimensions = [
+        "field",
+        "entity",
+        "action",
+        "metric",
+        "premise_chain",
+        "caliber_chain",
+    ]
+    if len(rule_ids) >= 8:
+        group_count = max(8, (len(rule_ids) + 9) // 10)
+        groups = [
             {
-                "key": rule["rule_id"],
-                "dimension": "entity",
-                "rule_ids": [rule["rule_id"]],
+                "key": f"fixture-{index + 1:02d}",
+                "dimension": dimensions[index % len(dimensions)],
+                "rule_ids": rule_ids,
                 "relations_checked": [
                     "mutual_exclusion",
                     "redundancy",
@@ -76,10 +84,26 @@ def finish_consistency(
                     "mismatch",
                 ],
                 "conclusion": "clean",
-                "note": "固定夹具单规则组。",
+                "note": "固定夹具分组。",
             }
-            for rule in source["rules"]
-        ],
+            for index in range(group_count)
+        ]
+        summary = (
+            "固定夹具扫描；field、entity、action、metric、"
+            "premise_chain、caliber_chain 六个维度均已覆盖。"
+        )
+    else:
+        groups = []
+        summary = (
+            "固定夹具扫描；field、entity、action、metric、"
+            "premise_chain、caliber_chain 六个维度均无成组关系；"
+            f"孤立规则：{','.join(rule_ids)}。"
+        )
+    scan = {
+        "schema_version": 1,
+        "context_id": source["context_id"],
+        "summary": summary,
+        "groups": groups,
         "conflicts": [],
         "questions": [],
     }
@@ -232,7 +256,10 @@ def test_consistency_validation_enforces_group_coverage_and_output_contract() ->
     valid = {
         "schema_version": 1,
         "context_id": "context-01",
-        "summary": "覆盖两条规则。",
+        "summary": (
+            "field 已分组；entity/action/metric/premise_chain/caliber_chain "
+            "均已说明无额外关系；覆盖 BR-01、BR-02。"
+        ),
         "groups": [
             {
                 "key": "order.status",
@@ -252,13 +279,24 @@ def test_consistency_validation_enforces_group_coverage_and_output_contract() ->
         "questions": [],
     }
     assert module._validate_consistency(valid, source) == []
+    for dimension in ("premise_chain", "caliber_chain"):
+        extended = json.loads(json.dumps(valid, ensure_ascii=False))
+        extended["groups"][0]["dimension"] = dimension
+        assert module._validate_consistency(extended, source) == []
 
     explained = json.loads(json.dumps(valid, ensure_ascii=False))
-    explained["summary"] = "BR-01 与 BR-02 均为孤立规则，无可比较关系。"
+    explained["summary"] = (
+        "BR-01 与 BR-02 均为孤立规则；field、entity、action、metric、"
+        "premise_chain、caliber_chain 六个维度均无成组关系。"
+    )
     explained["groups"] = []
     assert module._validate_consistency(explained, source) == []
 
     invalid = json.loads(json.dumps(valid, ensure_ascii=False))
+    invalid["summary"] = (
+        "field/entity/action/metric/premise_chain/caliber_chain "
+        "已说明；仅覆盖 BR-01。"
+    )
     invalid["groups"] = [
         {
             "key": "broken.group",
@@ -297,6 +335,61 @@ def test_consistency_validation_enforces_group_coverage_and_output_contract() ->
     assert "conflicts[0].severity is unsupported: 'not-a-severity'" in errors
     assert "conflicts[0] must reference at least two rules" in errors
     assert "questions[0] references unknown rule ids: ['BR-99']" in errors
+
+
+def test_framework_conflicts_parse_units_and_warn_on_incomparable_values() -> None:
+    module = load_cli_module()
+
+    def rule(rule_id: str, operator: str, value: str) -> dict:
+        return {
+            "rule_id": rule_id,
+            "text": "金额约束",
+            "source": {"doc": "doc.md", "section": "金额", "quote": "金额"},
+            "constraints": [
+                {
+                    "field": "amount",
+                    "operator": operator,
+                    "values": [value],
+                    "condition": "",
+                    "error_code": "",
+                    "exhaustive": None,
+                }
+            ],
+        }
+
+    evidence = [
+        {"rule_id": "BR-01", "rule_key": "k1"},
+        {"rule_id": "BR-02", "rule_key": "k2"},
+    ]
+    conflicts, warnings = module._framework_conflicts(
+        [rule("BR-01", "min", "100元"), rule("BR-02", "max", "50元")],
+        evidence,
+    )
+    assert len(conflicts) == 1
+    assert "100元" in conflicts[0]["reason"]
+    assert warnings == []
+
+    conflicts, warnings = module._framework_conflicts(
+        [rule("BR-01", "min", "1,000"), rule("BR-02", "max", "500")],
+        evidence,
+    )
+    assert len(conflicts) == 1
+    assert "1,000" in conflicts[0]["reason"]
+    assert warnings == []
+
+    conflicts, warnings = module._framework_conflicts(
+        [rule("BR-01", "min", "100元"), rule("BR-02", "max", "50分")],
+        evidence,
+    )
+    assert conflicts == []
+    assert any("incompatible units" in item for item in warnings)
+
+    conflicts, warnings = module._framework_conflicts(
+        [rule("BR-01", "min", "X/x"), rule("BR-02", "max", "50")],
+        evidence,
+    )
+    assert conflicts == []
+    assert any("non-numeric min/max values" in item for item in warnings)
 
 
 def test_installed_skill_can_initialize_analysis_workspace(tmp_path: Path) -> None:
@@ -564,9 +657,9 @@ def test_markdown_url_produces_rule_analysis_review_package(tmp_path: Path) -> N
         assert finalize.returncode == 0, finalize.stderr
 
         main_draft = json.loads(
-            (workspace / "rules.draft.json").read_text(encoding="utf-8")
+            (workspace / "规则草稿.json").read_text(encoding="utf-8")
         )
-        review = (workspace / "rules.draft.md").read_text(encoding="utf-8")
+        review = (workspace / "规则草稿.md").read_text(encoding="utf-8")
         manifest = json.loads(
             (workspace / "manifest.json").read_text(encoding="utf-8")
         )
@@ -579,7 +672,7 @@ def test_markdown_url_produces_rule_analysis_review_package(tmp_path: Path) -> N
         assert manifest["stages"]["validate"]["status"] == "complete"
         assert "context.json" in manifest["stages"]["collect"]["artifacts"]
         assert "rule-analysis.json" in manifest["stages"]["rule_analysis"]["artifacts"]
-        assert "rules.draft.json" in manifest["stages"]["finalize"]["artifacts"]
+        assert "规则草稿.json" in manifest["stages"]["finalize"]["artifacts"]
     finally:
         server.shutdown()
         server.server_close()
@@ -840,12 +933,12 @@ def test_complete_rule_analysis_contract_creates_bilingual_evidence_and_conflict
     assert finalize.returncode == 0, finalize.stderr
 
     main_draft = json.loads(
-        (workspace / "rules.draft.json").read_text(encoding="utf-8")
+        (workspace / "规则草稿.json").read_text(encoding="utf-8")
     )
     evidence = json.loads(
         (workspace / "evidence.json").read_text(encoding="utf-8")
     )
-    review = (workspace / "rules.draft.md").read_text(encoding="utf-8")
+    review = (workspace / "规则草稿.md").read_text(encoding="utf-8")
     assert main_draft["rules"][0]["type"] == "business_constraint"
     assert main_draft["rules"][3]["source"]["kind"] == "inferred"
     assert "quote_zh" not in main_draft["rules"][0]["source"]
@@ -1211,7 +1304,7 @@ def test_accepted_image_rule_is_merged_with_synthetic_source(
         assert finalize.returncode == 0, finalize.stderr
 
         main_draft = json.loads(
-            (workspace / "rules.draft.json").read_text(encoding="utf-8")
+            (workspace / "规则草稿.json").read_text(encoding="utf-8")
         )
         image_evidence = json.loads(
             (workspace / "image-evidence.json").read_text(encoding="utf-8")
@@ -1364,8 +1457,10 @@ def test_long_document_chunks_merge_without_truncation_or_duplicate_ids(
         "questions": [],
         "gaps": [
             {
+                    "kind": "missing",
                 "desc": "数量上限未定义。",
                 "reason": "只给出了下限。",
+                    "check_dimension": "boundary",
                 "affected_rule_ids": ["SRC-01"],
             }
         ],
@@ -1610,8 +1705,8 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
         check=False,
     )
     assert first_finalize.returncode == 0, first_finalize.stderr
-    assert (workspace / "rules.draft.json").is_file()
-    assert (workspace / "rules.draft.md").is_file()
+    assert (workspace / "规则草稿.json").is_file()
+    assert (workspace / "规则草稿.md").is_file()
 
     consistency_input_path = workspace / "consistency.input.json"
     consistency_input_text = consistency_input_path.read_text(encoding="utf-8")
@@ -1652,8 +1747,8 @@ def test_failed_finalize_removes_previous_valid_draft(tmp_path: Path) -> None:
         check=False,
     )
     assert failed_finalize.returncode == 2
-    assert not (workspace / "rules.draft.json").exists()
-    assert not (workspace / "rules.draft.md").exists()
+    assert not (workspace / "规则草稿.json").exists()
+    assert not (workspace / "规则草稿.md").exists()
     manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["package_status"] == "invalid"
 
@@ -2339,22 +2434,11 @@ def test_review_markdown_shows_consistency_and_unresolved_images(
     scan = {
         "schema_version": 1,
         "context_id": source["context_id"],
-        "summary": "发现一条不可达风险。",
-        "groups": [
-            {
-                "key": "order.status",
-                "dimension": "field",
-                "rule_ids": [rule_id],
-                "relations_checked": [
-                    "mutual_exclusion",
-                    "redundancy",
-                    "gap",
-                    "mismatch",
-                ],
-                "conclusion": "conflict",
-                "note": "状态规则无法与图片规则闭环。",
-            }
-        ],
+        "summary": (
+            "发现一条不可达风险；field、entity、action、metric、"
+            f"premise_chain、caliber_chain 均已说明；覆盖 {rule_id}。"
+        ),
+        "groups": [],
         "conflicts": [
             {
                 "topic": "CONSISTENCY-CONFLICT",
@@ -2408,7 +2492,7 @@ def test_review_markdown_shows_consistency_and_unresolved_images(
         check=False,
     )
     assert finalize.returncode == 0, finalize.stderr
-    markdown = (workspace / "rules.draft.md").read_text(encoding="utf-8")
+    markdown = (workspace / "规则草稿.md").read_text(encoding="utf-8")
     assert "CONSISTENCY-CONFLICT" in markdown
     assert "CONSISTENCY-QUESTION" in markdown
     assert "未决图片" in markdown
@@ -2499,8 +2583,8 @@ def test_collect_is_cached_and_force_invalidates_downstream(
         json.dumps(manifest, ensure_ascii=False),
         encoding="utf-8",
     )
-    (workspace / "rules.draft.json").write_text("{}", encoding="utf-8")
-    (workspace / "rules.draft.md").write_text("stale", encoding="utf-8")
+    (workspace / "规则草稿.json").write_text("{}", encoding="utf-8")
+    (workspace / "规则草稿.md").write_text("stale", encoding="utf-8")
 
     forced = subprocess.run(
         [
@@ -2524,8 +2608,8 @@ def test_collect_is_cached_and_force_invalidates_downstream(
     assert refreshed["stages"]["consistency"]["status"] == "pending"
     assert refreshed["stages"]["validate"]["status"] == "pending"
     assert refreshed["stages"]["finalize"]["status"] == "pending"
-    assert not (workspace / "rules.draft.json").exists()
-    assert not (workspace / "rules.draft.md").exists()
+    assert not (workspace / "规则草稿.json").exists()
+    assert not (workspace / "规则草稿.md").exists()
 
 
 def test_local_directory_with_single_document_collects_relative_images(
@@ -2918,22 +3002,11 @@ def test_single_consistency_scan_is_prepared_automatically(
     scan = {
         "schema_version": 1,
         "context_id": source["context_id"],
-        "summary": "单次扫描无冲突。",
-        "groups": [
-            {
-                "key": "order.status",
-                "dimension": "field",
-                "rule_ids": [rule_id],
-                "relations_checked": [
-                    "mutual_exclusion",
-                    "redundancy",
-                    "gap",
-                    "mismatch",
-                ],
-                "conclusion": "clean",
-                "note": "单条规则。",
-            }
-        ],
+        "summary": (
+            "单次扫描无冲突；field、entity、action、metric、"
+            f"premise_chain、caliber_chain 均已说明；覆盖 {rule_id}。"
+        ),
+        "groups": [],
         "conflicts": [],
         "questions": [],
     }
@@ -3561,22 +3634,11 @@ def test_simplified_start_initializes_and_collects(tmp_path: Path) -> None:
     initial_scan = {
         "schema_version": 1,
         "context_id": context["context_id"],
-        "summary": "单次扫描无冲突。",
-        "groups": [
-            {
-                "key": "order.status",
-                "dimension": "field",
-                "rule_ids": [rule_id],
-                "relations_checked": [
-                    "mutual_exclusion",
-                    "redundancy",
-                    "gap",
-                    "mismatch",
-                ],
-                "conclusion": "clean",
-                "note": "单条规则。",
-            }
-        ],
+        "summary": (
+            "单次扫描无冲突；field、entity、action、metric、"
+            f"premise_chain、caliber_chain 均已说明；覆盖 {rule_id}。"
+        ),
+        "groups": [],
         "conflicts": [],
         "questions": [],
     }
@@ -3774,22 +3836,11 @@ def test_submit_combined_analysis_ingests_images_before_rule_analysis(
     initial_scan = {
         "schema_version": 1,
         "context_id": context["context_id"],
-        "summary": "组合分析单次扫描。",
-        "groups": [
-            {
-                "key": "order.status",
-                "dimension": "entity",
-                "rule_ids": [rule_id],
-                "relations_checked": [
-                    "mutual_exclusion",
-                    "redundancy",
-                    "gap",
-                    "mismatch",
-                ],
-                "conclusion": "clean",
-                "note": "单条已确认图片规则。",
-            }
-        ],
+        "summary": (
+            "组合分析单次扫描；field、entity、action、metric、"
+            f"premise_chain、caliber_chain 均已说明；覆盖 {rule_id}。"
+        ),
+        "groups": [],
         "conflicts": [],
         "questions": [],
     }
@@ -4018,10 +4069,62 @@ def test_question_bundle_and_archive_without_requirement_revision(
     )
     assert submitted.returncode == 0, submitted.stderr
     finish_consistency(installed_cli, workspace, tmp_path)
-    assert (workspace / "questions.json").is_file()
-    assert (workspace / "questions.md").is_file()
-    assert (workspace / "questions.xlsx").is_file()
+    assert (workspace / "待确认问题清单.json").is_file()
+    assert (workspace / "待确认问题清单.md").is_file()
+    assert "# 待确认问题清单" in (
+        workspace / "待确认问题清单.md"
+    ).read_text(encoding="utf-8")
+    xlsx_path = workspace / "待确认问题清单.xlsx"
+    assert xlsx_path.is_file()
+    assert not (workspace / "questions.xlsx").exists()
     assert not (workspace / "questions.csv").exists()
+    rows = load_cli_module()._read_xlsx_rows(xlsx_path)
+    headers = rows[0]
+    assert headers == [
+        "问题编号",
+        "问题类型",
+        "问题",
+        "原因",
+        "影响",
+        "关联规则",
+        "原文位置",
+        "原文证据",
+        "是否阻塞",
+        "问题指纹",
+        "推荐处理",
+        "建议确认方案",
+        "确认状态",
+        "确认方案",
+        "确认人",
+        "确认时间",
+        "备注",
+    ]
+    with zipfile.ZipFile(xlsx_path) as archive:
+        sheet_root = ET.fromstring(
+            archive.read("xl/worksheets/sheet1.xml")
+        )
+    namespaces = {
+        "x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    }
+    validations = sheet_root.findall(
+        "x:dataValidations/x:dataValidation",
+        namespaces,
+    )
+    assert len(validations) == 1
+    assert validations[0].attrib["sqref"] == "M2:M2"
+    formula = validations[0].find("x:formula1", namespaces)
+    assert formula is not None
+    assert formula.text == '"未确认,已确认,需修改需求,暂缓"'
+    location = rows[1][headers.index("原文位置")]
+    evidence = rows[1][headers.index("原文证据")]
+    assert rows[1][headers.index("问题类型")] == "待确认问题"
+    assert rows[1][headers.index("是否阻塞")] == "是"
+    assert rows[1][headers.index("推荐处理")] == "建议直接确认"
+    assert rows[1][headers.index("建议确认方案")] == ""
+    assert rows[1][headers.index("确认状态")] == "未确认"
+    assert location != "未定位到原文"
+    assert "requirements.md" in location
+    assert "订单金额必须大于 10" in evidence
 
     archived = subprocess.run(
         [
@@ -4046,7 +4149,9 @@ def test_question_bundle_and_archive_without_requirement_revision(
     archived_payload = json.loads(archived.stdout)
     assert archived_payload["package_status"] == "archived"
     assert archived_payload["archived"] is True
-    archive = json.loads((workspace / "archive.json").read_text(encoding="utf-8"))
+    archive = json.loads(
+        (workspace / "归档记录.json").read_text(encoding="utf-8")
+    )
     assert archive["archived_by"] == "产品经理"
     assert archive["decision"] == "accepted_without_requirement_revision"
     assert any("金额是否包含运费" in item["text"] for item in archive["open_issues"])
@@ -4081,7 +4186,7 @@ def test_version_comparison_reports_resolved_new_and_persisting_issues(
         ["BR-01"],
         "rule_analysis",
     )
-    (parent / "questions.json").write_text(
+    (parent / "待确认问题清单.json").write_text(
         json.dumps(
             {
                 "version_label": "v001-parent",
@@ -4130,7 +4235,7 @@ def test_version_comparison_reports_resolved_new_and_persisting_issues(
     }
     module._write_question_bundle(current, manifest, {})
     comparison = json.loads(
-        (current / "version-comparison.json").read_text(encoding="utf-8")
+        (current / "版本对比.json").read_text(encoding="utf-8")
     )
     assert [item["text"] for item in comparison["resolved"]] == ["旧问题"]
     assert [item["text"] for item in comparison["new"]] == ["新问题"]
@@ -4144,6 +4249,8 @@ def _start_order_workspace(
     tmp_path: Path,
     *,
     question_count: int = 1,
+    draft_gaps: list[dict] | None = None,
+    suggested_resolution: str = "",
 ) -> tuple[Path, Path, dict, dict, Path]:
     project = tmp_path / "project"
     project.mkdir()
@@ -4175,6 +4282,7 @@ def _start_order_workspace(
             "impact": "影响边界规则。",
             "source": f"{document['doc']}#{section['path']}",
             "related_rule_ids": [],
+            "suggested_resolution": suggested_resolution,
         }
         for index in range(1, question_count + 1)
     ]
@@ -4195,7 +4303,7 @@ def _start_order_workspace(
             }
         ],
         "questions": questions,
-        "gaps": [],
+        "gaps": draft_gaps or [],
         "conflicts": [],
     }
     draft_path = tmp_path / "rule-analysis.json"
@@ -4216,6 +4324,28 @@ def _start_order_workspace(
     return project, workspace, context, document, requirements
 
 
+def _write_filled_questions_xlsx(
+    module,
+    workspace: Path,
+    tmp_path: Path,
+    *,
+    status: str,
+    answer: str = "",
+    reviewer: str = "",
+    note: str = "",
+    filename: str = "filled-questions.xlsx",
+) -> tuple[Path, list[list[str]]]:
+    rows = module._read_xlsx_rows(workspace / "待确认问题清单.xlsx")
+    headers = rows[0]
+    rows[1][headers.index("确认状态")] = status
+    rows[1][headers.index("确认方案")] = answer
+    rows[1][headers.index("确认人")] = reviewer
+    rows[1][headers.index("备注")] = note
+    output = tmp_path / filename
+    module._write_xlsx_rows(output, headers, rows[1:])
+    return output, rows
+
+
 def test_many_questions_recommend_requirement_revision(
     tmp_path: Path,
 ) -> None:
@@ -4232,7 +4362,7 @@ def test_many_questions_recommend_requirement_revision(
     assert finalized.returncode == 0, finalized.stderr
     payload = json.loads(finalized.stdout)
     recommendation = json.loads(
-        (workspace / "review-recommendation.json").read_text(
+        (workspace / "评审建议.json").read_text(
             encoding="utf-8"
         )
     )
@@ -4241,11 +4371,93 @@ def test_many_questions_recommend_requirement_revision(
     assert payload["recommended_mode"] == "revise"
     assert recommendation["recommended_mode"] == "revise"
     assert recommendation["blocking_requirement_issue_count"] == 4
-    assert (workspace / "rules.draft.json").is_file()
-    assert not (workspace / "rules.final.json").exists()
+    assert (workspace / "规则草稿.json").is_file()
+    assert not (workspace / "最终规则.json").exists()
     assert "需求变更后重算" in (
-        workspace / "questions.md"
+        workspace / "待确认问题清单.md"
     ).read_text(encoding="utf-8")
+
+
+def test_blocking_gap_prevents_final_rules_and_reports_counts(
+    tmp_path: Path,
+) -> None:
+    project, workspace, _, _, _ = _start_order_workspace(
+        tmp_path,
+        question_count=0,
+        draft_gaps=[
+            {
+                "kind": "missing",
+                "desc": "缺少权限边界",
+                "reason": "文档未说明角色权限",
+                "check_dimension": "permission",
+            }
+        ],
+    )
+    finalized = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finalized.returncode == 0, finalized.stderr
+    payload = json.loads(finalized.stdout)
+    recommendation = json.loads(
+        (workspace / "评审建议.json").read_text(encoding="utf-8")
+    )
+    assert payload["package_status"] == "incomplete"
+    assert payload["final_rules"] is False
+    assert recommendation["recommended_mode"] == "confirm"
+    assert recommendation["gap_count"] == 1
+    assert recommendation["blocking_gap_count"] == 1
+    assert recommendation["issue_counts"]["gap"] == 1
+    assert recommendation["blocking_issue_counts"]["gap"] == 1
+    assert recommendation["gap_dimensions"] == {"permission": 1}
+    assert not (workspace / "最终规则.json").exists()
+    issues = json.loads(
+        (workspace / "待确认问题清单.json").read_text(encoding="utf-8")
+    )["issues"]
+    gap = next(item for item in issues if item["kind"] == "gap")
+    assert gap["blocking"] is True
+    assert gap["gap_kind"] == "missing"
+    assert gap["check_dimension"] == "permission"
+
+
+def test_review_recommendation_distinguishes_gaps_and_minor_conflicts() -> None:
+    module = load_cli_module()
+    recommendation = module._build_review_recommendation(
+        [
+            {
+                "kind": "gap",
+                "blocking": False,
+                "check_dimension": "normal_flow",
+                "related_rule_ids": [],
+            },
+            {
+                "kind": "conflict",
+                "blocking": False,
+                "related_rule_ids": [],
+            },
+        ],
+        context_id="context-01",
+        question_set_sha256="hash",
+        total_rule_count=1,
+    )
+    assert recommendation["recommended_mode"] == "complete"
+    assert recommendation["gap_count"] == 1
+    assert recommendation["blocking_gap_count"] == 0
+    assert recommendation["minor_conflict_count"] == 1
+    assert recommendation["issue_counts"] == {
+        "question": 0,
+        "conflict": 1,
+        "gap": 1,
+        "image": 0,
+    }
+    assert recommendation["blocking_issue_counts"] == {
+        "question": 0,
+        "conflict": 0,
+        "gap": 0,
+        "image": 0,
+    }
 
 
 def test_confirm_small_issue_regenerates_final_rules(
@@ -4256,13 +4468,13 @@ def test_confirm_small_issue_regenerates_final_rules(
         question_count=1,
     )
     recommendations = json.loads(
-        (workspace / "review-recommendation.json").read_text(
+        (workspace / "评审建议.json").read_text(
             encoding="utf-8"
         )
     )
     assert recommendations["recommended_mode"] == "confirm"
     questions = json.loads(
-        (workspace / "questions.json").read_text(encoding="utf-8")
+        (workspace / "待确认问题清单.json").read_text(encoding="utf-8")
     )
     issue = questions["issues"][0]
     confirmations = {
@@ -4311,7 +4523,7 @@ def test_confirm_small_issue_regenerates_final_rules(
     )
     assert [rule["rule_id"] for rule in base_analysis["rules"]] == ["BR-01"]
     saved_confirmations = json.loads(
-        (workspace / "confirmations.json").read_text(encoding="utf-8")
+        (workspace / "确认记录.json").read_text(encoding="utf-8")
     )
     assert saved_confirmations["answers"][0]["fingerprint"] == issue["fingerprint"]
 
@@ -4329,7 +4541,7 @@ def test_confirm_small_issue_regenerates_final_rules(
                 "type": "calculation",
                 "source": {
                     "kind": "confirmed",
-                    "doc": "confirmations.json",
+                    "doc": "确认记录.json",
                     "section": issue["id"],
                     "question_id": issue["id"],
                     "fingerprint": issue["fingerprint"],
@@ -4391,7 +4603,7 @@ def test_confirm_small_issue_regenerates_final_rules(
     assert final_payload["resolved_issues"] == 1
 
     final_rules = json.loads(
-        (workspace / "rules.final.json").read_text(encoding="utf-8")
+        (workspace / "最终规则.json").read_text(encoding="utf-8")
     )
     confirmed_rule = next(
         rule for rule in final_rules["rules"] if rule["rule_id"] == "BR-02"
@@ -4401,12 +4613,12 @@ def test_confirm_small_issue_regenerates_final_rules(
     assert confirmed_rule["source"]["fingerprint"] == issue["fingerprint"]
     assert confirmed_rule["source"]["confirmed_by"] == "产品经理"
     assert confirmed_rule["source"]["based_on"]["quote"] == "订单金额必须大于 10。"
-    final_review = (workspace / "rules.final.md").read_text(encoding="utf-8")
+    final_review = (workspace / "最终规则.md").read_text(encoding="utf-8")
     assert "已确认决定" in final_review
     assert "确认答案证据" in final_review
 
     questions = json.loads(
-        (workspace / "questions.json").read_text(encoding="utf-8")
+        (workspace / "待确认问题清单.json").read_text(encoding="utf-8")
     )
     assert questions["issues"] == []
     assert len(questions["resolved"]) == 1
@@ -4537,7 +4749,7 @@ def test_confirm_patch_reuses_reviewed_images_without_duplicates(
     assert submitted_rules.returncode == 0, submitted_rules.stderr
     finish_consistency(CLI, workspace, tmp_path)
     questions = json.loads(
-        (workspace / "questions.json").read_text(encoding="utf-8")
+        (workspace / "待确认问题清单.json").read_text(encoding="utf-8")
     )
     issue = questions["issues"][0]
     confirmations = {
@@ -4598,7 +4810,7 @@ def test_confirm_patch_reuses_reviewed_images_without_duplicates(
                 "type": "calculation",
                 "source": {
                     "kind": "confirmed",
-                    "doc": "confirmations.json",
+                    "doc": "确认记录.json",
                     "section": issue["id"],
                     "question_id": issue["id"],
                     "fingerprint": issue["fingerprint"],
@@ -4662,8 +4874,9 @@ def test_confirm_accepts_filled_questions_xlsx_and_rejects_stale_input(
         tmp_path,
         question_count=1,
     )
-    questions_path = workspace / "questions.xlsx"
+    questions_path = workspace / "待确认问题清单.xlsx"
     assert questions_path.is_file()
+    assert not (workspace / "questions.xlsx").exists()
     assert not (workspace / "questions.csv").exists()
     with zipfile.ZipFile(questions_path) as archive:
         assert archive.testzip() is None
@@ -4676,11 +4889,14 @@ def test_confirm_accepts_filled_questions_xlsx_and_rejects_stale_input(
         }.issubset(archive.namelist())
     rows = module._read_xlsx_rows(questions_path)
     headers = rows[0]
-    id_index = headers.index("id")
-    fingerprint_index = headers.index("fingerprint")
-    answer_index = headers.index("answer")
-    reviewer_index = headers.index("confirmed_by")
+    id_index = headers.index("问题编号")
+    fingerprint_index = headers.index("问题指纹")
+    status_index = headers.index("确认状态")
+    answer_index = headers.index("确认方案")
+    reviewer_index = headers.index("确认人")
+    assert rows[1][status_index] == "未确认"
     assert rows[1][answer_index] == ""
+    rows[1][status_index] = "已确认"
     rows[1][answer_index] = "金额包含运费。"
     rows[1][reviewer_index] = "产品经理"
     filled_path = tmp_path / "filled-questions.xlsx"
@@ -4696,10 +4912,19 @@ def test_confirm_accepts_filled_questions_xlsx_and_rejects_stale_input(
     )
     assert confirmed.returncode == 0, confirmed.stderr
     recorded = json.loads(
-        (workspace / "confirmations.json").read_text(encoding="utf-8")
+        (workspace / "确认记录.json").read_text(encoding="utf-8")
     )
     assert recorded["answers"][0]["answer"] == "金额包含运费。"
     assert recorded["answers"][0]["confirmed_by"] == "产品经理"
+    assert recorded["answers"][0]["confirmation_status"] == "confirmed"
+    assert recorded["answers"][0]["confirmation_status_label"] == "已确认"
+    assert recorded["answers"][0]["confirmed_at"]
+    assert recorded["source_input"]["file_name"] == "filled-questions.xlsx"
+    assert recorded["source_input"]["format"] == "xlsx"
+    assert (
+        recorded["source_input"]["sha256"]
+        == module._file_sha256(filled_path)
+    )
 
     stale = {
         "schema_version": 1,
@@ -4731,5 +4956,1147 @@ def test_confirm_accepts_filled_questions_xlsx_and_rejects_stale_input(
     assert "question_set_sha256 is stale" in (
         rejected.stdout + rejected.stderr
     )
+
+
+def test_question_workbook_prefills_action_and_suggested_resolution(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    _project, workspace, _, _, _ = _start_order_workspace(
+        tmp_path,
+        suggested_resolution="金额包含运费。",
+    )
+    rows = module._read_xlsx_rows(workspace / "待确认问题清单.xlsx")
+    headers = rows[0]
+    assert rows[1][headers.index("推荐处理")] == "建议直接确认"
+    assert rows[1][headers.index("建议确认方案")] == "金额包含运费。"
+    assert rows[1][headers.index("确认状态")] == "未确认"
+
+
+def test_confirm_requires_explicit_status_answer_and_reviewer(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    project, workspace, _, _, _ = _start_order_workspace(tmp_path)
+
+    missing_status, _ = _write_filled_questions_xlsx(
+        module,
+        workspace,
+        tmp_path,
+        status="",
+        answer="金额包含运费。",
+        reviewer="产品经理",
+    )
+    rejected = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(missing_status),
+        cwd=project,
+    )
+    assert rejected.returncode == 2
+    assert "confirmation_status must be one of" in rejected.stdout
+
+    missing_answer, _ = _write_filled_questions_xlsx(
+        module,
+        workspace,
+        tmp_path,
+        status="已确认",
+        reviewer="产品经理",
+    )
+    rejected = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(missing_answer),
+        cwd=project,
+    )
+    assert rejected.returncode == 2
+    assert "answer must not be empty" in rejected.stdout
+
+    missing_reviewer, _ = _write_filled_questions_xlsx(
+        module,
+        workspace,
+        tmp_path,
+        status="已确认",
+        answer="金额包含运费。",
+    )
+    rejected = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(missing_reviewer),
+        cwd=project,
+    )
+    assert rejected.returncode == 2
+    assert "confirmed_by is required" in rejected.stdout
+
+    valid, _ = _write_filled_questions_xlsx(
+        module,
+        workspace,
+        tmp_path,
+        status="已确认",
+        answer="金额包含运费。",
+        reviewer="产品经理",
+    )
+    confirmed = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(valid),
+        cwd=project,
+    )
+    assert confirmed.returncode == 0, confirmed.stderr
+    payload = json.loads(confirmed.stdout)
+    assert payload["confirmed"] is True
+    assert payload["confirmed_answers"] == 1
+
+
+def test_confirm_requirement_revision_skips_patch_and_blocks_final(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    project, workspace, _, _, _ = _start_order_workspace(tmp_path)
+
+    missing_note, _ = _write_filled_questions_xlsx(
+        module,
+        workspace,
+        tmp_path,
+        status="需修改需求",
+    )
+    rejected = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(missing_note),
+        cwd=project,
+    )
+    assert rejected.returncode == 2
+    assert "note must describe the required requirement change" in (
+        rejected.stdout
+    )
+
+    revision, _ = _write_filled_questions_xlsx(
+        module,
+        workspace,
+        tmp_path,
+        status="需修改需求",
+        note="补充金额是否包含运费的说明。",
+    )
+    recorded = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(revision),
+        cwd=project,
+    )
+    assert recorded.returncode == 0, recorded.stderr
+    payload = json.loads(recorded.stdout)
+    assert payload["confirmed"] is False
+    assert payload["needs_requirement_revision"] is True
+    assert payload["next_action"]["kind"] == "requirement_revision"
+    assert not (workspace / "confirmation-base.json").exists()
+    assert not (workspace / "prompt" / "rule-analysis.md").exists()
+    confirmation = json.loads(
+        (workspace / "确认记录.json").read_text(encoding="utf-8")
+    )
+    assert confirmation["answers"][0]["confirmation_status"] == (
+        "needs_requirement_revision"
+    )
+    assert "补充金额是否包含运费" in confirmation["answers"][0]["note"]
+    manifest_after_confirm = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert (
+        manifest_after_confirm["stages"]["collect"]["status"] == "pending"
+    )
+    status = run_cli(
+        "status",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)["next_stage"] == "collect"
+
+    finalized = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finalized.returncode == 0, finalized.stderr
+    final_payload = json.loads(finalized.stdout)
+    assert final_payload["package_status"] == "incomplete"
+    assert final_payload["final_rules"] is False
+    assert final_payload["needs_requirement_revision"] is True
+    assert not (workspace / "最终规则.json").exists()
+    recommendation = json.loads(
+        (workspace / "评审建议.json").read_text(encoding="utf-8")
+    )
+    assert recommendation["recommended_mode"] == "revise"
+    assert recommendation["needs_requirement_revision"] is True
+
+
+def test_deferred_issue_stays_open_and_does_not_generate_patch(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    project, workspace, _, _, _ = _start_order_workspace(tmp_path)
+    deferred, _ = _write_filled_questions_xlsx(
+        module,
+        workspace,
+        tmp_path,
+        status="暂缓",
+        note="等待产品补充口径。",
+    )
+    recorded = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(deferred),
+        cwd=project,
+    )
+    assert recorded.returncode == 0, recorded.stderr
+    payload = json.loads(recorded.stdout)
+    assert payload["confirmed"] is False
+    assert payload["deferred"] == 1
+    assert not (workspace / "confirmation-base.json").exists()
+    assert not (workspace / "prompt" / "rule-analysis.md").exists()
+
+    finalized = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finalized.returncode == 0, finalized.stderr
+    final_payload = json.loads(finalized.stdout)
+    assert final_payload["package_status"] == "incomplete"
+    assert final_payload["blocking_open_issues"] == 1
+    assert final_payload["final_rules"] is False
+    rows = module._read_xlsx_rows(workspace / "待确认问题清单.xlsx")
+    headers = rows[0]
+    assert rows[1][headers.index("确认状态")] == "暂缓"
+    assert rows[1][headers.index("备注")] == "等待产品补充口径。"
+
+
+def test_confirm_keeps_legacy_answer_column_compatibility(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    project, workspace, _, _, _ = _start_order_workspace(tmp_path)
+    rows = module._read_xlsx_rows(workspace / "待确认问题清单.xlsx")
+    headers = rows[0]
+    legacy_headers = headers[:10] + [
+        "回答",
+        "确认人",
+        "确认时间",
+        "备注",
+    ]
+    legacy_row = rows[1][:10] + [
+        "金额包含运费。",
+        "产品经理",
+        "",
+        "旧格式确认。",
+    ]
+    legacy_path = tmp_path / "legacy-questions.xlsx"
+    module._write_xlsx_rows(legacy_path, legacy_headers, [legacy_row])
+
+    confirmed = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(legacy_path),
+        cwd=project,
+    )
+    assert confirmed.returncode == 0, confirmed.stderr
+    recorded = json.loads(
+        (workspace / "确认记录.json").read_text(encoding="utf-8")
+    )
+    assert recorded["answers"][0]["confirmation_status"] == "confirmed"
+    assert recorded["answers"][0]["answer"] == "金额包含运费。"
+    assert recorded["source_input"]["file_name"] == "legacy-questions.xlsx"
+
+
+def test_mixed_confirmed_and_deferred_rows_only_patch_confirmed(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    project, workspace, _, _, _ = _start_order_workspace(
+        tmp_path,
+        question_count=2,
+    )
+    rows = module._read_xlsx_rows(workspace / "待确认问题清单.xlsx")
+    headers = rows[0]
+    rows[1][headers.index("确认状态")] = "已确认"
+    rows[1][headers.index("确认方案")] = "金额包含运费。"
+    rows[1][headers.index("确认人")] = "产品经理"
+    rows[2][headers.index("确认状态")] = "暂缓"
+    rows[2][headers.index("备注")] = "等待业务确认。"
+    filled_path = tmp_path / "mixed-questions.xlsx"
+    module._write_xlsx_rows(filled_path, headers, rows[1:])
+
+    confirmed = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(filled_path),
+        cwd=project,
+    )
+    assert confirmed.returncode == 0, confirmed.stderr
+    payload = json.loads(confirmed.stdout)
+    assert payload["confirmed_answers"] == 1
+    assert payload["total_confirmations"] == 1
+    manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["confirmations"]["confirmed"] == 1
+    assert manifest["confirmations"]["deferred"] == 1
+    assert manifest["confirmation_patch"] == {
+        "available": True,
+        "answers": 1,
+    }
+    recorded = json.loads(
+        (workspace / "确认记录.json").read_text(encoding="utf-8")
+    )
+    statuses = {
+        item["confirmation_status"] for item in recorded["answers"]
+    }
+    assert statuses == {"confirmed", "deferred"}
+    indexed_by_fingerprint, indexed_by_id = module._confirmation_index(
+        recorded
+    )
+    assert len(indexed_by_fingerprint) == 1
+    assert len(indexed_by_id) == 1
+    assert next(iter(indexed_by_fingerprint.values()))[
+        "confirmation_status"
+    ] == "confirmed"
+
+
+def test_question_collection_keeps_distinct_items_with_same_related_rules(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    (tmp_path / "rule-analysis.json").write_text(
+        json.dumps(
+            {
+                "rules": [],
+                "questions": [
+                    {
+                        "text": "线路编号是否唯一？",
+                        "source": "doc.md#导出",
+                        "related_rule_ids": ["BR-32"],
+                    },
+                    {
+                        "text": "方案编号是否由更多字段唯一确定？",
+                        "source": "doc.md#导出",
+                        "related_rule_ids": ["BR-32"],
+                    },
+                ],
+                "gaps": [
+                    {
+                        "kind": "implicit",
+                        "desc": "并发写入缺少互斥定义。",
+                        "reason": "文档未定义并发控制。",
+                        "check_dimension": "concurrency",
+                        "affected_rule_ids": ["BR-07", "BR-15"],
+                    },
+                    {
+                        "kind": "missing",
+                        "desc": "查询响应时效无测量条件。",
+                        "reason": "文档未给出数据量与时延要求。",
+                        "check_dimension": "performance",
+                        "affected_rule_ids": ["BR-07", "BR-15"],
+                    },
+                ],
+                "conflicts": [
+                    {
+                        "topic": "重叠放行条件冲突",
+                        "kind": "cross_section",
+                        "severity": "silent",
+                        "rule_ids": ["BR-11", "BR-29"],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    issues = module._collect_question_issues(tmp_path, {})
+
+    assert len(issues) == 5
+    assert {item["text"] for item in issues} == {
+        "线路编号是否唯一？",
+        "方案编号是否由更多字段唯一确定？",
+        "并发写入缺少互斥定义。",
+        "查询响应时效无测量条件。",
+        "重叠放行条件冲突",
+    }
+
+
+def test_grounding_rejects_numeric_substrings_and_chinese_numeral_changes() -> None:
+    module = load_cli_module()
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {
+                        "path": "规则",
+                        "number": None,
+                        "text": (
+                            "订单金额不得超过150元。\n"
+                            "比例不得超过百分之五十。"
+                        ),
+                    }
+                ],
+            }
+        ],
+    }
+
+    bad_numeric = {
+        "schema_version": 1,
+        "context_id": "context-01",
+        "rules": [
+            {
+                "text": "订单金额不得超过50元。",
+                "source": {
+                    "doc": "doc.md",
+                    "section": "规则",
+                    "quote": "订单金额不得超过150元。",
+                },
+            }
+        ],
+    }
+    _, _, errors, _ = module._normalize_rule_analysis(
+        bad_numeric,
+        context,
+    )
+    assert any("token '50'" in error for error in errors)
+
+    bad_constraint = {
+        "schema_version": 1,
+        "context_id": "context-01",
+        "rules": [
+            {
+                "text": "订单金额超过限额。",
+                "source": {
+                    "doc": "doc.md",
+                    "section": "规则",
+                    "quote": "订单金额不得超过150元。",
+                },
+                "constraints": [
+                    {
+                        "field": "amount",
+                        "operator": "max",
+                        "values": ["50"],
+                    }
+                ],
+            }
+        ],
+    }
+    _, _, errors, _ = module._normalize_rule_analysis(
+        bad_constraint,
+        context,
+    )
+    assert any("token '50'" in error for error in errors)
+
+    bad_chinese = {
+        "schema_version": 1,
+        "context_id": "context-01",
+        "rules": [
+            {
+                "text": "比例不得超过百分之三十。",
+                "source": {
+                    "doc": "doc.md",
+                    "section": "规则",
+                    "quote": "比例不得超过百分之五十。",
+                },
+            }
+        ],
+    }
+    _, _, errors, _ = module._normalize_rule_analysis(
+        bad_chinese,
+        context,
+    )
+    assert any("百分之三十" in error for error in errors)
+
+    valid = {
+        "schema_version": 1,
+        "context_id": "context-01",
+        "rules": [
+            {
+                "text": "订单金额不得超过150元。",
+                "source": {
+                    "doc": "doc.md",
+                    "section": "规则",
+                    "quote": "订单金额不得超过150元。",
+                },
+                "constraints": [
+                    {
+                        "field": "amount",
+                        "operator": "max",
+                        "values": ["150"],
+                    }
+                ],
+            }
+        ],
+    }
+    _, _, errors, _ = module._normalize_rule_analysis(valid, context)
+    assert errors == []
+
+
+def test_authority_a_requires_grounded_concrete_content() -> None:
+    module = load_cli_module()
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {
+                        "path": "背景",
+                        "number": None,
+                        "text": "订单需要处理。",
+                    }
+                ],
+            }
+        ],
+    }
+    normalized, _, errors, warnings = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "text": "订单需要处理。",
+                    "source": {
+                        "doc": "doc.md",
+                        "section": "背景",
+                        "quote": "订单需要处理。",
+                    },
+                    "authority": "A",
+                }
+            ],
+        },
+        context,
+    )
+
+    assert errors == []
+    assert normalized["rules"][0]["authority"] == "B"
+    assert any("authority=A downgraded to B" in item for item in warnings)
+
+
+def test_rule_array_limits_text_length_and_schema_are_enforced() -> None:
+    module = load_cli_module()
+    long_text = "规则" * 260
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {
+                        "path": "规则",
+                        "number": None,
+                        "text": long_text,
+                    }
+                ],
+            }
+        ],
+    }
+    relation = {
+        "assertion_kind": "body_field",
+        "target": "result",
+        "op": "eq",
+        "expect": {"$response": "value"},
+        "where": {},
+        "wait_ms": 0,
+        "description": "规则关系",
+        "evidence": "规则",
+    }
+    constraints = [
+        {
+            "field": "status",
+            "operator": "in",
+            "values": ["规则"] * 21,
+            "exhaustive": True,
+        }
+    ] + [
+        {
+            "field": f"field_{index}",
+            "operator": "other",
+            "values": [],
+        }
+        for index in range(50)
+    ]
+    _, _, errors, _ = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "text": long_text,
+                    "source": {
+                        "doc": "doc.md",
+                        "section": "规则",
+                        "quote": long_text,
+                    },
+                    "entities": [f"e{i}" for i in range(51)],
+                    "fields": [f"f{i}" for i in range(51)],
+                    "constraints": constraints,
+                    "relations": [
+                        {**relation, "relation_id": f"RR-{i:02d}"}
+                        for i in range(21)
+                    ],
+                }
+            ],
+        },
+        context,
+    )
+
+    assert any(".text exceeds limit" in item for item in errors)
+    assert any(".entities exceeds limit" in item for item in errors)
+    assert any(".fields exceeds limit" in item for item in errors)
+    assert any(".constraints exceeds limit" in item for item in errors)
+    assert any(".relations exceeds limit" in item for item in errors)
+    assert any(".values exceeds limit" in item for item in errors)
+
+    schema = module._rule_analysis_schema()
+    rule_properties = schema["properties"]["rules"]["items"]["properties"]
+    assert rule_properties["text"]["maxLength"] == module.MAX_RULE_TEXT_CHARS
+    assert (
+        rule_properties["entities"]["maxItems"] == module.MAX_RULE_ENTITIES
+    )
+    assert rule_properties["fields"]["maxItems"] == module.MAX_RULE_FIELDS
+    assert (
+        rule_properties["constraints"]["maxItems"]
+        == module.MAX_RULE_CONSTRAINTS
+    )
+    assert (
+        rule_properties["constraints"]["items"]["properties"]["values"][
+            "maxItems"
+        ]
+        == module.MAX_CONSTRAINT_VALUES
+    )
+    assert (
+        rule_properties["relations"]["maxItems"]
+        == module.MAX_RULE_RELATIONS
+    )
+    assert schema["properties"]["gaps"]["items"]["properties"]["kind"][
+        "enum"
+    ] == sorted(module.GAP_KINDS)
+
+
+def test_identical_rules_are_deduplicated_and_ids_must_be_sequential() -> None:
+    module = load_cli_module()
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {
+                        "path": "规则",
+                        "number": None,
+                        "text": "订单金额必须大于 10。",
+                    }
+                ],
+            }
+        ],
+    }
+    duplicate = {
+        "text": "订单金额必须大于 10。",
+        "source": {
+            "doc": "doc.md",
+            "section": "规则",
+            "quote": "订单金额必须大于 10。",
+        },
+    }
+    normalized, _, errors, warnings = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {**duplicate, "rule_id": "BR-01"},
+                {**duplicate, "rule_id": "BR-02"},
+            ],
+        },
+        context,
+    )
+    assert errors == []
+    assert len(normalized["rules"]) == 1
+    assert normalized["rules"][0]["rule_id"] == "BR-01"
+    assert any("duplicate rule collapsed" in item for item in warnings)
+
+    normalized, _, errors, _ = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [{**duplicate, "rule_id": "BR-05"}],
+        },
+        context,
+    )
+    assert any("breaks sequential numbering" in item for item in errors)
+    assert normalized["rules"][0]["rule_id"] == "BR-01"
+
+    constraint = {
+        "field": "amount",
+        "operator": "min",
+        "values": ["10"],
+    }
+    normalized, _, errors, warnings = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    **duplicate,
+                    "constraints": [constraint, dict(constraint)],
+                }
+            ],
+        },
+        context,
+    )
+    assert errors == []
+    assert len(normalized["rules"][0]["constraints"]) == 1
+    assert any("duplicate constraint collapsed" in item for item in warnings)
+
+
+def test_internal_normalization_preserves_rule_id_gaps() -> None:
+    module = load_cli_module()
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {
+                        "path": "规则",
+                        "number": None,
+                        "text": "金额大于 10。金额小于 100。",
+                    }
+                ],
+            }
+        ],
+    }
+    normalized, _, errors, _ = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "rule_id": "BR-01",
+                    "text": "金额大于 10。",
+                    "source": {
+                        "doc": "doc.md",
+                        "section": "规则",
+                        "quote": "金额大于 10。",
+                    },
+                },
+                {
+                    "rule_id": "BR-03",
+                    "text": "金额小于 100。",
+                    "source": {
+                        "doc": "doc.md",
+                        "section": "规则",
+                        "quote": "金额小于 100。",
+                    },
+                },
+            ],
+        },
+        context,
+        enforce_sequential_ids=False,
+    )
+
+    assert errors == []
+    assert [rule["rule_id"] for rule in normalized["rules"]] == [
+        "BR-01",
+        "BR-03",
+    ]
+
+
+def test_questions_and_gaps_runtime_validation() -> None:
+    module = load_cli_module()
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {
+                        "path": "规则",
+                        "number": None,
+                        "text": "订单金额必须大于 10。",
+                    }
+                ],
+            }
+        ],
+    }
+    draft = {
+        "schema_version": 1,
+        "context_id": "context-01",
+        "rules": [
+            {
+                "rule_id": "BR-01",
+                "text": "订单金额必须大于 10。",
+                "source": {
+                    "doc": "doc.md",
+                    "section": "规则",
+                    "quote": "订单金额必须大于 10。",
+                },
+            }
+        ],
+        "questions": [
+            {"id": "Q-01", "text": "第一个问题"},
+            {"id": "Q-01", "text": "第二个问题"},
+            {"id": "Q-03", "text": ""},
+            {
+                "id": "Q-04",
+                "text": "未知规则问题",
+                "related_rule_ids": ["BR-99"],
+            },
+        ],
+        "gaps": [
+            {
+                "kind": "mystery",
+                "desc": "",
+                "reason": "",
+            },
+            {
+                "kind": "implicit",
+                "desc": "缺少隐含假设",
+                "reason": "未说明前提",
+            },
+            {
+                "kind": "missing",
+                "desc": "未知规则缺口",
+                "reason": "关联了不存在的规则",
+                "check_dimension": "boundary",
+                "affected_rule_ids": ["BR-99"],
+            },
+        ],
+    }
+    _, _, errors, _ = module._normalize_rule_analysis(
+        draft,
+        context,
+    )
+
+    assert "questions[1].id is duplicated: Q-01" in errors
+    assert "questions[2].text is required" in errors
+    assert any(
+        "questions[3].related_rule_ids references unknown" in item
+        for item in errors
+    )
+    assert "gaps[0].kind is unsupported: 'mystery'" in errors
+    assert "gaps[0].desc is required" in errors
+    assert "gaps[0].reason is required" in errors
+    assert "gaps[1].check_dimension is required when kind=implicit" in errors
+    assert any(
+        "gaps[2].affected_rule_ids references unknown" in item
+        for item in errors
+    )
+
+
+def test_consistency_validation_enforces_group_count_and_size() -> None:
+    module = load_cli_module()
+    source = {
+        "context_id": "context-01",
+        "rules": [
+            {"rule_id": f"BR-{index:02d}", "text": str(index)}
+            for index in range(1, 33)
+        ],
+    }
+    dimensions = [
+        "field",
+        "entity",
+        "action",
+        "metric",
+        "premise_chain",
+        "caliber_chain",
+    ]
+    rule_ids = [rule["rule_id"] for rule in source["rules"]]
+    groups = [
+        {
+            "key": f"group-{index:02d}",
+            "dimension": dimensions[index % len(dimensions)],
+            "rule_ids": rule_ids,
+            "relations_checked": [
+                "mutual_exclusion",
+                "redundancy",
+                "gap",
+                "mismatch",
+            ],
+            "conclusion": "clean",
+            "note": "固定夹具。",
+        }
+        for index in range(8)
+    ]
+    scan = {
+        "schema_version": 1,
+        "context_id": "context-01",
+        "summary": "field/entity/action/metric/premise_chain/caliber_chain",
+        "groups": groups,
+        "conflicts": [],
+        "questions": [],
+    }
+    assert module._validate_consistency(scan, source) == []
+
+    too_few = {**scan, "groups": groups[:1]}
+    errors = module._validate_consistency(too_few, source)
+    assert "groups count is below minimum: 1 < 8" in errors
+
+    singleton = json.loads(json.dumps(scan, ensure_ascii=False))
+    singleton["groups"][0]["rule_ids"] = ["BR-01"]
+    errors = module._validate_consistency(singleton, source)
+    assert (
+        "groups[0].rule_ids must contain at least 2 distinct rules" in errors
+    )
+
+
+def test_framework_conflicts_cover_enum_ranges_and_error_codes() -> None:
+    module = load_cli_module()
+    evidence = [
+        {"rule_id": "BR-01", "rule_key": "k1"},
+        {"rule_id": "BR-02", "rule_key": "k2"},
+    ]
+
+    def rule(
+        rule_id: str,
+        field: str,
+        operator: str,
+        values: list[str],
+        *,
+        error_code: str = "",
+        exhaustive: bool | None = None,
+    ) -> dict:
+        return {
+            "rule_id": rule_id,
+            "text": "冲突夹具",
+            "constraints": [
+                {
+                    "field": field,
+                    "operator": operator,
+                    "values": values,
+                    "condition": "",
+                    "error_code": error_code,
+                    "exhaustive": exhaustive,
+                }
+            ],
+        }
+
+    conflicts, _ = module._framework_conflicts(
+        [
+            rule("BR-01", "status", "eq", ["draft"]),
+            rule(
+                "BR-02",
+                "status",
+                "in",
+                ["pending", "paid"],
+                exhaustive=True,
+            ),
+        ],
+        evidence,
+    )
+    assert len(conflicts) == 1
+    assert "outside IN values" in conflicts[0]["reason"]
+
+    conflicts, _ = module._framework_conflicts(
+        [
+            rule("BR-01", "amount", "between", ["10", "20"]),
+            rule("BR-02", "amount", "min", ["30"]),
+        ],
+        evidence,
+    )
+    assert len(conflicts) == 1
+    assert "below min" in conflicts[0]["reason"]
+
+    conflicts, _ = module._framework_conflicts(
+        [
+            rule(
+                "BR-01",
+                "status",
+                "in",
+                ["a", "b"],
+                exhaustive=True,
+            ),
+            rule(
+                "BR-02",
+                "status",
+                "not_in",
+                ["a", "b"],
+                exhaustive=False,
+            ),
+        ],
+        evidence,
+    )
+    assert len(conflicts) == 1
+    assert "no value left after not_in" in conflicts[0]["reason"]
+
+    conflicts, _ = module._framework_conflicts(
+        [
+            rule("BR-01", "amount", "required", [], error_code="E001"),
+            rule("BR-02", "amount", "required", [], error_code="E002"),
+        ],
+        evidence,
+    )
+    assert len(conflicts) == 1
+    assert "conflicting error codes" in conflicts[0]["reason"]
+
+
+def test_invalid_consistency_scan_returns_errors_without_crashing(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manifest = {
+        "schema_version": 1,
+        "analysis_id": "consistency-error",
+        "package_status": "complete",
+        "stages": {
+            stage: {"status": "complete", "updated_at": None, "artifacts": {}}
+            for stage in module.STAGES
+        },
+    }
+    (workspace / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (workspace / "consistency.input.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "context_id": "context-01",
+                "input_sha256": "hash",
+                "rules": [{"rule_id": "BR-01", "text": "规则"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    bad_scan = tmp_path / "bad-consistency.json"
+    bad_scan.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "context_id": "wrong-context",
+                "summary": "",
+                "groups": [],
+                "conflicts": [],
+                "questions": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    result = run_cli(
+        "ingest-consistency",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(bad_scan),
+    )
+
+    assert result.returncode == 2
+    payload = json.loads(result.stdout)
+    assert payload["ingested"] is False
+    assert payload["errors"]
+    updated = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert updated["stages"]["consistency"]["status"] == "failed"
+    assert updated["stages"]["finalize"]["status"] == "pending"
+
+
+def test_collect_populates_structure_warnings(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    requirements = project / "requirements.md"
+    requirements.write_text(
+        "覆盖页面：P-03、P-04、P-05\n\n"
+        + "注册字段校验与异常处理。" * 200,
+        encoding="utf-8",
+    )
+
+    started = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirements),
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = Path(json.loads(started.stdout)["workspace"])
+    context = json.loads(
+        (workspace / "context.json").read_text(encoding="utf-8")
+    )
+    warnings = context["warnings"]
+
+    assert any(item.startswith("sections_collapsed:") for item in warnings)
+    assert any(item.startswith("section_path_flat:") for item in warnings)
+    assert any(
+        item.startswith("declared_scope_uncovered:")
+        and "P-03,P-04,P-05" in item
+        for item in warnings
+    )
+
+
+def test_duplicate_section_path_resolves_by_quote() -> None:
+    module = load_cli_module()
+    sections = module._split_sections(
+        "# 订单\n\n## 校验\n\n第一段内容。\n\n## 校验\n\n第二段内容。\n",
+        "doc.md",
+    )
+    warnings = module._document_structure_warnings("doc.md", sections)
+    assert any(
+        "duplicate_section_path:doc.md#订单 > 校验" in item
+        for item in warnings
+    )
+    context = {
+        "context_id": "context-01",
+        "documents": [{"doc": "doc.md", "sections": sections}],
+    }
+    resolved = module._find_section(
+        context,
+        "doc.md",
+        "订单 > 校验",
+        quote="第二段内容。",
+    )
+    assert resolved is not None
+    assert resolved["text"] == "第二段内容。"
+
+    _, _, errors, _ = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "text": "第二段内容。",
+                    "source": {
+                        "doc": "doc.md",
+                        "section": "订单 > 校验",
+                        "quote": "第二段内容。",
+                    },
+                }
+            ],
+        },
+        context,
+    )
+    assert errors == []
 
 

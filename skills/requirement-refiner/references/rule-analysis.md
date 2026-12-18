@@ -62,7 +62,7 @@
 当提示词提供了已确认答案，且某条规则需要该答案才能成立时，必须使用
 `source.kind=confirmed`，不得把确认内容冒充需求原文的 `explicit`。
 
-- `source.doc` 固定为 `confirmations.json`；
+- `source.doc` 固定为 `确认记录.json`；
 - `source.section` 填问题编号，`source.question_id` 与/或 `source.fingerprint` 指向确认记录；
 - `source.quote` 必须是确认答案中的逐字连续片段；
 - 若规则同时依赖需求原文，可在 `source.based_on` 中保留原文的 `doc` / `section` / `quote`；
@@ -76,7 +76,7 @@
   "text": "订单金额包含运费。",
   "source": {
     "kind": "confirmed",
-    "doc": "confirmations.json",
+    "doc": "确认记录.json",
     "section": "Q-01",
     "question_id": "Q-01",
     "fingerprint": "IQ-0123456789ab",
@@ -104,6 +104,8 @@
   功能小节。**禁止从范围清单、流程图、页面入口列表臆测详细规则**；每个缺失页面进
   `gaps`（`kind=document_structure`，`check_dimension=normal_flow`），只能把声明本身
   写成 B 级规则或直接不写。
+- `duplicate_section_path:<doc>#<path>`：存在同名章节；可以通过唯一 `number` 或
+  能唯一命中的 `quote` 定位，不能因为 path 相同而放弃其中一节。
 
 结构缺陷不阻塞抽取，但必须让读者看见「这份输入的章节证据有多弱」。
 
@@ -201,9 +203,10 @@
   只能支撑 B；不得写进 `constraints.values`，也不得在 `text` 里写成固定展示值。
 - 一条规则同时含固定阈值和示例展示时，拆成两条，或把示例留在 `text` 的「如…」里。
 - 没有原文依据的数字/枚举不得标 A；框架会把这类规则降为 B 并记 warning。
-- 规则 `text` 中的数字、反引号内容、错误码，以及 `constraints.values` /  
-  `constraints.error_code`，都必须能在 `source.quote` 中找到。只在本 section  
-  其他段落出现会被标 `ungrounded`；section 里完全没有会被拒绝。
+- 规则 `text` 中的数字（含中文数字）、反引号内容、错误码，以及
+  `constraints.values` / `constraints.error_code`，都必须能在 `source.quote`
+  中按完整数字边界找到：`50` 不能匹配 `150`。只在本 section 其他段落出现会被标
+  `ungrounded`；section 里完全没有会被拒绝。
 - 枚举值写进 `constraints`（`operator=in`），并放进反引号，否则框架无法机械  
   判断哪些词是枚举值。
 - **凡用 `in` / `not_in`，必须显式声明 `exhaustive`**：
@@ -502,6 +505,7 @@ A 级的意思是"可判定"，不只是"有出处"。以下任一不满足，�
       "kind": "implicit",
       "desc": "退款金额不能超过原单实付",
       "reason": "文档没有明写，但属于资金一致性隐含约束",
+      "blocking": true,
       "related_interfaces": ["POST /api/refunds"],
       "check_dimension": "data_consistency",
       "affected_rule_ids": ["BR-03"]
@@ -570,23 +574,24 @@ A 级的意思是"可判定"，不只是"有出处"。以下任一不满足，�
 
 | 字段                             | 约束                                                                                                                          |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `rule_id`                      | 可省略；框架按文档顺序分配稳定 `BR-NN`。不要与已有规则编号冲突                                                                                         |
+| `rule_id`                      | 可省略；提供时必须从 `BR-01` 按输出顺序连续编号，不得跳号或重复；完全相同规则会去重 |
 | `text`                         | 1–500 字，一句话，含"条件 → 结果"                                                                                                      |
 | `type`                         | `business_constraint` / `validation` / `calculation` / `state_transition` / `error_handling` / `data_consistency` / `other` |
 | `entities` / `fields`          | 各不超过 50 项；字段名优先用接口/文档中的英文名                                                                                                  |
 | `constraints`                  | 最多 50 项；`field` 必填；`condition` 相同的约束才会被比较                                                                                   |
 | `constraints[].operator`       | `eq` / `ne` / `in` / `not_in` / `min` / `max` / `between` / `pattern` / `required` / `forbidden` / `transition` / `other`   |
 | `constraints[].values`         | 最多 20 项；数字、枚举、错误码都写成字符串或数字；`between` 用两个值表示区间                                                                               |
+| `constraints[].operator=min/max` | 同一字段的比较值应使用相同单位；不同单位或非数值不会被框架强行比较，而是产生 warning                                                                                     |
 | `constraints[].exhaustive`     | 仅 `in/not_in` 使用，**且必须显式给出**                                                                                                |
 | `constraints[].error_code`     | 同一字段/条件下应一致；不一致会被框架标为确定性冲突                                                                                                  |
 | `relations`                    | 最多 20 项；只写原文明确关系，表达式只允许 `$response/$request/$step/$op`（`len/sum/avg/min/max/count_distinct/pluck/add/sub/mul/div`） |
 | `relations[].evidence`         | 必须是规则 `source.quote` 的连续子串；`confirmed` 来源可落在 `source.quote` 或 `source.based_on.quote`                                  |
 | `relations[].target`           | `body_field` 为响应顶层字段；`db_row` 为 `table.column`                                                                               |
-| `source.doc`                   | 通常必须是输入中的文档路径；`confirmed` 来源固定为 `confirmations.json`                                                                     |
+| `source.doc`                   | 通常必须是输入中的文档路径；`confirmed` 来源固定为 `确认记录.json`                                                                     |
 | `source.section`               | 通常为输入中的 section `path` 或 `number`；`confirmed` 来源为问题编号                                                                    |
 | `source.quote`                 | 通常为 section 原文连续子串；`confirmed` 来源为确认答案连续子串                                                                                 |
 | `source.kind`                  | `explicit`（原文写明）、`inferred`（业务推断）或 `confirmed`（用户确认）                                                                     |
-| `source.question_id` / `fingerprint` | `confirmed` 来源必填其一，用于定位 `confirmations.json` 中的答案                                                                     |
+| `source.question_id` / `fingerprint` | `confirmed` 来源必填其一，用于定位 `确认记录.json` 中的答案                                                                     |
 | `source.based_on`              | `confirmed` 来源可选的原文依据，包含 `doc` / `section` / `quote`                                                                        |
 | `authority`                    | 只能是 `A` 或 `B`                                                                                                               |
 | `impact`                       | `P0-阻断` / `P1-功能` / `P2-体验` / `P3-边缘`                                                                                       |
@@ -594,7 +599,11 @@ A 级的意思是"可判定"，不只是"有出处"。以下任一不满足，�
 | `reasoning`                    | 仅审计，不进入指纹；可省略；P0/高风险建议填写                                                                                                    |
 | `questions[].source`           | `doc#section`；不填等于让确认人回翻全文                                                                                                  |
 | `questions[].related_rule_ids` | 该问题阻塞哪些规则；填了才算得清"不回答的代价"                                                                                                    |
-| `gaps[].check_dimension`       | 12 维度之一；为空说明这条 gap 不是按维度查出来的                                                                                                |
+| `questions[].suggested_resolution` / `gaps[].suggested_resolution` / `conflicts[].suggested_resolution` | 可选的候选处理方案，供确认清单填写；不是已确认结论，不得冒充原文或规则，没把握就留空 |
+| `questions[].id` / `text`      | `id` 必须唯一，`text` 不得为空 |
+| `gaps[].kind`                  | `implicit` / `missing` / `document_structure` / `tech_choice`；`desc`、`reason` 不得为空 |
+| `gaps[].check_dimension`       | 12 维度之一；`kind=implicit/missing` 时必填 |
+| `gaps[].blocking`              | 是否会阻止最终规则定稿；结构缺陷或核心权限/并发/幂等/安全缺口应为 `true`，明确不适用或低优先级展示项为 `false`                                                   |
 | `gaps[].affected_rule_ids`     | 受影响的规则；回写需求后据此算影响面                                                                                                          |
 | `conflicts[].kind`             | `semantic` / `cross_section` / `value` / `enumeration_closed` / `unreachable` / `bidirectional` / `self_trigger` / `other`  |
 | `conflicts[].severity`         | `loss`（资损）/ `silent`（静默失效）/ `rights`（权益受损）/ `untestable`（不可测）/ `minor`                                                      |
@@ -701,9 +710,11 @@ md 模式下，`source.quote` 的逐字校验没有框架兜底，所以每一�
     布尔字段不要写 `true`/`false`，按原文写「未勾选」「免登录」等判定词或留空；
     `operator=other` 时 `values` 必须为空；表达不了就留空，不要用结构化字段掩盖不确定性。
 28. `context.warnings` 的章节塌缩、层级缺失、声明覆盖未落地必须进
-    `kind=document_structure` 的 `gaps`；不得从流程图或范围清单臆测详细规则。
+    `kind=document_structure` 的 `gaps`；同名路径必须用 `number` 或唯一 `quote`
+    定位；不得从流程图或范围清单臆测详细规则。
 29. `rules[].type` 只从六个枚举里选；权限/安全/幂等/并发属于 `check_dimension`，
     不是 `type`；写成维度名会被归一化并记 warning，未知值会被逐条拒绝。
 30. 每条规则必须给连续 `rule_id`；`related_rule_ids`/`affected_rule_ids`/`rule_ids`
     只能引用本次实际输出的规则，不得引用未输出的编号。
 31. 已确认答案只能通过 `source.kind=confirmed` 进入规则；不得伪装成需求原文，也不得把已确认的问题原样重复提出。
+32. `suggested_resolution` 只用于给确认人提供候选处理方案，不代表已确认；没有证据时不得编造。

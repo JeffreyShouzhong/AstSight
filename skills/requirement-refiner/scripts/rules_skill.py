@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import redirect_stdout
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,12 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 MAX_RULE_ANALYSIS_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_RULES = 500
+MAX_RULE_TEXT_CHARS = 500
+MAX_RULE_ENTITIES = 50
+MAX_RULE_FIELDS = 50
+MAX_RULE_CONSTRAINTS = 50
+MAX_RULE_RELATIONS = 20
+MAX_CONSTRAINT_VALUES = 20
 AUTO_IGNORE_CONFIDENCE = 0.9
 IMAGE_RELEVANCE = {"rule_bearing", "contextual", "decorative"}
 RULE_TYPES = {
@@ -107,9 +114,130 @@ CHECK_DIMENSIONS = {
     "security",
     "performance",
 }
+GAP_KINDS = {
+    "missing",
+    "implicit",
+    "document_structure",
+    "tech_choice",
+}
+BLOCKING_GAP_DIMENSIONS = {
+    "permission",
+    "concurrency",
+    "idempotency",
+    "security",
+}
+STRUCTURE_MIN_CHARS = 2_000
+DETAIL_MIN_CHARS = 200
+PAGE_ID_RE = re.compile(r"P-\d{2}")
+SCOPE_PATH_HINTS = ("本次做", "本次不做", "需求范围")
+CHINESE_NUMERIC_CHARS = "零〇一二两三四五六七八九十百千万亿"
+CHINESE_NUMBER_RE = re.compile(
+    rf"(?:百分之|第|每)?[{CHINESE_NUMERIC_CHARS}]+"
+    rf"(?:点[{CHINESE_NUMERIC_CHARS}]+)?"
+    r"(?:个百分点|个月|分钟|小时|万元|亿元|千米|厘米|毫米|公里|"
+    r"千克|公斤|毫升|升|克|米|天|日|周|年|月|元|个|次|条|项|"
+    r"笔|人|份|位|页|行|字|字符|秒|%|％)?"
+)
+CHINESE_NUMERIC_CUE_RE = re.compile(
+    r"(?:为|是|等于|共|约|达|至|到|限|最多|最少|至少|"
+    r"大于|小于|超过|少于|以上|以下)\s*$"
+)
+CONSISTENCY_GROUP_DIMENSIONS = {
+    "field",
+    "entity",
+    "action",
+    "metric",
+    "premise_chain",
+    "caliber_chain",
+}
+CONSISTENCY_DIMENSION_TERMS = {
+    "field": ("field", "字段"),
+    "entity": ("entity", "实体"),
+    "action": ("action", "动作", "行为"),
+    "metric": ("metric", "指标", "度量"),
+    "premise_chain": ("premise_chain", "前提"),
+    "caliber_chain": ("caliber_chain", "口径"),
+}
 PRIORITIES = {"P0", "P1", "P2", "P3"}
 CONFIRM_RECOMMENDATION_MAX_ISSUES = 3
-NUMBER_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?![\w.])")
+CONFIRMATION_STATUS_LABELS = {
+    "pending": "未确认",
+    "confirmed": "已确认",
+    "needs_requirement_revision": "需修改需求",
+    "deferred": "暂缓",
+}
+CONFIRMATION_STATUS_VALUES = {
+    "未确认": "pending",
+    "待确认": "pending",
+    "pending": "pending",
+    "已确认": "confirmed",
+    "确认": "confirmed",
+    "confirmed": "confirmed",
+    "需修改需求": "needs_requirement_revision",
+    "待修订": "needs_requirement_revision",
+    "needs_requirement_revision": "needs_requirement_revision",
+    "暂缓": "deferred",
+    "defer": "deferred",
+    "deferred": "deferred",
+}
+QUESTION_WORKBOOK_HEADERS = [
+    "问题编号",
+    "问题类型",
+    "问题",
+    "原因",
+    "影响",
+    "关联规则",
+    "原文位置",
+    "原文证据",
+    "是否阻塞",
+    "问题指纹",
+    "推荐处理",
+    "建议确认方案",
+    "确认状态",
+    "确认方案",
+    "确认人",
+    "确认时间",
+    "备注",
+]
+QUESTION_WORKBOOK_WIDTHS = {
+    "问题编号": 10,
+    "问题类型": 12,
+    "问题": 42,
+    "原因": 30,
+    "影响": 30,
+    "关联规则": 20,
+    "原文位置": 48,
+    "原文证据": 56,
+    "是否阻塞": 10,
+    "问题指纹": 18,
+    "推荐处理": 18,
+    "建议确认方案": 36,
+    "确认状态": 14,
+    "确认方案": 42,
+    "确认人": 16,
+    "确认时间": 22,
+    "备注": 32,
+}
+QUESTION_WORKBOOK_INPUT_HEADERS = {
+    "确认状态",
+    "确认方案",
+    "确认人",
+    "确认时间",
+    "备注",
+}
+NUMBER_RE = re.compile(
+    r"(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.])"
+)
+NUMERIC_RUN_RE = re.compile(
+    rf"[0-9{CHINESE_NUMERIC_CHARS}]+"
+    rf"(?:[.,点][0-9{CHINESE_NUMERIC_CHARS}]+)*"
+)
+NUMERIC_ADJACENT_CHARS = set(f"0123456789.,点{CHINESE_NUMERIC_CHARS}")
+NUMERIC_VALUE_RE = re.compile(
+    r"^\s*(?P<prefix>[¥￥$])?\s*"
+    r"(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*(?P<unit>[A-Za-z\u4e00-\u9fff%¥￥℃°].*)?\s*$"
+)
 BACKTICK_RE = re.compile(r"`([^`]{1,120})`")
 ERROR_CODE_RE = re.compile(
     r"\b(?:[A-Z]{1,8}[-_]?\d{3,}|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b"
@@ -175,9 +303,11 @@ def _write_xlsx_rows(
     sheet_name: str = "待确认问题",
     column_widths: dict[str, float] | None = None,
     input_headers: set[str] | None = None,
+    validation_lists: dict[str, list[str]] | None = None,
 ) -> None:
     input_headers = input_headers or set()
     column_widths = column_widths or {}
+    validation_lists = validation_lists or {}
     column_count = max(1, len(headers))
     row_count = max(1, len(rows) + 1)
     columns_xml: list[str] = []
@@ -227,6 +357,36 @@ def _write_xlsx_rows(
         row_xml.append(f'<row r="{row_number}">{cells}</row>')
 
     last_column = _xlsx_column_name(column_count - 1)
+    validation_xml: list[str] = []
+    for header, raw_values in validation_lists.items():
+        if header not in headers:
+            continue
+        values = list(
+            dict.fromkeys(
+                str(value).strip()
+                for value in raw_values
+                if str(value).strip()
+            )
+        )
+        if not values:
+            continue
+        column = _xlsx_column_name(headers.index(header))
+        last_row = max(2, row_count)
+        formula = html_lib.escape(",".join(values), quote=False)
+        validation_xml.append(
+            '<dataValidation type="list" allowBlank="1" showDropDown="0" '
+            'showErrorMessage="1" errorTitle="输入无效" '
+            'error="请从下拉列表选择有效值" sqref="'
+            f'{column}2:{column}{last_row}">'
+            f'<formula1>"{formula}"</formula1>'
+            "</dataValidation>"
+        )
+    data_validations = (
+        f'<dataValidations count="{len(validation_xml)}">'
+        f"{''.join(validation_xml)}</dataValidations>"
+        if validation_xml
+        else ""
+    )
     sheet_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
@@ -238,6 +398,7 @@ def _write_xlsx_rows(
         f"<cols>{''.join(columns_xml)}</cols>"
         f"<sheetData>{''.join(row_xml)}</sheetData>"
         f'<autoFilter ref="A1:{last_column}{row_count}"/>'
+        f"{data_validations}"
         "</worksheet>"
     )
     workbook_xml = (
@@ -480,6 +641,14 @@ def _canonical_source_key(source: str) -> str:
 def _canonical_content_hash(text: str) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     return hashlib.sha256((normalized + "\n").encode("utf-8")).hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -852,6 +1021,7 @@ def _invalidate_downstream(
             "rule-analysis.input.json",
             "rule-analysis.json",
             "rule-analysis.chunks.json",
+            "确认记录.json",
             "confirmations.json",
             "confirmation-base.json",
             "confirmation-context.json",
@@ -869,6 +1039,11 @@ def _invalidate_downstream(
             "image-observations.json",
             "image-review.json",
             "image-review.template.json",
+            "规则草稿.json",
+            "规则草稿.md",
+            "最终规则.json",
+            "最终规则.md",
+            "评审建议.json",
             "rules.draft.json",
             "rules.draft.md",
             "rules.final.json",
@@ -897,6 +1072,11 @@ def _invalidate_rule_results(
         "consistency.final.scan.json",
         "context.merged.json",
         "image-evidence.json",
+        "规则草稿.json",
+        "规则草稿.md",
+        "最终规则.json",
+        "最终规则.md",
+        "评审建议.json",
         "rules.draft.json",
         "rules.draft.md",
         "rules.final.json",
@@ -917,8 +1097,12 @@ def _status_payload(
 ) -> dict[str, Any]:
     workspace_path = Path(workspace).expanduser().resolve()
     review_recommendation: dict[str, Any] = {}
-    recommendation_path = workspace_path / "review-recommendation.json"
-    questions_path = workspace_path / "questions.json"
+    recommendation_path = workspace_path / "评审建议.json"
+    if not recommendation_path.is_file():
+        recommendation_path = workspace_path / "review-recommendation.json"
+    questions_path = workspace_path / "待确认问题清单.json"
+    if not questions_path.is_file():
+        questions_path = workspace_path / "questions.json"
     if recommendation_path.is_file():
         try:
             candidate = _load_json(recommendation_path)
@@ -1918,6 +2102,66 @@ def _split_sections(text: str, doc: str) -> list[dict[str, Any]]:
     return sections
 
 
+def _declared_pages(sections: list[dict[str, Any]]) -> set[str]:
+    scope_text = ""
+    for section in sections:
+        path = str(section.get("path") or "")
+        if "本次做" in path:
+            scope_text += "\n" + str(section.get("text") or "")
+    if not scope_text and sections:
+        raw = str(sections[0].get("text") or "")
+        match = re.search(r"覆盖页面[：:]\s*(.{0,300})", raw)
+        if match:
+            scope_text = match.group(1)
+    return {match.group(0) for match in PAGE_ID_RE.finditer(scope_text)}
+
+
+def _detailed_pages(sections: list[dict[str, Any]]) -> set[str]:
+    pages: set[str] = set()
+    for section in sections:
+        path = str(section.get("path") or "")
+        text = str(section.get("text") or "")
+        if len(text) < DETAIL_MIN_CHARS:
+            continue
+        if any(hint in path for hint in SCOPE_PATH_HINTS):
+            continue
+        pages.update(match.group(0) for match in PAGE_ID_RE.finditer(path))
+    return pages
+
+
+def _document_structure_warnings(
+    doc: str,
+    sections: list[dict[str, Any]],
+) -> list[str]:
+    warnings: list[str] = []
+    if not sections:
+        return warnings
+    path_counts: dict[str, int] = {}
+    for section in sections:
+        path = str(section.get("path") or "")
+        path_counts[path] = path_counts.get(path, 0) + 1
+    for path in sorted(path for path, count in path_counts.items() if count > 1):
+        warnings.append(f"duplicate_section_path:{doc}#{path}")
+
+    total_chars = sum(
+        len(str(section.get("text") or "")) for section in sections
+    )
+    paths = [str(section.get("path") or "") for section in sections]
+    if len(sections) == 1 and total_chars >= STRUCTURE_MIN_CHARS:
+        warnings.append(f"sections_collapsed:{doc}")
+    if total_chars >= STRUCTURE_MIN_CHARS and not any(
+        " > " in path for path in paths
+    ):
+        warnings.append(f"section_path_flat:{doc}")
+    declared = _declared_pages(sections)
+    missing = sorted(declared - _detailed_pages(sections))
+    if missing:
+        warnings.append(
+            f"declared_scope_uncovered:{doc}:{','.join(missing)}"
+        )
+    return warnings
+
+
 def _rule_analysis_schema() -> dict[str, Any]:
     return {
         "title": "RuleDraft",
@@ -1937,15 +2181,28 @@ def _rule_analysis_schema() -> dict[str, Any]:
                     "required": ["text", "source"],
                     "properties": {
                         "rule_id": {"type": ["string", "null"]},
-                        "text": {"type": "string", "minLength": 1},
+                        "text": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_RULE_TEXT_CHARS,
+                        },
                         "type": {
                             "type": "string",
                             "enum": sorted(RULE_TYPES),
                         },
-                        "entities": {"type": "array", "items": {"type": "string"}},
-                        "fields": {"type": "array", "items": {"type": "string"}},
+                        "entities": {
+                            "type": "array",
+                            "maxItems": MAX_RULE_ENTITIES,
+                            "items": {"type": "string"},
+                        },
+                        "fields": {
+                            "type": "array",
+                            "maxItems": MAX_RULE_FIELDS,
+                            "items": {"type": "string"},
+                        },
                         "constraints": {
                             "type": "array",
+                            "maxItems": MAX_RULE_CONSTRAINTS,
                             "items": {
                                 "type": "object",
                                 "required": ["field", "operator"],
@@ -1957,6 +2214,7 @@ def _rule_analysis_schema() -> dict[str, Any]:
                                     },
                                     "values": {
                                         "type": "array",
+                                        "maxItems": MAX_CONSTRAINT_VALUES,
                                         "items": {"type": ["string", "number"]},
                                     },
                                     "condition": {"type": "string"},
@@ -1967,6 +2225,7 @@ def _rule_analysis_schema() -> dict[str, Any]:
                         },
                         "relations": {
                             "type": "array",
+                            "maxItems": MAX_RULE_RELATIONS,
                             "items": {
                                 "type": "object",
                                 "required": [
@@ -2037,10 +2296,11 @@ def _rule_analysis_schema() -> dict[str, Any]:
                     "required": ["text"],
                     "properties": {
                         "id": {"type": "string"},
-                        "text": {"type": "string"},
+                        "text": {"type": "string", "minLength": 1},
                         "reason": {"type": "string"},
                         "impact": {"type": "string"},
                         "source": {"type": "string"},
+                        "suggested_resolution": {"type": "string"},
                         "related_rule_ids": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -2054,9 +2314,14 @@ def _rule_analysis_schema() -> dict[str, Any]:
                     "type": "object",
                     "required": ["desc", "reason"],
                     "properties": {
-                        "kind": {"type": "string"},
-                        "desc": {"type": "string"},
-                        "reason": {"type": "string"},
+                        "kind": {
+                            "type": "string",
+                            "enum": sorted(GAP_KINDS),
+                        },
+                        "desc": {"type": "string", "minLength": 1},
+                        "reason": {"type": "string", "minLength": 1},
+                        "blocking": {"type": "boolean"},
+                        "suggested_resolution": {"type": "string"},
                         "related_interfaces": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -2100,6 +2365,7 @@ def _rule_analysis_schema() -> dict[str, Any]:
                             "items": {"type": "string"},
                         },
                         "decision": {"type": "string"},
+                        "suggested_resolution": {"type": "string"},
                     },
                 },
             },
@@ -2171,17 +2437,18 @@ def _prompt_markdown(
         f"{json.dumps(context, ensure_ascii=False, indent=2)}\n"
         "```\n"
     )
-    if confirmations and confirmations.get("answers"):
+    confirmed_answers = _confirmed_answers(confirmations)
+    if confirmed_answers:
         prompt += (
             "\n## 已确认决策\n\n"
-            "以下是业务确认人对本次待确认问题的正式回答，与需求原文共同构成规则证据。"
+            "以下仅包含确认状态为“已确认”的业务确认记录，与需求原文共同构成规则证据。"
             "需要确认答案才能成立的规则，`source.kind` 必须填写 `confirmed`，"
-            "`source.doc` 填写 `confirmations.json`，`source.section` 填写问题编号，"
+            "`source.doc` 填写 `确认记录.json`，`source.section` 填写问题编号，"
             "`source.quote` 必须是该确认答案中的逐字片段；"
             "如果规则还依赖需求原文，可在 `source.based_on` 中保留原文出处与逐字引用。"
             "已被确认的问题不得再次原样输出为待确认问题。\n\n"
             "```json\n"
-            f"{json.dumps(confirmations, ensure_ascii=False, indent=2)}\n"
+            f"{json.dumps({'answers': confirmed_answers}, ensure_ascii=False, indent=2)}\n"
             "```\n"
         )
     return prompt
@@ -2267,8 +2534,8 @@ def _write_confirmation_patch_prompt(workspace: Path) -> None:
     )
     base_path = workspace / "confirmation-base.json"
     context_path = workspace / "confirmation-context.json"
-    confirmations_path = workspace / "confirmations.json"
-    questions_path = workspace / "questions.json"
+    confirmations_path = workspace / "确认记录.json"
+    questions_path = workspace / "待确认问题清单.json"
     full_prompt_path = workspace / "prompt" / "rule-analysis.full.md"
     prompt = (
         f"{core}\n\n"
@@ -2286,6 +2553,8 @@ def _write_confirmation_patch_prompt(workspace: Path) -> None:
         "未修改规则会自动从基线复用，不要复制进 `rule_updates`。"
         "图片派生规则（基线中带 `image_id`）由图片评审维护，不要在补丁中修改或删除；"
         "如确认结果确实必须改变图片派生规则，改用完整分析兜底 Prompt 并提交完整规则分析。"
+        "只使用 `确认记录.json` 中 `confirmation_status=\"confirmed\"` 的条目；"
+        "`未确认`、`暂缓`、`需修改需求` 都不是确认结论。"
         "确认结果必须通过 `source.kind=confirmed` 进入规则；"
         "已确认的问题不要继续留在 `questions` 中。\n\n"
         "## 补丁 Schema\n\n"
@@ -2398,6 +2667,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             entry.update({"status": "failed", "error": str(exc)})
         image_entries.append(entry)
 
+    structure_warnings = _document_structure_warnings(final_url, sections)
     context = {
         "context_id": context_id,
         "documents": [
@@ -2408,7 +2678,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             }
         ],
         "contract_model": {"operations": [], "gaps": []},
-        "warnings": [],
+        "warnings": structure_warnings,
         "images": [
             {
                 "image_id": item["image_id"],
@@ -2913,7 +3183,10 @@ def _find_section(
     context: dict[str, Any],
     doc: str,
     section_ref: str,
+    *,
+    quote: str | None = None,
 ) -> dict[str, Any] | None:
+    matches: list[dict[str, Any]] = []
     for document in context.get("documents") or []:
         if str(document.get("doc")) != doc:
             continue
@@ -2922,8 +3195,15 @@ def _find_section(
                 str(section.get("path") or ""),
                 str(section.get("number") or ""),
             }:
+                matches.append(section)
+    if not matches:
+        return None
+    normalized_quote = _normalize_text(quote)
+    if normalized_quote:
+        for section in matches:
+            if normalized_quote in _normalize_text(section.get("text")):
                 return section
-    return None
+    return matches[0]
 
 
 def _sha_json(value: Any) -> str:
@@ -2948,11 +3228,43 @@ def _rule_key(doc: str, section: str, text: str) -> str:
 
 def _text_tokens(text: Any) -> list[str]:
     value = str(text or "")
+    chinese_numbers: list[str] = []
+    for match in CHINESE_NUMBER_RE.finditer(value):
+        token = match.group(0)
+        prefix = value[: match.start()]
+        if len(token) > 1 or CHINESE_NUMERIC_CUE_RE.search(prefix):
+            chinese_numbers.append(token)
     return [
         *BACKTICK_RE.findall(value),
         *NUMBER_RE.findall(value),
+        *chinese_numbers,
         *ERROR_CODE_RE.findall(value),
     ]
+
+
+def _token_occurs_in_text(token: str, text: str) -> bool:
+    if not token or token not in text:
+        return False
+    numeric_spans = list(NUMERIC_RUN_RE.finditer(token))
+    if not numeric_spans:
+        return True
+    search_from = 0
+    while True:
+        position = text.find(token, search_from)
+        if position < 0:
+            return False
+        valid = True
+        for span in numeric_spans:
+            start = position + span.start()
+            end = position + span.end()
+            before = text[start - 1] if start > 0 else ""
+            after = text[end] if end < len(text) else ""
+            if before in NUMERIC_ADJACENT_CHARS or after in NUMERIC_ADJACENT_CHARS:
+                valid = False
+                break
+        if valid:
+            return True
+        search_from = position + 1
 
 
 def _relation_dynamic_kind(value: Any) -> str | None:
@@ -3101,14 +3413,8 @@ def _confirmation_index(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     by_fingerprint: dict[str, dict[str, Any]] = {}
     by_question_id: dict[str, dict[str, Any]] = {}
-    if not isinstance(confirmations, dict):
-        return by_fingerprint, by_question_id
-    for item in confirmations.get("answers") or []:
-        if not isinstance(item, dict):
-            continue
+    for item in _confirmed_answers(confirmations):
         answer = _normalize_text(item.get("answer"))
-        if not answer:
-            continue
         normalized = {**item, "answer": answer}
         fingerprint = str(item.get("fingerprint") or "")
         question_id = str(
@@ -3125,13 +3431,16 @@ def _normalize_rules(
     raw_rules: list[Any],
     context: dict[str, Any],
     confirmations: dict[str, Any] | None = None,
+    *,
+    enforce_sequential_ids: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
     rules: list[dict[str, Any]] = []
     evidence_rules: list[dict[str, Any]] = []
     errors: list[str] = []
     warnings: list[str] = []
-    used_ids: set[str] = set()
-    next_id = 1
+    seen_rule_signatures: dict[tuple[str, str], str] = {}
+    rule_id_by_key: dict[str, str] = {}
+    seen_requested_ids: set[str] = set()
     confirmations_by_fingerprint, confirmations_by_id = _confirmation_index(
         confirmations
     )
@@ -3214,7 +3523,7 @@ def _normalize_rules(
                     )
                 continue
 
-            doc = "confirmations.json"
+            doc = "确认记录.json"
             section_ref = str(
                 confirmation_record.get("question_id")
                 or requested_question_id
@@ -3244,6 +3553,7 @@ def _normalize_rules(
                     context,
                     based_doc,
                     based_section_ref,
+                    quote=str(raw_based_on.get("quote") or ""),
                 )
                 if based_section is None:
                     errors.append(
@@ -3277,7 +3587,12 @@ def _normalize_rules(
         else:
             doc = str(source.get("doc") or "")
             section_ref = str(source.get("section") or source.get("number") or "")
-            section = _find_section(context, doc, section_ref)
+            section = _find_section(
+                context,
+                doc,
+                section_ref,
+                quote=str(source.get("quote") or ""),
+            )
             if section is None:
                 errors.append(
                     f"{where} references unknown section: {doc}#{section_ref}"
@@ -3293,16 +3608,6 @@ def _normalize_rules(
             section_number = str(section.get("number") or "") or None
             section_path = str(section.get("path") or section_ref)
             relation_quote = quote
-
-        rule_id = str(raw.get("rule_id") or "")
-        if not re.fullmatch(r"BR-\d{2,}", rule_id):
-            while f"BR-{next_id:02d}" in used_ids:
-                next_id += 1
-            rule_id = f"BR-{next_id:02d}"
-        elif rule_id in used_ids:
-            errors.append(f"{where}.rule_id is duplicated: {rule_id}")
-            continue
-        used_ids.add(rule_id)
 
         rule_type = str(raw.get("type") or "business_constraint")
         if rule_type in TYPE_ALIASES:
@@ -3325,8 +3630,37 @@ def _normalize_rules(
             warnings.append(f"{where}: priority={priority!r} normalized to P1")
             priority = "P1"
 
+        raw_entities = raw.get("entities") or []
+        if not isinstance(raw_entities, list):
+            errors.append(f"{where}.entities must be an array")
+            raw_entities = []
+        elif len(raw_entities) > MAX_RULE_ENTITIES:
+            errors.append(
+                f"{where}.entities exceeds limit: "
+                f"{len(raw_entities)} > {MAX_RULE_ENTITIES}"
+            )
+        raw_fields = raw.get("fields") or []
+        if not isinstance(raw_fields, list):
+            errors.append(f"{where}.fields must be an array")
+            raw_fields = []
+        elif len(raw_fields) > MAX_RULE_FIELDS:
+            errors.append(
+                f"{where}.fields exceeds limit: "
+                f"{len(raw_fields)} > {MAX_RULE_FIELDS}"
+            )
+
+        raw_constraints = raw.get("constraints") or []
+        if not isinstance(raw_constraints, list):
+            errors.append(f"{where}.constraints must be an array")
+            raw_constraints = []
+        elif len(raw_constraints) > MAX_RULE_CONSTRAINTS:
+            errors.append(
+                f"{where}.constraints exceeds limit: "
+                f"{len(raw_constraints)} > {MAX_RULE_CONSTRAINTS}"
+            )
         constraints: list[dict[str, Any]] = []
-        for constraint_index, raw_constraint in enumerate(raw.get("constraints") or []):
+        seen_constraint_keys: set[tuple[Any, ...]] = set()
+        for constraint_index, raw_constraint in enumerate(raw_constraints):
             if not isinstance(raw_constraint, dict):
                 errors.append(
                     f"{where}.constraints[{constraint_index}] must be an object"
@@ -3346,17 +3680,28 @@ def _normalize_rules(
                     f"is unsupported: {operator!r}"
                 )
                 continue
-            values = raw_constraint.get("values") or []
-            if not isinstance(values, list):
-                values = [values]
+            raw_values = raw_constraint.get("values")
+            if raw_values is None:
+                values = []
+            elif not isinstance(raw_values, list):
+                errors.append(
+                    f"{where}.constraints[{constraint_index}].values "
+                    "must be an array"
+                )
+                values = [raw_values]
+            else:
+                values = raw_values
             values = [str(value) for value in values]
             field = str(raw_constraint.get("field") or "").strip()
             exhaustive = raw_constraint.get("exhaustive")
             constraint_where = f"{where}.constraints[{constraint_index}]"
             if not field:
                 errors.append(f"{constraint_where}.field is required")
-            if len(values) > 20:
-                errors.append(f"{constraint_where}.values exceeds 20 items")
+            if len(values) > MAX_CONSTRAINT_VALUES:
+                errors.append(
+                    f"{constraint_where}.values exceeds limit: "
+                    f"{len(values)} > {MAX_CONSTRAINT_VALUES}"
+                )
             if operator in {"between", "transition"} and len(values) != 2:
                 errors.append(
                     f"{constraint_where} {operator} requires exactly 2 values"
@@ -3383,19 +3728,41 @@ def _normalize_rules(
                 errors.append(
                     f"{constraint_where}.exhaustive is only allowed for in/not_in"
                 )
-            constraints.append(
-                {
-                    "field": field,
-                    "operator": operator,
-                    "values": values,
-                    "condition": str(raw_constraint.get("condition") or ""),
-                    "error_code": str(raw_constraint.get("error_code") or ""),
-                    "exhaustive": exhaustive,
-                }
+            constraint_record = {
+                "field": field,
+                "operator": operator,
+                "values": values,
+                "condition": str(raw_constraint.get("condition") or ""),
+                "error_code": str(raw_constraint.get("error_code") or ""),
+                "exhaustive": exhaustive,
+            }
+            constraint_key = (
+                constraint_record["field"],
+                constraint_record["operator"],
+                tuple(constraint_record["values"]),
+                constraint_record["condition"],
+                constraint_record["error_code"],
+                constraint_record["exhaustive"],
             )
+            if constraint_key in seen_constraint_keys:
+                warnings.append(
+                    f"{constraint_where}: duplicate constraint collapsed"
+                )
+                continue
+            seen_constraint_keys.add(constraint_key)
+            constraints.append(constraint_record)
 
+        raw_relations = raw.get("relations") or []
+        if not isinstance(raw_relations, list):
+            errors.append(f"{where}.relations must be an array")
+            raw_relations = []
+        elif len(raw_relations) > MAX_RULE_RELATIONS:
+            errors.append(
+                f"{where}.relations exceeds limit: "
+                f"{len(raw_relations)} > {MAX_RULE_RELATIONS}"
+            )
         relations: list[dict[str, Any]] = []
-        for relation_index, raw_relation in enumerate(raw.get("relations") or []):
+        for relation_index, raw_relation in enumerate(raw_relations):
             if not isinstance(raw_relation, dict):
                 errors.append(
                     f"{where}.relations[{relation_index}] must be an object"
@@ -3432,6 +3799,11 @@ def _normalize_rules(
         if not text:
             errors.append(f"{where}.text is required")
             continue
+        if len(text) > MAX_RULE_TEXT_CHARS:
+            errors.append(
+                f"{where}.text exceeds limit: "
+                f"{len(text)} > {MAX_RULE_TEXT_CHARS}"
+            )
         tokens = [
             *_text_tokens(text),
             *(
@@ -3455,12 +3827,29 @@ def _normalize_rules(
             ),
         ]
         for token in dict.fromkeys(tokens):
-            if any(token in grounding_quote for grounding_quote in grounding_quotes):
+            if any(
+                _token_occurs_in_text(token, grounding_quote)
+                for grounding_quote in grounding_quotes
+            ):
                 continue
-            if any(token in grounding_text for grounding_text in grounding_texts):
+            if any(
+                _token_occurs_in_text(token, grounding_text)
+                for grounding_text in grounding_texts
+            ):
                 errors.append(f"{where}: token {token!r} is not grounded in quote")
             else:
                 errors.append(f"{where}: token {token!r} appears fabricated")
+
+        if (
+            authority == "A"
+            and source_kind != "confirmed"
+            and not (tokens or constraints or relations)
+        ):
+            warnings.append(
+                f"{where}: authority=A downgraded to B because the rule "
+                "contains no grounded concrete token, constraint, or relation"
+            )
+            authority = "B"
 
         key = _rule_key(doc, section_path, text)
         source_payload = {
@@ -3489,12 +3878,97 @@ def _normalize_rules(
             )
             if based_on_record:
                 source_payload["based_on"] = based_on_record
+        signature = _sha_json(
+            {
+                "rule_key": key,
+                "type": rule_type,
+                "entities": sorted(
+                    str(item) for item in raw_entities
+                ),
+                "fields": sorted(str(item) for item in raw_fields),
+                "constraints": constraints,
+                "relations": [
+                    {
+                        name: value
+                        for name, value in relation.items()
+                        if name != "relation_id"
+                    }
+                    for relation in relations
+                ],
+                "source": source_payload,
+            }
+        )
+        existing_rule_id = seen_rule_signatures.get((key, signature))
+        if existing_rule_id:
+            if authority == "A":
+                for existing_rule in rules:
+                    if existing_rule.get("rule_id") == existing_rule_id:
+                        if existing_rule.get("authority") != "A":
+                            existing_rule["authority"] = "A"
+                            for item in evidence_rules:
+                                if item.get("rule_id") == existing_rule_id:
+                                    item["authority"] = "A"
+                        break
+            warnings.append(
+                f"{where}: duplicate rule collapsed into {existing_rule_id}"
+            )
+            continue
+        if key in rule_id_by_key:
+            warnings.append(
+                f"{where}: rule_key {key} repeats {rule_id_by_key[key]} "
+                "with different structured content"
+            )
+
+        requested_id = str(raw.get("rule_id") or "").strip()
+        requested_valid = bool(
+            requested_id and re.fullmatch(r"BR-\d{2,}", requested_id)
+        )
+        if enforce_sequential_ids:
+            expected_id = f"BR-{len(rules) + 1:02d}"
+            if requested_id and not requested_valid:
+                warnings.append(
+                    f"{where}.rule_id={requested_id!r} normalized to "
+                    f"{expected_id}"
+                )
+            elif requested_id:
+                if requested_id in seen_requested_ids:
+                    errors.append(
+                        f"{where}.rule_id is duplicated: {requested_id}"
+                    )
+                    continue
+                seen_requested_ids.add(requested_id)
+                if requested_id != expected_id:
+                    errors.append(
+                        f"{where}.rule_id breaks sequential numbering: "
+                        f"{requested_id} (expected {expected_id})"
+                    )
+            rule_id = expected_id
+        elif requested_valid:
+            if requested_id in seen_requested_ids:
+                errors.append(
+                    f"{where}.rule_id is duplicated: {requested_id}"
+                )
+                continue
+            seen_requested_ids.add(requested_id)
+            rule_id = requested_id
+        else:
+            candidate = 1
+            while f"BR-{candidate:02d}" in seen_requested_ids:
+                candidate += 1
+            rule_id = f"BR-{candidate:02d}"
+            if requested_id:
+                warnings.append(
+                    f"{where}.rule_id={requested_id!r} normalized to {rule_id}"
+                )
+            seen_requested_ids.add(rule_id)
+        seen_rule_signatures[(key, signature)] = rule_id
+        rule_id_by_key.setdefault(key, rule_id)
         rule = {
             "rule_id": rule_id,
             "text": text,
             "type": rule_type,
-            "entities": [str(item) for item in raw.get("entities") or []],
-            "fields": [str(item) for item in raw.get("fields") or []],
+            "entities": [str(item) for item in raw_entities],
+            "fields": [str(item) for item in raw_fields],
             "constraints": constraints,
             "relations": relations,
             "source": source_payload,
@@ -3546,10 +4020,29 @@ def _normalize_rules(
     return rules, evidence_rules, errors, warnings
 
 
+def _parse_measurement_value(
+    value: Any,
+) -> tuple[Decimal, str] | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    match = NUMERIC_VALUE_RE.match(text)
+    if match is None:
+        return None
+    try:
+        number = Decimal(str(match.group("number")).replace(",", ""))
+    except InvalidOperation:
+        return None
+    prefix = str(match.group("prefix") or "").strip()
+    suffix = str(match.group("unit") or "").strip()
+    unit = f"{prefix}{suffix}".replace("￥", "¥").replace(" ", "").casefold()
+    return number, unit
+
+
 def _framework_conflicts(
     rules: list[dict[str, Any]],
     evidence_rules: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     key_by_id = {item["rule_id"]: item["rule_key"] for item in evidence_rules}
     groups: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     for rule in rules:
@@ -3561,6 +4054,7 @@ def _framework_conflicts(
             groups.setdefault((field, condition), []).append((rule, constraint))
 
     conflicts: list[dict[str, Any]] = []
+    warnings: set[str] = set()
     for (field, condition), facts in sorted(groups.items()):
         reasons: list[str] = []
         rule_ids: set[str] = set()
@@ -3570,35 +4064,200 @@ def _framework_conflicts(
                 right_op = right.get("operator")
                 left_values = left.get("values") or []
                 right_values = right.get("values") or []
-                reason = ""
-                try:
+                left_error_code = str(left.get("error_code") or "").strip()
+                right_error_code = str(right.get("error_code") or "").strip()
+                pair_reasons: list[str] = []
+                if (
+                    left_error_code
+                    and right_error_code
+                    and left_error_code != right_error_code
+                ):
+                    pair_reasons.append(
+                        f"conflicting error codes: "
+                        f"{left_error_code!r} != {right_error_code!r}"
+                    )
+                if (
+                    {left_op, right_op} == {"min", "max"}
+                    and left_values
+                    and right_values
+                ):
+                    left_measurement = _parse_measurement_value(
+                        left_values[0]
+                    )
+                    right_measurement = _parse_measurement_value(
+                        right_values[0]
+                    )
                     if (
-                        left_op == "min"
-                        and right_op == "max"
-                        and float(left_values[0]) > float(right_values[0])
+                        left_measurement is None
+                        or right_measurement is None
                     ):
-                        reason = f"min > max: {left_values[0]} > {right_values[0]}"
-                    elif (
-                        left_op == "max"
-                        and right_op == "min"
-                        and float(left_values[0]) < float(right_values[0])
+                        warnings.add(
+                            f"constraint conflict check skipped for "
+                            f"{field}: non-numeric min/max values "
+                            f"{left_values[0]!r} / {right_values[0]!r}"
+                        )
+                    else:
+                        left_number, left_unit = left_measurement
+                        right_number, right_unit = right_measurement
+                        if (
+                            left_unit
+                            and right_unit
+                            and left_unit != right_unit
+                        ):
+                            warnings.add(
+                                f"constraint conflict check skipped for "
+                                f"{field}: incompatible units "
+                                f"{left_unit!r} / {right_unit!r}"
+                            )
+                        elif (
+                            left_op == "min"
+                            and left_number > right_number
+                        ):
+                            pair_reasons.append(
+                                f"min > max: {left_values[0]} > "
+                                f"{right_values[0]}"
+                            )
+                        elif (
+                            left_op == "max"
+                            and left_number < right_number
+                        ):
+                            pair_reasons.append(
+                                f"max < min: {left_values[0]} < "
+                                f"{right_values[0]}"
+                            )
+                if left_op == "between" or right_op == "between":
+                    between = (
+                        left if left_op == "between" else right
+                    )
+                    bound = (
+                        right if left_op == "between" else left
+                    )
+                    between_values = between.get("values") or []
+                    bound_values = bound.get("values") or []
+                    bound_op = bound.get("operator")
+                    if (
+                        len(between_values) == 2
+                        and bound_values
+                        and bound_op in {"min", "max"}
                     ):
-                        reason = f"max < min: {left_values[0]} < {right_values[0]}"
-                    elif (
-                        left_op == "eq"
-                        and right_op == "ne"
-                        and left_values
-                        and right_values
-                        and left_values[0] == right_values[0]
+                        low_measurement = _parse_measurement_value(
+                            between_values[0]
+                        )
+                        high_measurement = _parse_measurement_value(
+                            between_values[1]
+                        )
+                        bound_measurement = _parse_measurement_value(
+                            bound_values[0]
+                        )
+                        if (
+                            low_measurement is None
+                            or high_measurement is None
+                            or bound_measurement is None
+                        ):
+                            warnings.add(
+                                f"constraint conflict check skipped for "
+                                f"{field}: non-numeric between/min/max values"
+                            )
+                        else:
+                            low_number, low_unit = low_measurement
+                            high_number, high_unit = high_measurement
+                            bound_number, bound_unit = bound_measurement
+                            units = {
+                                unit
+                                for unit in (low_unit, high_unit, bound_unit)
+                                if unit
+                            }
+                            if len(units) > 1:
+                                warnings.add(
+                                    f"constraint conflict check skipped for "
+                                    f"{field}: incompatible units "
+                                    f"{sorted(units)!r}"
+                                )
+                            elif (
+                                bound_op == "min"
+                                and high_number < bound_number
+                            ):
+                                pair_reasons.append(
+                                    f"between {between_values} is below "
+                                    f"min {bound_values[0]}"
+                                )
+                            elif (
+                                bound_op == "max"
+                                and low_number > bound_number
+                            ):
+                                pair_reasons.append(
+                                    f"between {between_values} is above "
+                                    f"max {bound_values[0]}"
+                                )
+
+                if left_op == "eq" or right_op == "eq":
+                    eq_values = (
+                        left_values if left_op == "eq" else right_values
+                    )
+                    other_op = right_op if left_op == "eq" else left_op
+                    other_values = (
+                        right_values if left_op == "eq" else left_values
+                    )
+                    if eq_values:
+                        eq_value = eq_values[0]
+                        if (
+                            other_op == "eq"
+                            and other_values
+                            and eq_value != other_values[0]
+                        ):
+                            pair_reasons.append(
+                                f"eq values differ: {eq_value!r} / "
+                                f"{other_values[0]!r}"
+                            )
+                        elif (
+                            other_op == "ne"
+                            and other_values
+                            and eq_value == other_values[0]
+                        ):
+                            pair_reasons.append(
+                                f"eq {eq_value!r} is excluded by ne"
+                            )
+                        elif (
+                            other_op == "in"
+                            and other_values
+                            and eq_value not in other_values
+                        ):
+                            pair_reasons.append(
+                                f"eq {eq_value!r} is outside IN values"
+                            )
+                        elif (
+                            other_op == "not_in"
+                            and other_values
+                            and eq_value in other_values
+                        ):
+                            pair_reasons.append(
+                                f"eq {eq_value!r} is forbidden by not_in"
+                            )
+
+                if left_op == "in" and right_op == "in":
+                    if set(left_values).isdisjoint(right_values):
+                        pair_reasons.append("IN sets do not overlap")
+                elif {left_op, right_op} == {"in", "not_in"}:
+                    in_constraint = left if left_op == "in" else right
+                    not_in_constraint = (
+                        right if left_op == "in" else left
+                    )
+                    in_values = set(in_constraint.get("values") or [])
+                    not_in_values = set(
+                        not_in_constraint.get("values") or []
+                    )
+                    if (
+                        in_constraint.get("exhaustive") is True
+                        and in_values
+                        and in_values.issubset(not_in_values)
                     ):
-                        reason = f"eq {left_values[0]!r} is excluded by ne"
-                    elif left_op == "in" and right_op == "in" and set(left_values).isdisjoint(right_values):
-                        reason = "IN sets do not overlap"
-                except (IndexError, TypeError, ValueError):
-                    reason = ""
-                if reason:
+                        pair_reasons.append(
+                            "exhaustive IN has no value left after not_in"
+                        )
+
+                if pair_reasons:
                     rule_ids.update({left_rule["rule_id"], right_rule["rule_id"]})
-                    reasons.append(reason)
+                    reasons.extend(pair_reasons)
         if reasons:
             topic = f"constraint:{field}"
             if condition:
@@ -3614,13 +4273,15 @@ def _framework_conflicts(
                     "reason": "; ".join(dict.fromkeys(reasons))[:2000],
                 }
             )
-    return conflicts
+    return conflicts, sorted(warnings)
 
 
 def _normalize_rule_analysis(
     draft: dict[str, Any],
     context: dict[str, Any],
     confirmations: dict[str, Any] | None = None,
+    *,
+    enforce_sequential_ids: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -3634,18 +4295,31 @@ def _normalize_rule_analysis(
         raw_rules = []
     if len(raw_rules) > MAX_RULES:
         errors.append(f"rules exceeds limit: {len(raw_rules)} > {MAX_RULES}")
+    raw_conflicts = draft.get("conflicts") or []
+    if not isinstance(raw_conflicts, list):
+        errors.append("conflicts must be an array")
+        raw_conflicts = []
+    raw_questions = draft.get("questions") or []
+    if not isinstance(raw_questions, list):
+        errors.append("questions must be an array")
+        raw_questions = []
+    raw_gaps = draft.get("gaps") or []
+    if not isinstance(raw_gaps, list):
+        errors.append("gaps must be an array")
+        raw_gaps = []
 
     rules, evidence_rules, rule_errors, rule_warnings = _normalize_rules(
         raw_rules,
         context,
         confirmations,
+        enforce_sequential_ids=enforce_sequential_ids,
     )
     errors.extend(rule_errors)
     warnings.extend(rule_warnings)
     key_by_id = {item["rule_id"]: item["rule_key"] for item in evidence_rules}
 
     normalized_conflicts: list[dict[str, Any]] = []
-    for index, item in enumerate(draft.get("conflicts") or []):
+    for index, item in enumerate(raw_conflicts):
         if not isinstance(item, dict):
             errors.append(f"conflicts[{index}] must be an object")
             continue
@@ -3659,7 +4333,11 @@ def _normalize_rule_analysis(
                 f"conflicts[{index}].severity={severity!r} cleared"
             )
             severity = None
-        ids = [str(value) for value in item.get("rule_ids") or []]
+        raw_ids = item.get("rule_ids") or []
+        if not isinstance(raw_ids, list):
+            errors.append(f"conflicts[{index}].rule_ids must be an array")
+            raw_ids = []
+        ids = [str(value) for value in raw_ids]
         unknown = [value for value in ids if value not in key_by_id]
         if unknown:
             warnings.append(f"conflicts[{index}] references unknown rules: {unknown}")
@@ -3674,49 +4352,136 @@ def _normalize_rule_analysis(
                 ],
                 "docs": [str(value) for value in item.get("docs") or []],
                 "decision": str(item.get("decision") or ""),
+                "suggested_resolution": str(
+                    item.get("suggested_resolution") or ""
+                ),
             }
         )
 
     questions: list[dict[str, Any]] = []
-    for index, item in enumerate(draft.get("questions") or []):
+    used_question_ids: set[str] = set()
+    for index, item in enumerate(raw_questions):
         if not isinstance(item, dict):
             errors.append(f"questions[{index}] must be an object")
             continue
+        requested_id = str(item.get("id") or "").strip()
+        question_id = requested_id
+        if not question_id:
+            candidate = index + 1
+            question_id = f"Q-{candidate:02d}"
+            while question_id in used_question_ids:
+                candidate += 1
+                question_id = f"Q-{candidate:02d}"
+        if question_id in used_question_ids:
+            errors.append(
+                f"questions[{index}].id is duplicated: {question_id}"
+            )
+        used_question_ids.add(question_id)
+        text = _normalize_text(item.get("text"))
+        if not text:
+            errors.append(f"questions[{index}].text is required")
+        raw_related = item.get("related_rule_ids") or []
+        if not isinstance(raw_related, list):
+            errors.append(
+                f"questions[{index}].related_rule_ids must be an array"
+            )
+            raw_related = []
+        related = [str(value) for value in raw_related]
+        unknown_related = [
+            value for value in related if value not in key_by_id
+        ]
+        if unknown_related:
+            errors.append(
+                f"questions[{index}].related_rule_ids references unknown "
+                f"rules: {unknown_related}"
+            )
         questions.append(
             {
-                "id": str(item.get("id") or f"Q-{index + 1:02d}"),
-                "text": str(item.get("text") or ""),
+                "id": question_id,
+                "text": text,
                 "reason": str(item.get("reason") or ""),
                 "impact": str(item.get("impact") or ""),
                 "source": str(item.get("source") or ""),
-                "related_rule_ids": [
-                    str(value) for value in item.get("related_rule_ids") or []
-                ],
+                "suggested_resolution": str(
+                    item.get("suggested_resolution") or ""
+                ),
+                "related_rule_ids": related,
             }
         )
 
     gaps: list[dict[str, Any]] = []
-    for index, item in enumerate(draft.get("gaps") or []):
+    for index, item in enumerate(raw_gaps):
         if not isinstance(item, dict):
             errors.append(f"gaps[{index}] must be an object")
             continue
-        dimension = item.get("check_dimension")
+        raw_dimension = item.get("check_dimension")
+        dimension = str(raw_dimension).strip() if raw_dimension else None
         if dimension is not None and dimension not in CHECK_DIMENSIONS:
             errors.append(
                 f"gaps[{index}].check_dimension is unsupported: {dimension!r}"
             )
+        gap_kind = str(item.get("kind") or "implicit").strip() or "implicit"
+        if gap_kind not in GAP_KINDS:
+            errors.append(
+                f"gaps[{index}].kind is unsupported: {gap_kind!r}"
+            )
+        if gap_kind in {"implicit", "missing"} and not dimension:
+            errors.append(
+                f"gaps[{index}].check_dimension is required when "
+                f"kind={gap_kind}"
+            )
+        desc = _normalize_text(item.get("desc"))
+        if not desc:
+            errors.append(f"gaps[{index}].desc is required")
+        reason = _normalize_text(item.get("reason"))
+        if not reason:
+            errors.append(f"gaps[{index}].reason is required")
+        raw_interfaces = item.get("related_interfaces") or []
+        if not isinstance(raw_interfaces, list):
+            errors.append(
+                f"gaps[{index}].related_interfaces must be an array"
+            )
+            raw_interfaces = []
+        raw_affected = item.get("affected_rule_ids") or []
+        if not isinstance(raw_affected, list):
+            errors.append(
+                f"gaps[{index}].affected_rule_ids must be an array"
+            )
+            raw_affected = []
+        affected_rule_ids = [str(value) for value in raw_affected]
+        unknown_affected = [
+            value for value in affected_rule_ids if value not in key_by_id
+        ]
+        if unknown_affected:
+            errors.append(
+                f"gaps[{index}].affected_rule_ids references unknown "
+                f"rules: {unknown_affected}"
+            )
+        raw_blocking = item.get("blocking")
+        if isinstance(raw_blocking, bool):
+            blocking = raw_blocking
+        else:
+            if raw_blocking is not None:
+                warnings.append(
+                    f"gaps[{index}].blocking={raw_blocking!r} is not boolean; "
+                    "derived from gap kind and check_dimension"
+                )
+            blocking = gap_kind == "document_structure" or (
+                gap_kind == "missing"
+                and dimension in BLOCKING_GAP_DIMENSIONS
+            )
         gaps.append(
             {
-                "kind": str(item.get("kind") or "implicit"),
-                "desc": str(item.get("desc") or ""),
-                "reason": str(item.get("reason") or ""),
-                "related_interfaces": [
-                    str(value) for value in item.get("related_interfaces") or []
-                ],
+                "kind": gap_kind,
+                "desc": desc,
+                "reason": reason,
+                "blocking": blocking,
+                "suggested_resolution": str(
+                    item.get("suggested_resolution") or ""
+                ),
+                "related_interfaces": [str(value) for value in raw_interfaces],
                 "check_dimension": dimension,
-                "affected_rule_ids": [
-                    str(value) for value in item.get("affected_rule_ids") or []
-                ],
+                "affected_rule_ids": affected_rule_ids,
             }
         )
 
@@ -3729,11 +4494,16 @@ def _normalize_rule_analysis(
         "gaps": gaps,
         "conflicts": normalized_conflicts,
     }
+    framework_conflicts, framework_warnings = _framework_conflicts(
+        rules,
+        evidence_rules,
+    )
+    warnings.extend(framework_warnings)
     evidence = {
         "schema_version": 1,
         "context_id": str(context.get("context_id") or ""),
         "rules": evidence_rules,
-        "conflicts": _framework_conflicts(rules, evidence_rules),
+        "conflicts": framework_conflicts,
     }
     return normalized, evidence, errors, warnings
 
@@ -3748,14 +4518,16 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _load_confirmations(workspace: Path) -> dict[str, Any]:
-    path = workspace / "confirmations.json"
+    path = workspace / "确认记录.json"
+    if not path.is_file():
+        path = workspace / "confirmations.json"
     if not path.is_file():
         return {}
     payload = _load_json(path)
     if payload.get("schema_version") != 1:
-        raise ValueError("confirmations.json schema_version must be 1")
+        raise ValueError("确认记录.json schema_version must be 1")
     if not isinstance(payload.get("answers"), list):
-        raise ValueError("confirmations.json answers must be an array")
+        raise ValueError("确认记录.json answers must be an array")
     return payload
 
 
@@ -3771,6 +4543,11 @@ def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
         (
             "rule-analysis.json",
             "evidence.json",
+            "规则草稿.json",
+            "规则草稿.md",
+            "最终规则.json",
+            "最终规则.md",
+            "评审建议.json",
             "rules.draft.json",
             "rules.draft.md",
             "rules.final.json",
@@ -4373,6 +5150,7 @@ def _build_consistency_input(
         merged,
         merged_context,
         confirmations,
+        enforce_sequential_ids=False,
     )
     errors = [*image_errors, *normalize_errors]
     if errors:
@@ -4499,16 +5277,29 @@ def _validate_consistency(
         if isinstance(rule, dict) and rule.get("rule_id")
     }
     covered_ids: set[str] = set()
+    present_dimensions: set[str] = set()
+    raw_groups = payload.get("groups")
+    groups = raw_groups if isinstance(raw_groups, list) else []
+    raw_conflicts = payload.get("conflicts")
+    conflicts_list = (
+        raw_conflicts if isinstance(raw_conflicts, list) else []
+    )
+    raw_questions = payload.get("questions")
+    questions_list = (
+        raw_questions if isinstance(raw_questions, list) else []
+    )
     required_relations = {"mutual_exclusion", "redundancy", "gap", "mismatch"}
-    for index, group in enumerate(payload.get("groups") or []):
+    for index, group in enumerate(groups):
         if not isinstance(group, dict):
             errors.append(f"groups[{index}] must be an object")
             continue
         dimension = group.get("dimension")
-        if dimension not in {"field", "entity", "action", "metric"}:
+        if dimension not in CONSISTENCY_GROUP_DIMENSIONS:
             errors.append(
                 f"groups[{index}].dimension is unsupported: {dimension!r}"
             )
+        else:
+            present_dimensions.add(str(dimension))
         checks = group.get("relations_checked")
         if not isinstance(checks, list):
             errors.append(f"groups[{index}].relations_checked must be an array")
@@ -4531,6 +5322,11 @@ def _validate_consistency(
             errors.append(f"groups[{index}].rule_ids must be a non-empty array")
             continue
         normalized_group_ids = [str(value) for value in group_ids]
+        if len(set(normalized_group_ids)) < 2:
+            errors.append(
+                f"groups[{index}].rule_ids must contain at least 2 "
+                "distinct rules"
+            )
         unknown_group_ids = [
             value for value in normalized_group_ids if value not in known_ids
         ]
@@ -4541,6 +5337,24 @@ def _validate_consistency(
         covered_ids.update(
             value for value in normalized_group_ids if value in known_ids
         )
+    if len(known_ids) >= 8:
+        minimum_groups = max(8, (len(known_ids) + 9) // 10)
+        if len(groups) < minimum_groups:
+            errors.append(
+                f"groups count is below minimum: "
+                f"{len(groups)} < {minimum_groups}"
+            )
+    if known_ids:
+        uncovered_dimensions = sorted(
+            set(CONSISTENCY_GROUP_DIMENSIONS) - present_dimensions
+        )
+        summary_folded = summary.casefold()
+        for dimension in uncovered_dimensions:
+            terms = CONSISTENCY_DIMENSION_TERMS.get(dimension, (dimension,))
+            if not any(term.casefold() in summary_folded for term in terms):
+                errors.append(
+                    f"summary must explain uncovered dimension: {dimension}"
+                )
     explained_isolated_ids = set(re.findall(r"BR-\d{2,}", summary))
     missing_coverage = sorted(
         known_ids - covered_ids - explained_isolated_ids
@@ -4550,7 +5364,7 @@ def _validate_consistency(
             "groups do not cover all input rule ids: "
             + ", ".join(missing_coverage)
         )
-    for index, conflict in enumerate(payload.get("conflicts") or []):
+    for index, conflict in enumerate(conflicts_list):
         if not isinstance(conflict, dict):
             errors.append(f"conflicts[{index}] must be an object")
             continue
@@ -4574,7 +5388,7 @@ def _validate_consistency(
             errors.append(f"conflicts[{index}] has unknown rule ids: {unknown}")
         if kind != "unreachable" and len(ids) < 2:
             errors.append(f"conflicts[{index}] must reference at least two rules")
-    for index, question in enumerate(payload.get("questions") or []):
+    for index, question in enumerate(questions_list):
         if not isinstance(question, dict):
             errors.append(f"questions[{index}] must be an object")
             continue
@@ -4616,6 +5430,11 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         _remove_files(
             workspace,
             (
+                "规则草稿.json",
+                "规则草稿.md",
+                "最终规则.json",
+                "最终规则.md",
+                "评审建议.json",
                 "rules.draft.json",
                 "rules.draft.md",
                 "rules.final.json",
@@ -4643,6 +5462,11 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
     _remove_files(
         workspace,
         (
+            "规则草稿.json",
+            "规则草稿.md",
+            "最终规则.json",
+            "最终规则.md",
+            "评审建议.json",
             "rules.draft.json",
             "rules.draft.md",
             "rules.final.json",
@@ -4665,10 +5489,10 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         "consistency",
         workspace,
         (
-            "questions.json",
-            "questions.md",
-            "questions.xlsx",
-            "review-recommendation.json",
+            "待确认问题清单.json",
+            "待确认问题清单.md",
+            "待确认问题清单.xlsx",
+            "评审建议.json",
         ),
     )
     _save_manifest(manifest_path, manifest)
@@ -5000,8 +5824,6 @@ def _render_review(
 
 
 def _issue_kind_bucket(kind: str) -> str:
-    if kind in ("conflict", "question"):
-        return "conflict_question"
     return kind
 
 
@@ -5016,8 +5838,50 @@ def _issue_fingerprint(
             "kind": _issue_kind_bucket(kind),
             "text": _normalize_text(text),
             "related_rule_ids": sorted(set(related_rule_ids)),
+            "source": _normalize_text(source),
         }
     )[:12]
+
+
+def _display_doc_name(doc: str) -> str:
+    value = str(doc or "").strip()
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme == "file":
+        return Path(urllib.request.url2pathname(parsed.path)).name
+    return value
+
+
+def _evidence_location(entry: dict[str, Any]) -> str:
+    doc = _display_doc_name(str(entry.get("doc") or ""))
+    section = str(entry.get("section") or "").strip()
+    if doc and section:
+        return f"{doc}#{section}"
+    return section or doc
+
+
+def _issue_source_location(item: dict[str, Any]) -> str:
+    locations = [
+        location
+        for location in (
+            _evidence_location(entry)
+            for entry in item.get("evidence") or []
+            if isinstance(entry, dict)
+        )
+        if location
+    ]
+    if locations:
+        return "\uff1b".join(dict.fromkeys(locations))
+    source = str(item.get("source") or "").strip()
+    if source and (
+        "#" in source
+        or source.startswith(("http://", "https://", "file://"))
+        or any(
+            source.lower().endswith(extension)
+            for extension in (".md", ".txt", ".html", ".json")
+        )
+    ):
+        return source
+    return "未定位到原文"
 
 
 def _collect_question_issues(
@@ -5048,6 +5912,9 @@ def _collect_question_issues(
                 "reason": str(item.get("reason") or ""),
                 "impact": str(item.get("impact") or ""),
                 "source": source,
+                "suggested_resolution": str(
+                    item.get("suggested_resolution") or ""
+                ),
                 "related_rule_ids": related,
                 "blocking": True,
                 "fingerprint": _issue_fingerprint(
@@ -5075,6 +5942,9 @@ def _collect_question_issues(
                 "reason": f"{item.get('kind') or 'other'} / {severity}".strip(" /"),
                 "impact": str(item.get("decision") or ""),
                 "source": source,
+                "suggested_resolution": str(
+                    item.get("suggested_resolution") or ""
+                ),
                 "related_rule_ids": related,
                 "blocking": severity != "minor",
                 "fingerprint": _issue_fingerprint(
@@ -5093,16 +5963,31 @@ def _collect_question_issues(
         if not text:
             continue
         related = [str(value) for value in item.get("affected_rule_ids") or []]
-        source = str(item.get("check_dimension") or "gap")
+        dimension = str(item.get("check_dimension") or "").strip()
+        source = dimension or "gap"
+        gap_kind = str(item.get("kind") or "implicit")
+        raw_blocking = item.get("blocking")
+        if isinstance(raw_blocking, bool):
+            blocking = raw_blocking
+        else:
+            blocking = gap_kind == "document_structure" or (
+                gap_kind == "missing"
+                and dimension in BLOCKING_GAP_DIMENSIONS
+            )
         issues.append(
             {
                 "kind": "gap",
+                "gap_kind": gap_kind,
                 "text": text,
                 "reason": str(item.get("reason") or ""),
                 "impact": "",
                 "source": source,
+                "suggested_resolution": str(
+                    item.get("suggested_resolution") or ""
+                ),
+                "check_dimension": dimension or None,
                 "related_rule_ids": related,
-                "blocking": False,
+                "blocking": blocking,
                 "fingerprint": _issue_fingerprint("gap", text, related, source),
             }
         )
@@ -5122,6 +6007,9 @@ def _collect_question_issues(
                 "reason": str(item.get("reason") or ""),
                 "impact": str(item.get("impact") or ""),
                 "source": source,
+                "suggested_resolution": str(
+                    item.get("suggested_resolution") or ""
+                ),
                 "related_rule_ids": related,
                 "blocking": True,
                 "fingerprint": _issue_fingerprint(
@@ -5149,6 +6037,9 @@ def _collect_question_issues(
                 "reason": str(item.get("reason") or ""),
                 "impact": severity,
                 "source": source,
+                "suggested_resolution": str(
+                    item.get("suggested_resolution") or ""
+                ),
                 "related_rule_ids": related,
                 "blocking": severity != "minor",
                 "fingerprint": _issue_fingerprint(
@@ -5251,6 +6142,15 @@ def _collect_question_issues(
             if parts:
                 existing[key] = "\uff1b".join(parts)
 
+        existing_suggestion = str(
+            existing.get("suggested_resolution") or ""
+        ).strip()
+        item_suggestion = str(
+            item.get("suggested_resolution") or ""
+        ).strip()
+        if len(item_suggestion) > len(existing_suggestion):
+            existing["suggested_resolution"] = item_suggestion
+
     deduplicated: dict[str, dict[str, Any]] = {}
     for item in issues:
         fingerprint = str(item["fingerprint"])
@@ -5259,22 +6159,28 @@ def _collect_question_issues(
             continue
         _merge_issue(deduplicated[fingerprint], item)
 
-    # 同桶 + 同一组关联规则 = 同一根因，即使 kind/text/source 不同也合并。
-    by_ruleset: dict[tuple[str, ...] | tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+    # 只有 kind 与归一化文本都一致的条目才可合并；仅凭关联规则相同会把
+    # 同一规则下的多个独立问题误并成一条。
+    by_text: dict[tuple[Any, ...], dict[str, Any]] = {}
     for item in deduplicated.values():
-        rules = tuple(sorted(set(item.get("related_rule_ids") or [])))
-        key = (
-            (_issue_kind_bucket(str(item["kind"])), rules)
-            if rules
-            else (str(item["fingerprint"]),)
-        )
-        if key not in by_ruleset:
-            by_ruleset[key] = item
+        issue_kind = str(item.get("kind") or "")
+        normalized_text = _normalize_text(item.get("text"))
+        if issue_kind == "gap":
+            key = (
+                issue_kind,
+                str(item.get("gap_kind") or ""),
+                str(item.get("check_dimension") or ""),
+                normalized_text,
+            )
+        else:
+            key = (issue_kind, normalized_text)
+        if key not in by_text:
+            by_text[key] = item
             continue
-        _merge_issue(by_ruleset[key], item)
+        _merge_issue(by_text[key], item)
 
     ordered = sorted(
-        by_ruleset.values(),
+        by_text.values(),
         key=lambda item: (
             ["conflict", "question", "image", "gap"].index(str(item["kind"])),
             str(item["text"]),
@@ -5288,27 +6194,62 @@ def _collect_question_issues(
         for rule in draft.get("rules") or []
         if isinstance(rule, dict)
     }
+    consistency_rules_by_id: dict[str, dict[str, Any]] = {}
+    try:
+        consistency_input = _load_json(workspace / "consistency.input.json")
+        consistency_rules_by_id = {
+            str(rule.get("rule_id") or ""): rule
+            for rule in consistency_input.get("rules") or []
+            if isinstance(rule, dict)
+        }
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
     for item in ordered:
         evidence: list[dict[str, str]] = []
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, str, str]] = set()
         for rid in item.get("related_rule_ids") or []:
-            rule = rules_by_id.get(str(rid))
-            if not rule:
-                continue
-            source = rule.get("source")
+            rule_id = str(rid)
+            rule = rules_by_id.get(rule_id)
+            source = rule.get("source") if isinstance(rule, dict) else {}
             if not isinstance(source, dict):
-                continue
+                source = {}
+            doc = str(source.get("doc") or "").strip()
             section = str(source.get("section") or "").strip()
             quote = str(source.get("quote") or "").strip()
+            if not section:
+                consistency_rule = consistency_rules_by_id.get(rule_id) or {}
+                section = str(
+                    consistency_rule.get("source_section") or ""
+                ).strip()
             if not section and not quote:
                 continue
-            key = (section, quote)
+            key = (doc, section, quote)
             if key in seen:
                 continue
             seen.add(key)
-            evidence.append({"rule_id": str(rid), "section": section, "quote": quote})
+            evidence.append(
+                {
+                    "rule_id": rule_id,
+                    "doc": doc,
+                    "section": section,
+                    "quote": quote,
+                }
+            )
         item["evidence"] = evidence
+        item["source_location"] = _issue_source_location(item)
     return ordered
+
+
+def _question_recommended_action(item: dict[str, Any]) -> str:
+    kind = str(item.get("kind") or "")
+    blocking = bool(item.get("blocking"))
+    if kind == "image":
+        return "建议先完成图片评审"
+    if kind in {"conflict", "gap"} and blocking:
+        return "建议修改需求"
+    if kind == "question" and blocking:
+        return "建议直接确认"
+    return "可暂缓"
 
 
 def _build_review_recommendation(
@@ -5332,6 +6273,50 @@ def _build_review_recommendation(
         for item in issues
         if item.get("kind") == "image" and item.get("blocking")
     ]
+    gap_issues = [
+        item for item in requirement_issues if item.get("kind") == "gap"
+    ]
+    blocking_gaps = [
+        item for item in blocking_requirements if item.get("kind") == "gap"
+    ]
+    minor_conflicts = [
+        item
+        for item in requirement_issues
+        if item.get("kind") == "conflict" and not item.get("blocking")
+    ]
+    revision_decisions = [
+        item
+        for item in issues
+        if item.get("confirmation_status") == "needs_requirement_revision"
+    ]
+    deferred_decisions = [
+        item
+        for item in issues
+        if item.get("confirmation_status") == "deferred"
+    ]
+    pending_decisions = [
+        item
+        for item in issues
+        if item.get("confirmation_status") == "pending"
+    ]
+    issue_kinds = ("question", "conflict", "gap", "image")
+    issue_counts = {
+        kind: sum(1 for item in issues if item.get("kind") == kind)
+        for kind in issue_kinds
+    }
+    blocking_issue_counts = {
+        kind: sum(
+            1
+            for item in issues
+            if item.get("kind") == kind and item.get("blocking")
+        )
+        for kind in issue_kinds
+    }
+    gap_dimensions: dict[str, int] = {}
+    for item in gap_issues:
+        dimension = str(item.get("check_dimension") or "").strip()
+        if dimension:
+            gap_dimensions[dimension] = gap_dimensions.get(dimension, 0) + 1
     affected_rule_ids = sorted(
         {
             str(rule_id)
@@ -5341,9 +6326,21 @@ def _build_review_recommendation(
         }
     )
 
-    if not blocking_requirements and not blocking_images:
+    if revision_decisions:
+        mode = "revise"
+        reason = (
+            f"已有 {len(revision_decisions)} 项问题标记为“需修改需求”；"
+            "请先修改原需求文档并重新生成，不能进入确认定稿。"
+        )
+    elif not blocking_requirements and not blocking_images:
         mode = "complete"
-        reason = "没有待确认的阻塞问题，可以输出最终规则。"
+        if gap_issues:
+            reason = (
+                f"没有阻塞问题；另有 {len(gap_issues)} 个非阻塞缺口/说明，"
+                "已保留在清单中，可以输出最终规则。"
+            )
+        else:
+            reason = "没有待确认的阻塞问题，可以输出最终规则。"
     elif blocking_conflicts or (
         len(blocking_requirements) > CONFIRM_RECOMMENDATION_MAX_ISSUES
     ):
@@ -5375,6 +6372,16 @@ def _build_review_recommendation(
         ),
         "blocking_requirement_issue_count": len(blocking_requirements),
         "blocking_conflict_count": len(blocking_conflicts),
+        "gap_count": len(gap_issues),
+        "blocking_gap_count": len(blocking_gaps),
+        "minor_conflict_count": len(minor_conflicts),
+        "revision_required_count": len(revision_decisions),
+        "deferred_count": len(deferred_decisions),
+        "pending_count": len(pending_decisions),
+        "needs_requirement_revision": bool(revision_decisions),
+        "issue_counts": issue_counts,
+        "blocking_issue_counts": blocking_issue_counts,
+        "gap_dimensions": gap_dimensions,
         "affected_rule_ids": affected_rule_ids,
         "total_rule_count": total_rule_count,
         "reason": reason,
@@ -5391,20 +6398,25 @@ def _write_question_bundle(
     if confirmations is None:
         confirmations = _load_confirmations(workspace)
 
-    confirmation_answers: list[dict[str, Any]] = []
+    decision_records: list[dict[str, Any]] = []
     for item in confirmations.get("answers") or []:
         if not isinstance(item, dict):
             continue
-        answer = str(item.get("answer") or "").strip()
-        if not answer:
+        status = _confirmation_record_status(item)
+        answer = _confirmation_answer_text(item)
+        if status == "confirmed" and not answer:
             continue
-        confirmation_answers.append(
+        decision_records.append(
             {
                 "id": str(
                     item.get("question_id") or item.get("id") or ""
                 ),
                 "kind": str(item.get("kind") or ""),
                 "text": str(item.get("question") or item.get("text") or ""),
+                "confirmation_status": status,
+                "confirmation_status_label": _confirmation_status_label(
+                    status
+                ),
                 "answer": answer,
                 "confirmed_by": str(item.get("confirmed_by") or ""),
                 "confirmed_at": str(item.get("confirmed_at") or ""),
@@ -5414,8 +6426,18 @@ def _write_question_bundle(
                     for value in item.get("related_rule_ids") or []
                 ],
                 "note": str(item.get("note") or ""),
+                "source_input": (
+                    dict(item.get("source_input"))
+                    if isinstance(item.get("source_input"), dict)
+                    else {}
+                ),
             }
         )
+    confirmation_answers = [
+        item
+        for item in decision_records
+        if item["confirmation_status"] == "confirmed"
+    ]
 
     confirmed_by_fingerprint = {
         item["fingerprint"]: item
@@ -5427,14 +6449,57 @@ def _write_question_bundle(
         for item in confirmation_answers
         if _normalize_text(item["text"])
     }
+    decisions_by_fingerprint = {
+        item["fingerprint"]: item
+        for item in decision_records
+        if item["fingerprint"]
+    }
+    decisions_by_text = {
+        _normalize_text(item["text"]): item
+        for item in decision_records
+        if _normalize_text(item["text"])
+    }
 
     open_issues: list[dict[str, Any]] = []
     for item in issues:
         confirmation = confirmed_by_fingerprint.get(
             str(item.get("fingerprint") or "")
         ) or confirmed_by_text.get(_normalize_text(item.get("text")))
-        if confirmation is None:
-            open_issues.append(item)
+        if confirmation is not None:
+            continue
+        decision = decisions_by_fingerprint.get(
+            str(item.get("fingerprint") or "")
+        ) or decisions_by_text.get(_normalize_text(item.get("text")))
+        enriched = dict(item)
+        enriched["recommended_action"] = _question_recommended_action(item)
+        enriched["suggested_resolution"] = str(
+            item.get("suggested_resolution") or ""
+        )
+        if decision:
+            enriched.update(
+                {
+                    "confirmation_status": decision["confirmation_status"],
+                    "confirmation_status_label": decision[
+                        "confirmation_status_label"
+                    ],
+                    "confirmation_answer": decision["answer"],
+                    "confirmation_reviewer": decision["confirmed_by"],
+                    "confirmation_time": decision["confirmed_at"],
+                    "confirmation_note": decision["note"],
+                }
+            )
+        else:
+            enriched.update(
+                {
+                    "confirmation_status": "pending",
+                    "confirmation_status_label": "未确认",
+                    "confirmation_answer": "",
+                    "confirmation_reviewer": "",
+                    "confirmation_time": "",
+                    "confirmation_note": "",
+                }
+            )
+        open_issues.append(enriched)
 
     question_set_sha256 = _sha_json(open_issues)
     try:
@@ -5459,10 +6524,11 @@ def _write_question_bundle(
         "question_set_sha256": question_set_sha256,
         "issues": open_issues,
         "resolved": confirmation_answers,
+        "confirmation_records": decision_records,
         "review_recommendation": recommendation,
     }
-    _write_json(workspace / "questions.json", payload)
-    _write_json(workspace / "review-recommendation.json", recommendation)
+    _write_json(workspace / "待确认问题清单.json", payload)
+    _write_json(workspace / "评审建议.json", recommendation)
 
     mode_labels = {
         "complete": "直接输出规则包",
@@ -5470,8 +6536,14 @@ def _write_question_bundle(
         "revise": "需求变更后重算",
         "review_image": "先完成图片评审",
     }
+    kind_labels = {
+        "question": "待确认问题",
+        "conflict": "冲突",
+        "gap": "缺口",
+        "image": "图片问题",
+    }
     lines = [
-        "# 需求问题清单",
+        "# 待确认问题清单",
         "",
         f"- 需求版本\uff1a{payload['version_label'] or '未版本化'}",
         f"- 待处理问题\uff1a{len(open_issues)}",
@@ -5480,8 +6552,8 @@ def _write_question_bundle(
         f"- 评审建议\uff1a{mode_labels.get(recommendation['recommended_mode'], recommendation['recommended_mode'])}",
         f"- 建议说明\uff1a{recommendation['reason']}",
         "",
-        "| 编号 | 类别 | 问题 | 影响/原因 | 关联规则 | 来源 | 阻塞 |",
-        "|---|---|---|---|---|---|---|",
+        "| 编号 | 类别 | 问题 | 影响/原因 | 关联规则 | 原文位置 | 阻塞 | 推荐处理 | 确认状态 |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for item in open_issues:
         lines.append(
@@ -5489,21 +6561,30 @@ def _write_question_bundle(
             + " | ".join(
                 [
                     str(item["id"]),
-                    str(item["kind"]),
+                    kind_labels.get(
+                        str(item["kind"]),
+                        str(item["kind"]),
+                    ),
                     str(item["text"]).replace("|", r"\|"),
                     str(item.get("impact") or item.get("reason") or "").replace(
                         "|",
                         r"\|",
                     ),
                     ", ".join(item.get("related_rule_ids") or []) or "-",
-                    str(item.get("source") or "-").replace("|", r"\|"),
+                    str(
+                        item.get("source_location") or "未定位到原文"
+                    ).replace("|", r"\|"),
                     "是" if item.get("blocking") else "否",
+                    str(item.get("recommended_action") or ""),
+                    str(
+                        item.get("confirmation_status_label") or "未确认"
+                    ),
                 ]
             )
             + " |"
         )
     if not open_issues:
-        lines.append("| - | - | 无待确认问题 | - | - | - | 否 |")
+        lines.append("| - | - | 无待确认问题 | - | - | - | 否 | - | - |")
     if open_issues:
         lines.extend(["", "## 原文证据", ""])
         for item in open_issues:
@@ -5513,9 +6594,11 @@ def _write_question_bundle(
             lines.append(f"- {item['id']}\uff1a")
             for entry in evidence:
                 rid = str(entry.get("rule_id") or "")
-                section = str(entry.get("section") or "").replace("|", r"\|")
+                location = _evidence_location(entry).replace("|", r"\|")
                 quote = str(entry.get("quote") or "").replace("|", r"\|")
-                lines.append(f"  - {rid}\uff08{section}\uff09\uff1a{quote}")
+                lines.append(
+                    f"  - {rid}\uff08{location or '未定位'}\uff09\uff1a{quote}"
+                )
     if confirmation_answers:
         lines.extend(
             [
@@ -5541,80 +6624,74 @@ def _write_question_bundle(
                 )
                 + " |"
             )
-    _write_text(workspace / "questions.md", "\n".join(lines) + "\n")
+    _write_text(
+        workspace / "待确认问题清单.md",
+        "\n".join(lines) + "\n",
+    )
 
-    question_headers = [
-        "id",
-        "kind",
-        "question",
-        "reason",
-        "impact",
-        "related_rule_ids",
-        "source",
-        "evidence",
-        "blocking",
-        "fingerprint",
-        "answer",
-        "confirmed_by",
-        "confirmed_at",
-        "note",
-    ]
+    question_headers = list(QUESTION_WORKBOOK_HEADERS)
     question_rows: list[list[Any]] = []
     for item in open_issues:
-        evidence = "\uff1b".join(
-            f"{entry.get('rule_id') or ''}:{entry.get('section') or ''}|{entry.get('quote') or ''}"
+        evidence_lines = [
+            (
+                f"{entry.get('rule_id') or '-'}\uff1a"
+                f"{entry.get('quote') or ''}"
+            )
             for entry in item.get("evidence") or []
-        )
+            if str(entry.get("quote") or "").strip()
+        ]
         question_rows.append(
             [
                 item["id"],
-                item["kind"],
+                kind_labels.get(
+                    str(item["kind"]),
+                    str(item["kind"]),
+                ),
                 item["text"],
                 item.get("reason") or "",
                 item.get("impact") or "",
                 ",".join(item.get("related_rule_ids") or []),
-                item.get("source") or "",
-                evidence,
-                "true" if item.get("blocking") else "false",
+                item.get("source_location") or "未定位到原文",
+                "\n".join(evidence_lines),
+                "是" if item.get("blocking") else "否",
                 item.get("fingerprint") or "",
-                "",
-                "",
-                "",
-                "",
+                item.get("recommended_action")
+                or _question_recommended_action(item),
+                item.get("suggested_resolution") or "",
+                item.get("confirmation_status_label") or "未确认",
+                item.get("confirmation_answer") or "",
+                item.get("confirmation_reviewer") or "",
+                item.get("confirmation_time") or "",
+                item.get("confirmation_note") or "",
             ]
         )
     _write_xlsx_rows(
-        workspace / "questions.xlsx",
+        workspace / "待确认问题清单.xlsx",
         question_headers,
         question_rows,
-        column_widths={
-            "id": 10,
-            "kind": 12,
-            "question": 42,
-            "reason": 30,
-            "impact": 30,
-            "related_rule_ids": 20,
-            "source": 24,
-            "evidence": 56,
-            "blocking": 10,
-            "fingerprint": 18,
-            "answer": 42,
-            "confirmed_by": 16,
-            "confirmed_at": 22,
-            "note": 32,
-        },
-        input_headers={
-            "answer",
-            "confirmed_by",
-            "confirmed_at",
-            "note",
+        column_widths=QUESTION_WORKBOOK_WIDTHS,
+        input_headers=QUESTION_WORKBOOK_INPUT_HEADERS,
+        validation_lists={
+            "确认状态": list(CONFIRMATION_STATUS_LABELS.values()),
         },
     )
-    _remove_files(workspace, ("questions.csv",))
+    _remove_files(
+        workspace,
+        (
+            "questions.csv",
+            "questions.xlsx",
+            "questions.json",
+            "questions.md",
+            "review-recommendation.json",
+            "version-comparison.json",
+        ),
+    )
 
     parent_value = str(manifest.get("parent_workspace") or "")
     if parent_value:
-        parent_questions = Path(parent_value) / "questions.json"
+        parent_questions = Path(parent_value) / "待确认问题清单.json"
+        if not parent_questions.is_file():
+            parent_questions = Path(parent_value) / "questions.json"
         if parent_questions.is_file():
             try:
                 previous = _load_json(parent_questions)
@@ -5644,7 +6721,7 @@ def _write_question_bundle(
                         for key in sorted(current_issues.keys() & previous_issues.keys())
                     ],
                 }
-                _write_json(workspace / "version-comparison.json", comparison)
+                _write_json(workspace / "版本对比.json", comparison)
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
     return payload
@@ -5663,8 +6740,13 @@ def _confirmation_header_key(value: Any) -> str:
         "问题指纹": "fingerprint",
         "answer": "answer",
         "回答": "answer",
+        "确认方案": "answer",
         "确认结果": "answer",
         "确认答案": "answer",
+        "confirmationstatus": "confirmation_status",
+        "status": "confirmation_status",
+        "状态": "confirmation_status",
+        "确认状态": "confirmation_status",
         "confirmedby": "confirmed_by",
         "确认人": "confirmed_by",
         "confirmedat": "confirmed_at",
@@ -5673,6 +6755,89 @@ def _confirmation_header_key(value: Any) -> str:
         "备注": "note",
     }
     return aliases.get(normalized, "")
+
+
+def _normalize_confirmation_status(value: Any) -> str:
+    text = _normalize_text(value)
+    if not text:
+        return ""
+    return CONFIRMATION_STATUS_VALUES.get(
+        text,
+        CONFIRMATION_STATUS_VALUES.get(text.lower(), text),
+    )
+
+
+def _confirmation_status_label(value: Any) -> str:
+    status = _normalize_confirmation_status(value)
+    return CONFIRMATION_STATUS_LABELS.get(status, str(value or "").strip())
+
+
+def _confirmation_record_status(item: dict[str, Any]) -> str:
+    raw_status = (
+        item.get("confirmation_status")
+        or item.get("status")
+        or item.get("确认状态")
+        or ""
+    )
+    status = _normalize_confirmation_status(raw_status)
+    if status:
+        return status
+    if _normalize_text(
+        item.get("answer")
+        or item.get("确认方案")
+        or item.get("回答")
+        or ""
+    ):
+        # 旧版只有“回答”列或 answer 字段，填写即表示确认。
+        return "confirmed"
+    return "pending"
+
+
+def _confirmation_answer_text(item: dict[str, Any]) -> str:
+    return _normalize_text(
+        item.get("answer")
+        or item.get("确认方案")
+        or item.get("回答")
+        or ""
+    )
+
+
+def _confirmed_answers(
+    confirmations: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    if not isinstance(confirmations, dict):
+        return []
+    confirmed: list[dict[str, Any]] = []
+    for item in confirmations.get("answers") or []:
+        if not isinstance(item, dict):
+            continue
+        if _confirmation_record_status(item) != "confirmed":
+            continue
+        answer = _confirmation_answer_text(item)
+        if not answer:
+            continue
+        confirmed.append(
+            {
+                **item,
+                "confirmation_status": "confirmed",
+                "answer": answer,
+            }
+        )
+    return confirmed
+
+
+def _attach_confirmation_source(
+    payload: dict[str, Any],
+    path: Path,
+) -> dict[str, Any]:
+    payload = dict(payload)
+    suffix = path.suffix.lower().lstrip(".")
+    payload["source_input"] = {
+        "file_name": path.name,
+        "sha256": _file_sha256(path),
+        "format": suffix or "unknown",
+    }
+    return payload
 
 
 def _confirmation_payload_from_rows(
@@ -5689,12 +6854,38 @@ def _confirmation_payload_from_rows(
             "answers": [],
         }
     headers = [_confirmation_header_key(value) for value in rows[0]]
+    status_column_present = "confirmation_status" in headers
     answers: list[dict[str, Any]] = []
+    input_keys = {
+        "confirmation_status",
+        "answer",
+        "confirmed_by",
+        "confirmed_at",
+        "note",
+    }
     for row in rows[1:]:
         values: dict[str, str] = {}
         for index, key in enumerate(headers):
             if key and index < len(row):
                 values[key] = str(row[index] or "").strip()
+        if not any(values.get(key, "") for key in input_keys):
+            continue
+        if status_column_present:
+            status = _normalize_confirmation_status(
+                values.get("confirmation_status")
+            )
+            answers.append(
+                {
+                    "question_id": values.get("question_id", ""),
+                    "fingerprint": values.get("fingerprint", ""),
+                    "confirmation_status": status,
+                    "answer": values.get("answer", ""),
+                    "confirmed_by": values.get("confirmed_by", ""),
+                    "confirmed_at": values.get("confirmed_at", ""),
+                    "note": values.get("note", ""),
+                }
+            )
+            continue
         answer = values.get("answer", "")
         if not answer:
             continue
@@ -5702,6 +6893,7 @@ def _confirmation_payload_from_rows(
             {
                 "question_id": values.get("question_id", ""),
                 "fingerprint": values.get("fingerprint", ""),
+                "confirmation_status": "confirmed",
                 "answer": answer,
                 "confirmed_by": values.get("confirmed_by", ""),
                 "confirmed_at": values.get("confirmed_at", ""),
@@ -5714,6 +6906,7 @@ def _confirmation_payload_from_rows(
         "question_set_sha256": str(
             questions.get("question_set_sha256") or ""
         ),
+        "status_column_present": status_column_present,
         "answers": answers,
     }
 
@@ -5724,17 +6917,26 @@ def _read_confirmations_input(
 ) -> dict[str, Any]:
     suffix = path.suffix.lower()
     if suffix in {".xlsx", ".xlsm"}:
-        return _confirmation_payload_from_rows(
-            _read_xlsx_rows(path),
-            questions,
+        return _attach_confirmation_source(
+            _confirmation_payload_from_rows(
+                _read_xlsx_rows(path),
+                questions,
+            ),
+            path,
         )
     if suffix == ".csv":
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            return _confirmation_payload_from_rows(
-                [list(row) for row in csv.reader(handle)],
-                questions,
+            return _attach_confirmation_source(
+                _confirmation_payload_from_rows(
+                    [list(row) for row in csv.reader(handle)],
+                    questions,
+                ),
+                path,
             )
-    return _load_json(path)
+    payload = _load_json(path)
+    if not isinstance(payload, dict):
+        raise TypeError("confirmation input must be a JSON object")
+    return _attach_confirmation_source(payload, path)
 
 
 def _reviewed_image_summaries(workspace: Path) -> list[dict[str, Any]]:
@@ -5799,6 +7001,7 @@ def _build_confirmation_base(
         merged_draft,
         merged_context,
         existing_confirmations,
+        enforce_sequential_ids=False,
     )
     if not errors and not image_errors:
         return normalized, merged_context, []
@@ -5831,9 +7034,8 @@ def _filter_confirmed_issues(
 ) -> list[Any]:
     confirmed_texts = {
         _normalize_text(item.get("question") or item.get("text"))
-        for item in confirmations.get("answers") or []
-        if isinstance(item, dict)
-        and _normalize_text(item.get("question") or item.get("text"))
+        for item in _confirmed_answers(confirmations)
+        if _normalize_text(item.get("question") or item.get("text"))
     }
     filtered: list[Any] = []
     for item in items:
@@ -6001,6 +7203,7 @@ def cmd_ingest_rule_patch(args: argparse.Namespace) -> int:
             merged_draft,
             confirmation_context,
             confirmations,
+            enforce_sequential_ids=False,
         )
     )
     errors.extend(normalize_errors)
@@ -6064,7 +7267,7 @@ def cmd_ingest_rule_patch(args: argparse.Namespace) -> int:
         (
             "confirmation-base.json",
             "confirmation-context.json",
-            "confirmations.json",
+            "确认记录.json",
             "rule-analysis.input.json",
             "rule-analysis.json",
             "evidence.json",
@@ -6117,7 +7320,10 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).expanduser().resolve()
     try:
         context = _load_json(workspace / "context.json")
-        questions = _load_json(workspace / "questions.json")
+        questions_path = workspace / "待确认问题清单.json"
+        if not questions_path.is_file():
+            questions_path = workspace / "questions.json"
+        questions = _load_json(questions_path)
         payload = _read_confirmations_input(
             Path(args.input).expanduser(),
             questions,
@@ -6163,16 +7369,65 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     default_note = str(
         getattr(args, "note", "") or payload.get("note") or ""
     ).strip()
+    status_column_present = bool(payload.get("status_column_present"))
+    source_input = (
+        dict(payload.get("source_input"))
+        if isinstance(payload.get("source_input"), dict)
+        else {}
+    )
+    valid_statuses = set(CONFIRMATION_STATUS_LABELS)
     normalized_answers: list[dict[str, Any]] = []
     seen_fingerprints: set[str] = set()
+    existing_by_fingerprint = {
+        str(item.get("fingerprint") or ""): item
+        for item in existing.get("answers") or []
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
     for index, item in enumerate(payload.get("answers") or []):
         where = f"answers[{index}]"
         if not isinstance(item, dict):
             errors.append(f"{where} must be an object")
             continue
-        answer = _normalize_text(item.get("answer"))
-        if not answer:
-            errors.append(f"{where}.answer must not be empty")
+        raw_status = (
+            item.get("confirmation_status")
+            or item.get("status")
+            or item.get("确认状态")
+            or ""
+        )
+        confirmation_status = _normalize_confirmation_status(raw_status)
+        answer = _confirmation_answer_text(item)
+        note = str(item.get("note") or default_note).strip()
+        provided_at = str(
+            item.get("confirmed_at") or payload.get("confirmed_at") or ""
+        ).strip()
+        if not any(
+            [
+                str(raw_status or "").strip(),
+                answer,
+                str(item.get("confirmed_by") or "").strip(),
+                provided_at,
+                note,
+            ]
+        ):
+            continue
+        if not confirmation_status:
+            if status_column_present or str(raw_status or "").strip():
+                errors.append(
+                    f"{where}.confirmation_status must be one of: "
+                    "未确认, 已确认, 需修改需求, 暂缓"
+                )
+                continue
+            if answer:
+                # 兼容旧版只有 answer/回答 的确认 JSON。
+                confirmation_status = "confirmed"
+            else:
+                errors.append(f"{where}.confirmation_status is required")
+                continue
+        if confirmation_status not in valid_statuses:
+            errors.append(
+                f"{where}.confirmation_status is unsupported: "
+                f"{confirmation_status!r}"
+            )
             continue
         fingerprint = str(
             item.get("fingerprint") or item.get("question_fingerprint") or ""
@@ -6219,19 +7474,41 @@ def cmd_confirm(args: argparse.Namespace) -> int:
             )
             continue
         seen_fingerprints.add(issue_fingerprint)
-        reviewer = str(
-            item.get("confirmed_by") or default_reviewer
-        ).strip()
-        if not reviewer:
+        reviewer = str(item.get("confirmed_by") or default_reviewer).strip()
+        existing_record = existing_by_fingerprint.get(
+            issue_fingerprint, {}
+        )
+        if confirmation_status == "confirmed":
+            if not answer:
+                errors.append(
+                    f"{where}.answer must not be empty when "
+                    "confirmation_status is 已确认"
+                )
+                continue
+            if not reviewer:
+                errors.append(
+                    f"{where}.confirmed_by is required when "
+                    "confirmation_status is 已确认 (or pass --reviewer)"
+                )
+                continue
+            existing_confirmed_at = (
+                str(existing_record.get("confirmed_at") or "").strip()
+                if _confirmation_record_status(existing_record)
+                == "confirmed"
+                else ""
+            )
+            confirmed_at = provided_at or existing_confirmed_at or _now()
+        else:
+            confirmed_at = provided_at
+        if (
+            confirmation_status == "needs_requirement_revision"
+            and not note
+        ):
             errors.append(
-                f"{where}.confirmed_by is required (or pass --reviewer)"
+                f"{where}.note must describe the required requirement "
+                "change when confirmation_status is 需修改需求"
             )
             continue
-        confirmed_at = str(
-            item.get("confirmed_at")
-            or payload.get("confirmed_at")
-            or _now()
-        ).strip()
         normalized_answers.append(
             {
                 "fingerprint": issue_fingerprint,
@@ -6243,26 +7520,23 @@ def cmd_confirm(args: argparse.Namespace) -> int:
                     for value in issue.get("related_rule_ids") or []
                 ],
                 "question_set_sha256": current_question_hash,
+                "confirmation_status": confirmation_status,
+                "confirmation_status_label": _confirmation_status_label(
+                    confirmation_status
+                ),
                 "answer": answer,
                 "confirmed_by": reviewer,
                 "confirmed_at": confirmed_at,
-                "note": str(item.get("note") or default_note).strip(),
+                "note": note,
+                "recorded_at": _now(),
+                "source_input": source_input,
             }
         )
 
     if not normalized_answers and not errors:
-        errors.append("at least one non-empty answer is required")
+        errors.append("at least one confirmation decision is required")
     if errors:
         _print({"confirmed": False, "errors": errors})
-        return 2
-
-    base_analysis, base_context, base_errors = _build_confirmation_base(
-        workspace,
-        context,
-        existing,
-    )
-    if base_errors:
-        _print({"confirmed": False, "errors": base_errors})
         return 2
 
     merged_answers: dict[str, dict[str, Any]] = {}
@@ -6271,19 +7545,158 @@ def cmd_confirm(args: argparse.Namespace) -> int:
             continue
         fingerprint = str(item.get("fingerprint") or "")
         if fingerprint:
-            merged_answers[fingerprint] = item
+            record = dict(item)
+            status = _confirmation_record_status(record)
+            record["confirmation_status"] = status
+            record["confirmation_status_label"] = _confirmation_status_label(
+                status
+            )
+            answer = _confirmation_answer_text(record)
+            if answer:
+                record["answer"] = answer
+            merged_answers[fingerprint] = record
     for item in normalized_answers:
         merged_answers[item["fingerprint"]] = item
     answers_list = list(merged_answers.values())
+    confirmed_records = _confirmed_answers({"answers": answers_list})
+    revision_records = [
+        item
+        for item in answers_list
+        if _confirmation_record_status(item) == "needs_requirement_revision"
+    ]
+    deferred_records = [
+        item
+        for item in answers_list
+        if _confirmation_record_status(item) == "deferred"
+    ]
+    pending_records = [
+        item
+        for item in answers_list
+        if _confirmation_record_status(item) == "pending"
+    ]
+    now = _now()
+    latest_confirmed = confirmed_records[-1] if confirmed_records else {}
     confirmations = {
         "schema_version": 1,
         "context_id": context_id,
-        "updated_at": _now(),
-        "confirmed_by": normalized_answers[-1]["confirmed_by"],
-        "confirmed_at": normalized_answers[-1]["confirmed_at"],
+        "updated_at": now,
+        "source_input": source_input,
+        "confirmed_by": str(latest_confirmed.get("confirmed_by") or ""),
+        "confirmed_at": str(latest_confirmed.get("confirmed_at") or ""),
         "note": default_note,
+        "summary": {
+            "recorded": len(answers_list),
+            "confirmed": len(confirmed_records),
+            "needs_requirement_revision": len(revision_records),
+            "deferred": len(deferred_records),
+            "pending": len(pending_records),
+        },
         "answers": answers_list,
     }
+    requested_confirmation = any(
+        item["confirmation_status"] == "confirmed"
+        for item in normalized_answers
+    )
+    patch_requested = requested_confirmation and not revision_records
+    base_analysis: dict[str, Any] = {}
+    base_context: dict[str, Any] = {}
+    if patch_requested:
+        base_analysis, base_context, base_errors = _build_confirmation_base(
+            workspace,
+            context,
+            existing,
+        )
+        if base_errors:
+            _print({"confirmed": False, "errors": base_errors})
+            return 2
+
+    _write_json(workspace / "确认记录.json", confirmations)
+    _remove_files(workspace, ("confirmations.json",))
+
+    if not patch_requested:
+        if revision_records:
+            _remove_files(
+                workspace,
+                (
+                    "最终规则.json",
+                    "最终规则.md",
+                    "rules.final.json",
+                    "rules.final.md",
+                ),
+            )
+        _remove_files(
+            workspace,
+            ("confirmation-base.json", "confirmation-context.json"),
+        )
+        for relative_path in (
+            "prompt/rule-analysis.md",
+            "prompt/rule-analysis.full.md",
+            "schema/rule-analysis-patch.schema.json",
+        ):
+            (workspace / relative_path).unlink(missing_ok=True)
+        manifest["confirmations"] = {
+            **confirmations["summary"],
+            "updated_at": now,
+        }
+        manifest["confirmation_patch"] = {
+            "available": False,
+            "answers": 0,
+        }
+        _set_stage(
+            manifest,
+            "collect" if revision_records else "finalize",
+            "pending",
+        )
+        manifest["package_status"] = "incomplete"
+        _save_manifest(manifest_path, manifest)
+        if revision_records:
+            _print(
+                {
+                    "confirmed": False,
+                    "recorded": len(normalized_answers),
+                    "total_records": len(answers_list),
+                    "needs_requirement_revision": True,
+                    "next_stage": "collect",
+                    "next_action": {
+                        "stage": "collect",
+                        "kind": "requirement_revision",
+                        "description": (
+                            "请修改原需求文档后重新运行 requirement-refiner。"
+                            "状态为“需修改需求”的问题不能进入确认定稿。"
+                        ),
+                    },
+                    "workspace": str(workspace),
+                }
+            )
+        else:
+            _print(
+                {
+                    "confirmed": False,
+                    "recorded": len(normalized_answers),
+                    "total_records": len(answers_list),
+                    "pending": len(pending_records),
+                    "deferred": len(deferred_records),
+                    "next_stage": "confirm",
+                    "next_action": {
+                        "stage": "confirm",
+                        "kind": "resolve_open_issues",
+                        "description": (
+                            "继续在待确认问题清单.xlsx 中处理状态为"
+                            "“未确认”或“暂缓”的问题。"
+                        ),
+                    },
+                    "workspace": str(workspace),
+                }
+            )
+        return 0
+
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("rule_analysis", "consistency", "validate", "finalize"),
+        remove_rule_analysis_evidence=True,
+    )
+    _remove_files(workspace, ("rule-analysis.input.json",))
     _write_json(workspace / "confirmation-base.json", base_analysis)
     confirmation_context = json.loads(
         json.dumps(base_context, ensure_ascii=False)
@@ -6296,15 +7709,6 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         workspace / "confirmation-context.json",
         confirmation_context,
     )
-    _write_json(workspace / "confirmations.json", confirmations)
-
-    _invalidate_rule_results(
-        workspace,
-        manifest,
-        stages=("rule_analysis", "consistency", "validate", "finalize"),
-        remove_rule_analysis_evidence=True,
-    )
-    _remove_files(workspace, ("rule-analysis.input.json",))
     _write_confirmation_patch_prompt(workspace)
     _write_text(
         workspace / "prompt" / "rule-analysis.full.md",
@@ -6320,7 +7724,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         "rule_analysis",
         workspace,
         (
-            "confirmations.json",
+            "确认记录.json",
             "confirmation-base.json",
             "confirmation-context.json",
             "schema/rule-analysis-patch.schema.json",
@@ -6329,19 +7733,21 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         ),
     )
     manifest["confirmations"] = {
-        "count": len(answers_list),
-        "updated_at": confirmations["updated_at"],
+        **confirmations["summary"],
+        "updated_at": now,
     }
     manifest["confirmation_patch"] = {
         "available": True,
-        "answers": len(answers_list),
+        "answers": len(confirmed_records),
     }
     _save_manifest(manifest_path, manifest)
     _print(
         {
             "confirmed": True,
             "answers": len(normalized_answers),
-            "total_confirmations": len(answers_list),
+            "confirmed_answers": len(confirmed_records),
+            "total_confirmations": len(confirmed_records),
+            "needs_requirement_revision": False,
             "next_stage": _next_stage(manifest),
             "next_action": {
                 "stage": "rule_analysis",
@@ -6375,6 +7781,11 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     _remove_files(
         workspace,
         (
+            "规则草稿.json",
+            "规则草稿.md",
+            "最终规则.json",
+            "最终规则.md",
+            "archive.json",
             "rules.draft.json",
             "rules.draft.md",
             "rules.final.json",
@@ -6400,6 +7811,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         merged_draft,
         merged_context,
         confirmations,
+        enforce_sequential_ids=False,
     )
     errors.extend(image_errors)
     evidence_by_image: dict[str, list[str]] = {}
@@ -6457,8 +7869,12 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     blocking_open_issues = [
         item for item in open_issues if item.get("blocking")
     ]
-    confirmation_count = len(confirmations.get("answers") or [])
-    _write_json(workspace / "rules.draft.json", normalized)
+    needs_requirement_revision = any(
+        item.get("confirmation_status") == "needs_requirement_revision"
+        for item in open_issues
+    )
+    confirmation_count = len(_confirmed_answers(confirmations))
+    _write_json(workspace / "规则草稿.json", normalized)
     evidence["consistency"] = consistency_scan
     _write_json(workspace / "evidence.json", evidence)
     archive_record: dict[str, Any] = {}
@@ -6484,14 +7900,18 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "note": archive_note,
             "decision": archive_record["decision"],
         }
-        _write_json(workspace / "archive.json", archive_record)
-        _write_json(workspace / "rules.draft.json", normalized)
+        _write_json(workspace / "归档记录.json", archive_record)
+        _write_json(workspace / "规则草稿.json", normalized)
     package_status = (
         "archived"
         if archive_requested
         else (
             "incomplete"
-            if image_incomplete or blocking_open_issues
+            if (
+                image_incomplete
+                or blocking_open_issues
+                or needs_requirement_revision
+            )
             else "complete"
         )
     )
@@ -6510,16 +7930,21 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             f"- 未改版需求文档\uff0c保留未决问题 {len(archive_record['open_issues'])} 项\n"
         )
     _write_text(
-        workspace / "rules.draft.md",
+        workspace / "规则草稿.md",
         review_text,
     )
     if package_status == "complete":
-        _write_json(workspace / "rules.final.json", normalized)
-        _write_text(workspace / "rules.final.md", review_text)
+        _write_json(workspace / "最终规则.json", normalized)
+        _write_text(workspace / "最终规则.md", review_text)
     else:
         _remove_files(
             workspace,
-            ("rules.final.json", "rules.final.md"),
+            (
+                "最终规则.json",
+                "最终规则.md",
+                "rules.final.json",
+                "rules.final.md",
+            ),
         )
     _record_stage_artifacts(
         manifest,
@@ -6532,21 +7957,21 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         "finalize",
         workspace,
         (
-            "rules.draft.json",
-            "rules.draft.md",
-            "rules.final.json",
-            "rules.final.md",
+            "规则草稿.json",
+            "规则草稿.md",
+            "最终规则.json",
+            "最终规则.md",
             "evidence.json",
             "context.merged.json",
             "image-evidence.json",
             "diagnostics.json",
-            "questions.json",
-            "questions.md",
-            "questions.xlsx",
-            "review-recommendation.json",
-            "confirmations.json",
-            "version-comparison.json",
-            "archive.json",
+            "待确认问题清单.json",
+            "待确认问题清单.md",
+            "待确认问题清单.xlsx",
+            "评审建议.json",
+            "确认记录.json",
+            "版本对比.json",
+            "归档记录.json",
         ),
     )
     if archive_record:
@@ -6577,6 +8002,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
             "resolved_issues": len(question_bundle.get("resolved") or []),
             "confirmations": confirmation_count,
             "final_rules": package_status == "complete",
+            "needs_requirement_revision": needs_requirement_revision,
             "recommended_mode": (
                 question_bundle.get("review_recommendation") or {}
             ).get("recommended_mode"),
@@ -6808,7 +8234,7 @@ def build_parser() -> argparse.ArgumentParser:
     confirm.add_argument(
         "--input",
         required=True,
-        help="confirmation JSON or filled questions.xlsx",
+        help="confirmation JSON or filled 待确认问题清单.xlsx",
     )
     confirm.add_argument(
         "--reviewer",

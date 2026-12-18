@@ -33,6 +33,7 @@
 ## 第一步 分组（必须先做，不可跳）
 
 按六个维度分别分组。同一组至少 2 条规则；孤立规则不参与扫描，但要计数。
+`groups[].dimension` 分别使用 `field`、`entity`、`action`、`metric`、`premise_chain`、`caliber_chain`。
 
 | 维度 | 怎么分 | 典型组 |
 |---|---|---|
@@ -53,8 +54,9 @@
 
 所以后两个维度必须**按业务流转手工串**，不能靠字段匹配。
 
-数量要求：**至少 `max(8, 规则数 ÷ 10)` 组，且六个维度每个都要有组**。108 条规则至少
-12 组。达不到这个数量，说明你没有真正分组，只是把相邻编号凑在一起——重新分。
+数量要求：规则数达到 8 条时，**至少 `max(8, ceil(规则数 ÷ 10))` 组**，且每组至少
+2 条不同规则；108 条规则至少 11 组。规则数不足 8 条时可不凑组，但六个维度都要在
+`summary` 明确说明。达不到数量要求，说明你没有真正分组，只是把相邻编号凑在一起。
 
 分组完成后，在 `groups[]` 里给每组标 `dimension`，让审阅的人能看出哪几个维度被查过、
 哪几个维度空着。**某个维度一组都没有，必须在 `summary` 里说明原因。**
@@ -180,13 +182,14 @@
 
 | 字段 | 约束 |
 |---|---|
-| `groups[].dimension` | `field` / `entity` / `action` / `metric` |
+| `groups[].dimension` | `field` / `entity` / `action` / `metric` / `premise_chain` / `caliber_chain` |
 | `groups[].relations_checked` | 四类关系的英文名，**四个都要在** |
 | `groups[].conclusion` | `conflict` / `question` / `clean` |
 | `conflicts[].kind` | 与规则抽取 一致：`semantic` / `cross_section` / `value` / `enumeration_closed` / `unreachable` / `bidirectional` / `self_trigger` / `other` |
 | `conflicts[].severity` | `loss` / `silent` / `rights` / `untestable` / `minor` |
 | `conflicts[].rule_ids` | 必须能对应到输入里的规则，至少两条（`unreachable` 例外，可一条） |
 | `questions[].related_rule_ids` | 阻塞哪些规则 |
+| `conflicts[].suggested_resolution` / `questions[].suggested_resolution` | 可选候选处理方案；没有依据就留空，不是已确认结论 |
 
 ---
 
