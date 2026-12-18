@@ -29,6 +29,13 @@ def run_json(*args: str, cwd: Path | None = None) -> dict:
     return json.loads(result.stdout)
 
 
+def read_csv_table(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        rows = list(reader)
+        return list(reader.fieldnames or []), rows
+
+
 def write_sources(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     project = tmp_path / "project"
     project.mkdir()
@@ -177,6 +184,37 @@ def make_business_model(workspace: Path) -> dict:
         "uncovered_items": [],
         "questions": [],
     }
+
+
+def make_compact_business_model(workspace: Path) -> dict:
+    model = make_business_model(workspace)
+    compact_matrix: list[dict] = []
+    target_ids = sorted(
+        {row["target_id"] for row in model["scenario_matrix"]}
+    )
+    for target_id in target_ids:
+        rows = [
+            row
+            for row in model["scenario_matrix"]
+            if row["target_id"] == target_id
+        ]
+        dimension_scenarios: dict[str, list[str]] = {}
+        na_dimensions: list[str] = []
+        for row in rows:
+            if row["scenario_keys"]:
+                dimension_scenarios[row["dimension"]] = row["scenario_keys"]
+            else:
+                na_dimensions.append(row["dimension"])
+        compact_matrix.append(
+            {
+                "target_id": target_id,
+                "dimension_scenarios": dimension_scenarios,
+                "not_applicable_dimensions": na_dimensions,
+                "not_applicable_reason": "该维度不改变本规则的业务判定",
+            }
+        )
+    model["scenario_matrix"] = compact_matrix
+    return model
 
 
 def submit_business_model(workspace: Path) -> dict:
@@ -343,6 +381,140 @@ def test_business_model_materializes_scenario_matrix(tmp_path: Path) -> None:
     assert (workspace / "scenario-matrix.csv").is_file()
 
 
+def test_start_and_model_create_deduplicated_stage_inputs(
+    tmp_path: Path,
+) -> None:
+    project, requirement, rules, technical = write_sources(tmp_path)
+    started = start_workspace(project, requirement, rules, technical)
+    workspace = Path(started["workspace"])
+    model_context = json.loads(
+        (workspace / "business-model-context.json").read_text(encoding="utf-8")
+    )
+    assert model_context["targets"]
+    assert all(
+        "quote" not in target
+        for target in model_context["targets"]
+        if target["text"]
+    )
+    assert all("text" not in document for document in model_context["documents"])
+    assert len(model_context["technical_documents"]) == 1
+    assert model_context["technical_documents"][0]["text"]
+    assert not (workspace / "case-design-context.json").exists()
+
+    model_prompt = (workspace / "business-model.prompt.md").read_text(
+        encoding="utf-8"
+    )
+    assert "business-model-context.json" in model_prompt
+    assert "coverage-targets.json" not in model_prompt
+    case_prompt = (workspace / "case-design.prompt.md").read_text(
+        encoding="utf-8"
+    )
+    assert "case-design-context.json" in case_prompt
+    assert "scenario-matrix.json" not in case_prompt
+
+    submitted = submit_business_model(workspace)
+    assert submitted["package_status"] == "model_ready"
+    case_context = json.loads(
+        (workspace / "case-design-context.json").read_text(encoding="utf-8")
+    )
+    assert "scenario_matrix" not in case_context
+    assert case_context["scenarios"]
+    assert case_context["targets"]
+    assert len(case_context["technical_documents"]) == 1
+
+
+def test_compact_scenario_matrix_expands_to_full_matrix(
+    tmp_path: Path,
+) -> None:
+    project, requirement, rules, technical = write_sources(tmp_path)
+    started = start_workspace(project, requirement, rules, technical)
+    workspace = Path(started["workspace"])
+    model = make_compact_business_model(workspace)
+    path = tmp_path / "compact-business-model.json"
+    path.write_text(
+        json.dumps(model, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    submitted = run_json(
+        "submit-model",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(path),
+    )
+    active_targets = [
+        target
+        for target in json.loads(
+            (workspace / "coverage-targets.json").read_text(encoding="utf-8")
+        )["targets"]
+        if target["include"]
+    ]
+    assert submitted["matrix_rows"] == len(active_targets) * 12
+    matrix = json.loads(
+        (workspace / "scenario-matrix.json").read_text(encoding="utf-8")
+    )["matrix"]
+    assert len(matrix) == len(active_targets) * 12
+    assert all(
+        {"target_id", "dimension", "scenario_keys", "not_applicable_reason"}
+        <= set(row)
+        for row in matrix
+    )
+
+
+def test_compact_scenario_matrix_still_requires_full_dimension_accounting(
+    tmp_path: Path,
+) -> None:
+    project, requirement, rules, _ = write_sources(tmp_path)
+    started = start_workspace(project, requirement, rules)
+    workspace = Path(started["workspace"])
+
+    missing_dimension = make_compact_business_model(workspace)
+    missing_dimension["scenario_matrix"][0][
+        "not_applicable_dimensions"
+    ].pop()
+    path = tmp_path / "missing-dimension.json"
+    path.write_text(
+        json.dumps(missing_dimension, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    result = run_cli(
+        "submit-model",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(path),
+    )
+    assert result.returncode == 2
+    validation = json.loads(
+        (workspace / "business-model.validation.json").read_text(encoding="utf-8")
+    )
+    assert "model.matrix_incomplete" in {
+        item["code"] for item in validation["errors"]
+    }
+
+    missing_reason = make_compact_business_model(workspace)
+    missing_reason["scenario_matrix"][0].pop("not_applicable_reason", None)
+    path = tmp_path / "missing-reason.json"
+    path.write_text(
+        json.dumps(missing_reason, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    result = run_cli(
+        "submit-model",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(path),
+    )
+    assert result.returncode == 2
+    validation = json.loads(
+        (workspace / "business-model.validation.json").read_text(encoding="utf-8")
+    )
+    assert "model.matrix_unaccounted" in {
+        item["code"] for item in validation["errors"]
+    }
+
+
 def test_submit_rejects_missing_coverage_and_bad_quotes(tmp_path: Path) -> None:
     project, requirement, rules, _ = write_sources(tmp_path)
     started = start_workspace(project, requirement, rules)
@@ -419,6 +591,161 @@ def test_submit_finish_and_apply_human_review(tmp_path: Path) -> None:
     assert metrics["adoption_rate"] == 1.0
     assert metrics["adoption_target"] == 0.9
     assert metrics["target_met"] is True
+
+
+def test_import_csv_matches_uploaded_template_and_maps_fields(
+    tmp_path: Path,
+) -> None:
+    project, requirement, rules, _ = write_sources(tmp_path)
+    started = start_workspace(project, requirement, rules)
+    workspace = Path(started["workspace"])
+    submit_business_model(workspace)
+    draft = make_valid_draft(workspace)
+    draft["cases"][0].update(
+        {
+            "directory": "合伙人/审核",
+            "owner": "alice",
+            "work_item_refs": ["CRM-123"],
+            "tags": ["签约", "权限"],
+            "call_entry": "POST /partner/sign",
+            "automation_class": "PartnerSignTest",
+            "automation_method": "pendingCannotSign",
+            "postconditions": ["合伙人状态保持待审核"],
+        }
+    )
+    fallback = deepcopy(draft["cases"][0])
+    fallback["case_key"] = "pending_partner_can_retry"
+    fallback["title"] = "待审核合伙人可以查看审核状态"
+    for key in (
+        "directory",
+        "owner",
+        "work_item_refs",
+        "tags",
+        "call_entry",
+        "automation_class",
+        "automation_method",
+        "postconditions",
+    ):
+        fallback.pop(key, None)
+    fallback["steps"][-1]["expected_results"] = ["页面展示当前审核状态"]
+    draft["cases"].append(fallback)
+    draft_path = write_draft(workspace, draft)
+    run_json("submit", "--workspace", str(workspace), "--input", str(draft_path))
+
+    review_ready = run_json("finish", "--workspace", str(workspace))
+    csv_path = workspace / "test-cases.draft.csv"
+    assert review_ready["draft_csv"] == str(csv_path)
+    assert csv_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    fieldnames, rows = read_csv_table(csv_path)
+    expected_header = [
+        "标题",
+        "目录",
+        "负责人",
+        "前置条件",
+        "步骤描述",
+        "预期结果",
+        "关联工作项",
+        "优先级",
+        "类型",
+        "标签",
+        "调用入口",
+        "自动化类名",
+        "自动化方法名",
+    ]
+    assert fieldnames == expected_header
+    template_header = (
+        SKILL_ROOT / "templates" / "test-cases.csv"
+    ).read_text(encoding="utf-8-sig").strip()
+    assert template_header == ",".join(expected_header)
+    assert len(rows) == 2
+
+    explicit = next(row for row in rows if row["标题"] == "待审核合伙人不能进入签约")
+    assert explicit["目录"] == "合伙人/审核"
+    assert explicit["负责人"] == "alice"
+    assert explicit["前置条件"] == "1. 合伙人状态为待审核"
+    assert explicit["步骤描述"] == (
+        "1. 使用待审核合伙人账号登录\n"
+        "2. 尝试进入签约流程"
+    )
+    assert explicit["预期结果"] == (
+        "1. 成功进入待审核合伙人首页\n"
+        "2. 系统拒绝进入签约流程；合伙人保持在待审核状态\n"
+        "后置条件：合伙人状态保持待审核"
+    )
+    assert explicit["关联工作项"] == "CRM-123"
+    assert explicit["优先级"] == "P0"
+    assert explicit["类型"] == "negative"
+    assert explicit["标签"] == "签约; 权限"
+    assert explicit["调用入口"] == "POST /partner/sign"
+    assert explicit["自动化类名"] == "PartnerSignTest"
+    assert explicit["自动化方法名"] == "pendingCannotSign"
+
+    fallback_row = next(
+        row for row in rows if row["标题"] == "待审核合伙人可以查看审核状态"
+    )
+    assert fallback_row["目录"] == "合伙人注册"
+    assert fallback_row["负责人"] == ""
+    assert "REQ-" in fallback_row["关联工作项"]
+    assert "BR-" in fallback_row["关联工作项"]
+    assert fallback_row["标签"] == (
+        "pending_partner_can_retry; pending_partner_cannot_sign; 合伙人; Web"
+    )
+    assert fallback_row["调用入口"] == ""
+    assert fallback_row["自动化类名"] == ""
+    assert fallback_row["自动化方法名"] == ""
+
+
+def test_final_import_csv_contains_only_approved_cases(tmp_path: Path) -> None:
+    project, requirement, rules, _ = write_sources(tmp_path)
+    started = start_workspace(project, requirement, rules)
+    workspace = Path(started["workspace"])
+    submit_business_model(workspace)
+    draft = make_valid_draft(workspace)
+    rejected = deepcopy(draft["cases"][0])
+    rejected["case_key"] = "pending_partner_sign_rejected"
+    rejected["title"] = "待审核合伙人签约路径重复用例"
+    rejected["steps"][-1]["expected_results"] = ["系统展示不可签约提示"]
+    draft["cases"].append(rejected)
+    draft_path = write_draft(workspace, draft)
+    run_json("submit", "--workspace", str(workspace), "--input", str(draft_path))
+    run_json("finish", "--workspace", str(workspace))
+
+    review_path = workspace / "test-cases.review.csv"
+    with review_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        review_rows = list(reader)
+        review_fields = list(reader.fieldnames or [])
+    for row in review_rows:
+        row["reviewer"] = "alice"
+        if row["case_key"] == "pending_partner_cannot_sign":
+            row["decision"] = "approve"
+        else:
+            row["decision"] = "reject"
+            row["decision_reason"] = "duplicate_case"
+    with review_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=review_fields)
+        writer.writeheader()
+        writer.writerows(review_rows)
+
+    final = run_json(
+        "finish",
+        "--workspace",
+        str(workspace),
+        "--review",
+        str(review_path),
+        "--reviewer",
+        "alice",
+    )
+    final_csv = workspace / "test-cases.csv"
+    assert final["package_status"] == "reviewed"
+    assert final["document_csv"] == str(final_csv)
+    _, final_rows = read_csv_table(final_csv)
+    assert [row["标题"] for row in final_rows] == ["待审核合伙人不能进入签约"]
+    _, draft_rows = read_csv_table(workspace / "test-cases.draft.csv")
+    assert len(draft_rows) == 2
+    assert "待审核合伙人签约路径重复用例" in (
+        workspace / "test-cases.md"
+    ).read_text(encoding="utf-8")
 
 
 def test_quality_score_and_semantic_dedup_are_reported(tmp_path: Path) -> None:

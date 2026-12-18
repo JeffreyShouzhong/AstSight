@@ -41,7 +41,7 @@ python scripts/case_skill.py start \
   [--technical <doc-or-url> ...]
 ```
 
-读取输出的 `workspace`、`context.json`、`coverage-targets.json`、`feedback-context.json`、`business-model.prompt.md` 和 `case-design.prompt.md`。内容未变化时复用现有版本；内容变化时创建新版本，并自动带入紧邻上一版的审核反馈。
+按 `next_action` 只读取当前阶段需要的文件：模型阶段读取 `business-model.prompt.md`、`business-model-context.json` 和 `feedback-context.json`；模型通过后再读取 `case-design.prompt.md`、`case-design-context.json` 和 `feedback-context.json`。`context.json` 和 `coverage-targets.json` 保留作审计与确定性校验，不要在模型阶段重复加载。内容未变化时复用现有版本；内容变化时创建新版本，并自动带入紧邻上一版的审核反馈。
 
 若需求/规则切分超过 500 个覆盖目标，`start` 会在输出、`coverage-targets.json` 和 `manifest.json` 中回报 `truncated_targets`，不会静默丢弃。
 
@@ -52,16 +52,16 @@ python scripts/case_skill.py start \
 ```bash
 python scripts/case_skill.py submit-model \
   --workspace <workspace> \
-  --input <business-model.json>
+  --input <business-model-candidate.json>
 ```
 
-通过后生成 `business-model.json`、`scenario-matrix.json`、`scenario-matrix.md` 和 `scenario-matrix.csv`。
+通过后生成 `business-model.json`、`scenario-matrix.json`、`scenario-matrix.md`、`scenario-matrix.csv` 和去重后的 `case-design-context.json`。`scenario_matrix` 优先使用紧凑目标格式，脚本会确定性展开为目标 × 12 维完整矩阵并继续执行完整覆盖校验。
 
 场景使用 `must/should/may` 分级。每个活跃覆盖目标至少需要一个 `must` 场景；`should/may` 未展开时自动进入 `deferred_scenarios`，作为扩展测试待办。
 
 ### 3. 设计用例
 
-再按 [references/business-case-design.md](references/business-case-design.md) 把场景展开为业务用例，输出严格符合 `case-draft.schema.json` 的单个 JSON object。每条用例必须引用一个或多个场景，步骤必须包含各自的预期结果。
+再读取 `case-design.prompt.md` 和 `case-design-context.json`，按 [references/business-case-design.md](references/business-case-design.md) 把场景展开为业务用例，输出严格符合 `case-draft.schema.json` 的单个 JSON object。每条用例必须引用一个或多个场景，步骤必须包含各自的预期结果。
 
 需要判断技术文档该如何使用、或来源存在冲突时，读取 [references/technical-context.md](references/technical-context.md)。
 
@@ -85,7 +85,7 @@ python scripts/case_skill.py submit \
 python scripts/case_skill.py finish --workspace <workspace>
 ```
 
-生成 `test-cases.draft.md`、`test-cases.review.xmind` 和 `test-cases.review.csv`，状态为 `awaiting_review`。审核人优先在 XMind 里逐条填写 `审核` 子树（或填写 CSV）：`decision` 取 `approve`、`modify`、`reject` 或 `defer`；非 approve 决定必须填写结构化 `decision_reason`。
+生成 `test-cases.draft.md`、`test-cases.draft.csv`、`test-cases.review.xmind` 和 `test-cases.review.csv`，状态为 `awaiting_review`。`test-cases.draft.csv` 按测试用例导入模板固定 13 列生成；`test-cases.review.csv` 仅用于人工审核回填，两者不要混用。审核人优先在 XMind 里逐条填写 `审核` 子树（或填写审核 CSV）：`decision` 取 `approve`、`modify`、`reject` 或 `defer`；非 approve 决定必须填写结构化 `decision_reason`。
 
 ### 6. 回填人工审核
 
@@ -96,9 +96,10 @@ python scripts/case_skill.py finish \
   --reviewer <reviewer-name>
 ```
 
-`--review` 支持 `.xmind` 和 `.csv`。审核后生成可直接使用的最终 `test-cases.xmind`、`test-cases.md`，以及 `review-log.json`、`review-metrics.json`、`review-feedback.json/.md`。只有人工提供的审核文件可以改变审核状态；Agent 不得代填审核决定。指标同时记录首次采用率和最终采用率，90% 作为观测目标，不作为命令门禁。
+`--review` 支持 `.xmind` 和 `.csv`。审核后生成可直接使用的最终 `test-cases.xmind`、`test-cases.md`、`test-cases.csv`，以及 `review-log.json`、`review-metrics.json`、`review-feedback.json/.md`。`test-cases.csv` 与上传的测试用例导入模板保持相同列顺序，只纳入审核结论为 `approve` 的用例。只有人工提供的审核文件可以改变审核状态；Agent 不得代填审核决定。指标同时记录首次采用率和最终采用率，90% 作为观测目标，不作为命令门禁。
 
 审核流程见 [references/review-workflow.md](references/review-workflow.md)。
+CSV 列映射和导出规则见 [references/csv-export.md](references/csv-export.md)。
 
 ## 状态
 

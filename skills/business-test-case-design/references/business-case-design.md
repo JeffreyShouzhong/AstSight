@@ -2,7 +2,7 @@
 
 ## 目标
 
-从已校验的 `business-model.json` 和 `scenario-matrix.json` 把业务场景展开为详细测试用例。输出供人工审核，不输出代码级测试。
+从已校验的 `case-design-context.json`（由业务模型、场景矩阵和去重来源输入生成）把业务场景展开为详细测试用例。输出供人工审核，不输出代码级测试。
 
 只输出一个 JSON object，不输出 Markdown 围栏、解释或额外文本。
 
@@ -23,7 +23,7 @@
 ```json
 {
   "schema_version": 1,
-  "context_id": "<照抄 context.json>",
+  "context_id": "<照抄 case-design-context.json>",
   "scope": {
     "in_scope": ["..."],
     "out_of_scope": ["..."]
@@ -93,7 +93,7 @@
 - `case_key`：稳定业务标识，匹配 `^[a-z][a-z0-9_]{2,63}$`，同一输出内唯一。
 - `title`：业务人员能理解的一句话。
 - `objective`：说明该用例验证什么业务结论。
-- `scenario_keys`：至少一个，必须存在于 `scenario-matrix.json`。
+- `scenario_keys`：至少一个，必须存在于 `case-design-context.json` 的 `scenarios`。
 - `scenario_type`：只能使用：
   - `positive`
   - `negative`
@@ -110,7 +110,7 @@
 - `priority`：`P0`、`P1`、`P2` 或 `P3`。
 - `requirement_refs`：至少一个 `REQ-` 覆盖目标。
 - `rule_refs`：至少一个 `BR-` 覆盖目标。
-- `technical_refs`：可选，只能引用 `context.json` 中的技术文档 `doc_id`。
+- `technical_refs`：可选，只能引用 `case-design-context.json` 的 `technical_documents` 中的 `doc_id`。
 - `steps`：至少两步。每一步必须包含 `action` 和至少一条 `expected_results`，按业务人员实际操作顺序描述。
 - `preconditions`、`postconditions`、`assumptions`：字符串数组。
 - `test_data`：对象、数组或字符串；没有具体数据时使用空对象。
@@ -118,9 +118,22 @@
 
 不得输出审核决定、审核人、审核时间或框架生成字段。
 
+## 模板导入元数据（可选）
+
+以下字段只用于生成测试用例导入 CSV，不替代业务步骤和预期结果，也不进入用例指纹：
+
+- `directory`：导入平台的目录；未提供时使用 `feature_name`。
+- `owner`：负责人；只有用户或来源明确指定时才填写。
+- `work_item_refs`：外部工作项 ID 数组；未提供时使用需求/规则覆盖目标 ID。
+- `tags`：标签数组；未提供时根据 `case_key`、场景、角色和渠道生成。
+- `call_entry`：业务或接口调用入口；只有技术文档或用户明确给出时才填写。
+- `automation_class`、`automation_method`：已有自动化用例的类名和方法名；只有用户或现有自动化材料明确给出时才填写，不得根据业务文档猜测，也不得据此扩展代码级测试步骤。
+
+未提供时省略这些字段或使用空值，不得为了填满导入模板而编造。CSV 映射见 [csv-export.md](csv-export.md)。
+
 ## 覆盖目标
 
-`coverage-targets.json` 中的每个 `include=true` 目标必须满足以下之一：
+`case-design-context.json` 的 `targets` 中每个 `include=true` 目标必须满足以下之一：
 
 - 被至少一条用例的 `requirement_refs` 或 `rule_refs` 引用；
 - 出现在 `uncovered_items` 并写明原因。
@@ -148,7 +161,7 @@
 - 同一规则、同一前置状态、同一关键数据和同一预期不应重复生成。
 - 异常用例应说明被改变的唯一关键条件。
 - 前置数据由用例自己声明，不依赖环境里碰巧存在的真实记录。
-- 技术细节只写在 `technical_refs`、`risk`、`assumptions` 或 `notes` 中，不进入业务步骤和预期。
+- 技术细节只写在 `technical_refs`、`risk`、`assumptions`、`notes` 或模板导入元数据字段中，不进入业务步骤和预期。
 
 提交后框架会计算质量分，覆盖追溯性、场景关联、可执行性、预期可观察性、前置数据、业务语言和唯一性。质量分用于审核排序和风险提示，不替代人工判断。
 

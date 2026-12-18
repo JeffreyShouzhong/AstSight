@@ -20,7 +20,7 @@
 ```json
 {
   "schema_version": 1,
-  "context_id": "<照抄 context.json>",
+  "context_id": "<照抄 business-model-context.json>",
   "scope": {
     "in_scope": ["..."],
     "out_of_scope": ["..."]
@@ -64,15 +64,26 @@
   "scenario_matrix": [
     {
       "target_id": "BR-...",
-      "dimension": "positive",
-      "scenario_keys": [],
-      "not_applicable_reason": "该规则只描述禁止签约的异常路径"
-    },
-    {
-      "target_id": "BR-...",
-      "dimension": "negative",
-      "scenario_keys": ["pending_partner_cannot_sign"],
-      "not_applicable_reason": ""
+      "dimension_scenarios": {
+        "negative": ["pending_partner_cannot_sign"]
+      },
+      "not_applicable_dimensions": [
+        "positive",
+        "boundary",
+        "decision",
+        "state_transition",
+        "permission",
+        "idempotency",
+        "data_consistency",
+        "integration",
+        "notification",
+        "audit",
+        "other"
+      ],
+      "not_applicable_reason": "该规则只描述待审核状态的禁止路径，其余维度不适用。",
+      "not_applicable_reasons": {
+        "permission": "权限边界由同一规则覆盖，不单列权限场景。"
+      }
     }
   ],
   "uncovered_items": [],
@@ -104,8 +115,9 @@
   - `may`：扩展覆盖。
 - `business_value`、`risk_level`：使用 `high`、`medium` 或 `low`。
 - 每个活跃覆盖目标至少需要一个 `must` 场景，除非该目标已声明未覆盖。
-- `scenario_matrix` 必须对每个活跃覆盖目标的每一个 `dimension` 各提供一行。
-- 矩阵行要么引用至少一个场景，要么提供 `not_applicable_reason`，两者不能同时为空。
+- `scenario_matrix` 优先使用紧凑目标格式：每个活跃目标一条对象，包含 `target_id`、`dimension_scenarios` 和 `not_applicable_dimensions`。框架会确定性展开成完整的目标 × 12 维矩阵并继续执行完整校验；兼容旧版逐行格式。
+- 每个活跃目标的 12 个维度必须在 `dimension_scenarios` 的键和 `not_applicable_dimensions` 中恰好出现一次：前者给出至少一个场景，后者必须通过 `not_applicable_reasons[dimension]` 或目标级 `not_applicable_reason` 给出不适用原因。
+- 一个维度不能同时出现在场景映射和不适用列表中；同一维度的场景必须与该场景的 `dimension` 和 `target_ids` 一致。
 - `uncovered_items` 用于无法形成场景的覆盖目标。
 - `questions` 使用 `question_key`、`text`、`reason`、`impact`、`target_ids`。
 
@@ -118,7 +130,7 @@
 3. 数值、日期、金额、次数和枚举边界。
 4. 多条件组合、判定顺序和互斥条件。
 5. 状态流转、不可逆状态和前置状态。
-6. 角色、权限、数据归属和越权风险。
+6. 角色、权限、数据归属和权限边界风险。
 7. 重复提交、幂等、频控和重试。
 8. 业务数据前后一致性。
 9. 异步处理的中间态和最终一致。

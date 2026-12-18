@@ -5,6 +5,7 @@
 `finish` 首次执行后生成：
 
 - `test-cases.draft.md`：供业务、产品和 QA 阅读；
+- `test-cases.draft.csv`：按测试用例导入模板生成的全部草案用例；
 - `test-cases.review.xmind`：供人工审核的脑图，每个用例下带 `审核` 子树；
 - `test-cases.review.csv`：逐条审核表（与 XMind 二选一）；
 - `coverage.md`：需求/规则到用例的覆盖矩阵；
@@ -43,6 +44,8 @@ case_key,display_id,title,quality_score,quality_grade,review_priority,semantic_g
 
 `case_key`、`display_id`、`title`、质量字段和 `semantic_group` 由 skill 维护。删除或改变 `case_key` 会让历史审核失去关联。
 
+`test-cases.review.csv` 是审核工作台，不是测试用例导入文件。已审核后生成的 `test-cases.csv` 才按上传模板的 13 列格式输出，且只包含审核结论为 `approve` 的用例；列映射见 [csv-export.md](csv-export.md)。
+
 ## XMind 审核
 
 `test-cases.review.xmind` 可以直接用 XMind 打开。每个用例节点（`BTC-xxx · 标题`）下有一个 `审核` 子树，审核人只改这四个节点的值：
@@ -76,7 +79,7 @@ python scripts/case_skill.py finish \
 - `defer`：暂缓，最终文档标记为待处理；
 - 空白决定：仍为待审核。
 
-审核后生成可直接使用的最终 `test-cases.xmind`（带审核结论）和 `test-cases.md`。
+审核后生成可直接使用的最终 `test-cases.xmind`（带审核结论）、`test-cases.md` 和 `test-cases.csv`。
 
 ## 最终状态
 
