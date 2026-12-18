@@ -132,15 +132,18 @@ PAGE_ID_RE = re.compile(r"P-\d{2}")
 SCOPE_PATH_HINTS = ("本次做", "本次不做", "需求范围")
 CHINESE_NUMERIC_CHARS = "零〇一二两三四五六七八九十百千万亿"
 CHINESE_NUMBER_RE = re.compile(
-    rf"(?:百分之|第|每)?[{CHINESE_NUMERIC_CHARS}]+"
-    rf"(?:点[{CHINESE_NUMERIC_CHARS}]+)?"
-    r"(?:个百分点|个月|分钟|小时|万元|亿元|千米|厘米|毫米|公里|"
-    r"千克|公斤|毫升|升|克|米|天|日|周|年|月|元|个|次|条|项|"
-    r"笔|人|份|位|页|行|字|字符|秒|%|％)?"
+    rf"(?P<prefix>百分之|第|每)?"
+    rf"(?P<body>[{CHINESE_NUMERIC_CHARS}]+"
+    rf"(?:点[{CHINESE_NUMERIC_CHARS}]+)?)"
+    r"(?P<unit>个百分点|个月|分钟|小时|万元|亿元|千米|厘米|毫米|"
+    r"公里|千克|公斤|毫升|升|克|米|天|日|周|年|月|元|个|次|条|"
+    r"项|笔|人|份|位|页|行|字|字符|秒|%|％)?"
 )
 CHINESE_NUMERIC_CUE_RE = re.compile(
-    r"(?:为|是|等于|共|约|达|至|到|限|最多|最少|至少|"
-    r"大于|小于|超过|少于|以上|以下)\s*$"
+    r"(?:(?<!因)(?<!认)(?<!作)为|"
+    r"(?<!可)(?<!但)(?<!只)(?<!还)(?<!就)是|"
+    r"等于|共|约|(?<!表)(?<!传)(?<!转)达|(?<!甚)至|到|限|"
+    r"最多|最少|至少|大于|小于|超过|少于|以上|以下)\s*$"
 )
 CONSISTENCY_GROUP_DIMENSIONS = {
     "field",
@@ -232,7 +235,8 @@ NUMERIC_RUN_RE = re.compile(
     rf"[0-9{CHINESE_NUMERIC_CHARS}]+"
     rf"(?:[.,点][0-9{CHINESE_NUMERIC_CHARS}]+)*"
 )
-NUMERIC_ADJACENT_CHARS = set(f"0123456789.,点{CHINESE_NUMERIC_CHARS}")
+NUMERIC_ADJACENT_CHARS = set(f"0123456789{CHINESE_NUMERIC_CHARS}")
+NUMERIC_SEPARATOR_CHARS = set(".,点")
 NUMERIC_VALUE_RE = re.compile(
     r"^\s*(?P<prefix>[¥￥$])?\s*"
     r"(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
@@ -668,6 +672,10 @@ def _write_text(path: Path, text: str) -> None:
     temporary.replace(path)
 
 
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def _requirement_dir(project: Path, requirement_id: str) -> Path:
     return project / REQUIREMENTS_ROOT / requirement_id
 
@@ -922,7 +930,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "created": False,
                 "analysis_id": existing.get("analysis_id", analysis_id),
                 "workspace": str(analysis_dir),
-                "next_stage": _next_stage(existing),
+                "next_stage": _next_action_stage(existing),
             }
         )
         return 0
@@ -959,6 +967,33 @@ def _next_stage(manifest: dict[str, Any]) -> str | None:
         if status != "complete":
             return stage
     return None
+
+
+def _next_action_stage(
+    manifest: dict[str, Any],
+    review_recommendation: dict[str, Any] | None = None,
+) -> str | None:
+    if manifest.get("package_status") in {"complete", "archived"}:
+        return None
+    next_stage = _next_stage(manifest)
+    stages = manifest.get("stages") or {}
+    finalize_status = (stages.get("finalize") or {}).get("status")
+    if next_stage != "finalize" or finalize_status != "incomplete":
+        return next_stage
+    recommendation = (
+        review_recommendation
+        if isinstance(review_recommendation, dict) and review_recommendation
+        else manifest.get("review_recommendation") or {}
+    )
+    if recommendation.get("needs_requirement_revision") or (
+        recommendation.get("recommended_mode") == "revise"
+    ):
+        return "collect"
+    if recommendation.get("recommended_mode") == "confirm":
+        return "confirm"
+    if recommendation.get("recommended_mode") == "review_image":
+        return "image_review"
+    return next_stage
 
 
 def _load_manifest(workspace: str) -> tuple[Path, dict[str, Any]]:
@@ -1044,6 +1079,17 @@ def _invalidate_downstream(
             "最终规则.json",
             "最终规则.md",
             "评审建议.json",
+            "待确认问题清单.json",
+            "待确认问题清单.md",
+            "待确认问题清单.xlsx",
+            "版本对比.json",
+            "归档记录.json",
+            "questions.json",
+            "questions.md",
+            "questions.xlsx",
+            "questions.csv",
+            "version-comparison.json",
+            "archive.json",
             "rules.draft.json",
             "rules.draft.md",
             "rules.final.json",
@@ -1117,7 +1163,7 @@ def _status_payload(
                 review_recommendation = candidate
         except (OSError, ValueError, json.JSONDecodeError):
             pass
-    next_stage = _next_stage(manifest)
+    next_stage = _next_action_stage(manifest, review_recommendation)
     prompts = {
         "rule_analysis": "prompt/rule-analysis.md",
         "consistency": "prompt/consistency.md",
@@ -1136,6 +1182,10 @@ def _status_payload(
         ),
         "validate": ("Run `finish` after the consistency scan.", "finish"),
         "finalize": ("Run `finish` to render the review package.", "finish"),
+        "confirm": (
+            "Edit 待确认问题清单.xlsx and run `confirm` with the filled workbook.",
+            "confirm",
+        ),
     }
     action = None
     if next_stage:
@@ -2256,7 +2306,7 @@ def _rule_analysis_schema() -> dict[str, Any]:
                         },
                         "source": {
                             "type": "object",
-                            "required": ["doc", "quote"],
+                            "required": ["quote"],
                             "properties": {
                                 "doc": {"type": "string"},
                                 "section": {"type": ["string", "null"]},
@@ -2271,7 +2321,7 @@ def _rule_analysis_schema() -> dict[str, Any]:
                                 "fingerprint": {"type": "string"},
                                 "based_on": {
                                     "type": "object",
-                                    "required": ["doc", "quote"],
+                                    "required": ["quote"],
                                     "properties": {
                                         "doc": {"type": "string"},
                                         "section": {"type": ["string", "null"]},
@@ -2410,31 +2460,45 @@ def _prompt_markdown(
         + "\n\n"
         + adapter.read_text(encoding="utf-8")
     )
-    combined_schema = _combined_schema(schema, image_schema)
-    combined_schema_json = json.dumps(
-        combined_schema,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+    has_images = bool(context.get("images") or [])
+    if has_images:
+        output_title = "CombinedAnalysis"
+        output_schema = _combined_schema(schema, image_schema)
+        output_instructions = (
+            "推荐一次同时分析正文和图片，只输出一个组合 JSON object，然后直接"
+            "使用 `submit`。正文规则放在 `rule_analysis`，逐图观察放在 "
+            "`image_observations`；如分两次提交，两个字段的节点本身分别就是"
+            "对应提交对象，结构仍以上述 schema 为准。\n\n"
+            "若 context 中列出了图片，宿主 Agent 必须使用自身视觉能力逐张查看"
+            "本地图片；Skill 不执行 OCR 或视觉推理。"
+        )
+    else:
+        output_title = "RuleDraft"
+        output_schema = schema
+        output_instructions = (
+            "当前文档没有图片，直接输出一个 `RuleDraft` JSON object，然后使用 "
+            "`submit`；不要包在 `rule_analysis` 外层对象里。"
+        )
+    output_schema_json = _compact_json(output_schema)
+    context_json = _compact_json(context)
     prompt = (
         f"{instructions}\n\n"
         "## 深入参考\n\n"
-        "默认按以上核心契约执行。遇到复杂状态机、资金/权益/结算公式、跨章节约束、"
-        "大量规则或不确定如何判定时，先读取完整参考："
+        "完整参考较长：不要默认通读，先用标题或关键词检索命中小节并只读取所需"
+        "片段。仅在跨章节链、复杂状态机、资金/权益/结算公式、大量规则或局部片段"
+        "仍不足以判断时扩大读取范围："
         f"`{full_reference.as_posix()}`。\n\n"
-        "## 输出格式（CombinedAnalysis）\n\n"
-        "推荐一次同时分析正文和图片\uff0c只输出一个组合 JSON object\uff0c"
-        "然后直接使用 `submit`。正文规则放在 `rule_analysis`\uff0c"
-        "逐图观察放在 `image_observations`\uff1b如分两次提交\uff0c"
-        "两个字段的节点本身分别就是对应提交对象，结构仍以上述 schema 为准。\n\n"
-        "若 context 中列出了图片\uff0c宿主 Agent 必须使用自身视觉能力逐张查看本地图片\uff1b"
-        "Skill 不执行 OCR 或视觉推理。\n\n"
+        f"## 输出格式（{output_title}）\n\n"
+        f"{output_instructions}\n\n"
+        "生成本地候选 JSON 后，先运行 `rules_skill.py validate --workspace "
+        "<workspace> --input <candidate.json>`；只有 `valid=true` 再执行 "
+        "`submit`。\n\n"
         "```json\n"
-        f"{combined_schema_json}\n"
+        f"{output_schema_json}\n"
         "```\n\n"
         "## 本次输入上下文\n\n"
         "```json\n"
-        f"{json.dumps(context, ensure_ascii=False, indent=2)}\n"
+        f"{context_json}\n"
         "```\n"
     )
     confirmed_answers = _confirmed_answers(confirmations)
@@ -2448,7 +2512,7 @@ def _prompt_markdown(
             "如果规则还依赖需求原文，可在 `source.based_on` 中保留原文出处与逐字引用。"
             "已被确认的问题不得再次原样输出为待确认问题。\n\n"
             "```json\n"
-            f"{json.dumps({'answers': confirmed_answers}, ensure_ascii=False, indent=2)}\n"
+            f"{_compact_json({'answers': confirmed_answers})}\n"
             "```\n"
         )
     return prompt
@@ -2590,7 +2654,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 "cached": True,
                 "analysis_id": manifest.get("analysis_id"),
                 "context_id": manifest.get("context_id"),
-                "next_stage": _next_stage(manifest),
+                "next_stage": _next_action_stage(manifest),
             }
         )
         return 0
@@ -2930,24 +2994,23 @@ def cmd_plan_rule_analysis_chunks(args: argparse.Namespace) -> int:
         full_reference = (
             SKILL_ROOT / "references" / "rule-analysis.md"
         ).as_posix()
-        compact_schema = json.dumps(
-            _rule_analysis_schema(),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        compact_schema = _compact_json(_rule_analysis_schema())
         _write_text(
             workspace / "prompt" / "chunks" / f"{chunk['chunk_id']}.md",
             reference
             + "\n\n"
             + adapter
             + "\n\n## 深入参考\n\n"
-            + "遇到复杂规则或不确定判定时读取完整参考："
+            + "完整参考较长，优先用标题或关键词定位相关小节；"
+            + "遇到复杂状态机、公式或跨章节约束且局部片段不足时再扩大读取："
             + f"`{full_reference}`。\n\n"
+            + "生成本地候选 JSON 后，先运行 `rules_skill.py validate --workspace "
+            + "<workspace> --input <candidate.json>`，通过后再 `submit`。\n\n"
             + "## RuleDraft Schema\n\n```json\n"
             + compact_schema
             + "\n```\n\n"
             + "## 分块输入\n\n```json\n"
-            + json.dumps(chunk_context, ensure_ascii=False, indent=2)
+            + _compact_json(chunk_context)
             + "\n```\n\n"
             + '输出 rule-analysis JSON 时\uff0c顶层必须包含 "chunk_id": '
             + f"\"{chunk['chunk_id']}\"。\n",
@@ -2995,7 +3058,6 @@ def _merge_chunk_drafts(
     errors: list[str] = []
     rules: list[dict[str, Any]] = []
     seen_rules: dict[tuple[str, str], str] = {}
-    id_maps: list[dict[str, str]] = []
     questions: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
@@ -3035,41 +3097,104 @@ def _merge_chunk_drafts(
             seen_rules[key] = new_id
             if raw.get("rule_id"):
                 local_map[str(raw["rule_id"])] = new_id
-        id_maps.append(local_map)
-        questions.extend(draft.get("questions") or [])
-        gaps.extend(draft.get("gaps") or [])
-        for item in draft.get("conflicts") or []:
+
+        raw_questions = draft.get("questions") or []
+        if not isinstance(raw_questions, list):
+            errors.append(f"chunk[{index}].questions must be an array")
+            raw_questions = []
+        for question_index, item in enumerate(raw_questions):
+            if not isinstance(item, dict):
+                errors.append(
+                    f"chunk[{index}].questions[{question_index}] must be an object"
+                )
+                continue
             cloned = json.loads(json.dumps(item, ensure_ascii=False))
-            cloned["rule_ids"] = [
-                local_map.get(str(value), str(value))
-                for value in item.get("rule_ids") or []
-            ]
+            raw_related = item.get("related_rule_ids") or []
+            if not isinstance(raw_related, list):
+                errors.append(
+                    f"chunk[{index}].questions[{question_index}].related_rule_ids "
+                    "must be an array"
+                )
+                raw_related = []
+            mapped_related: list[str] = []
+            for value in raw_related:
+                local_id = str(value)
+                if local_id not in local_map:
+                    errors.append(
+                        f"chunk[{index}].questions[{question_index}] references "
+                        f"unknown local rule id: {local_id}"
+                    )
+                    continue
+                mapped_related.append(local_map[local_id])
+            cloned["related_rule_ids"] = mapped_related
+            questions.append(cloned)
+
+        raw_gaps = draft.get("gaps") or []
+        if not isinstance(raw_gaps, list):
+            errors.append(f"chunk[{index}].gaps must be an array")
+            raw_gaps = []
+        for gap_index, item in enumerate(raw_gaps):
+            if not isinstance(item, dict):
+                errors.append(
+                    f"chunk[{index}].gaps[{gap_index}] must be an object"
+                )
+                continue
+            cloned = json.loads(json.dumps(item, ensure_ascii=False))
+            raw_affected = item.get("affected_rule_ids") or []
+            if not isinstance(raw_affected, list):
+                errors.append(
+                    f"chunk[{index}].gaps[{gap_index}].affected_rule_ids "
+                    "must be an array"
+                )
+                raw_affected = []
+            mapped_affected: list[str] = []
+            for value in raw_affected:
+                local_id = str(value)
+                if local_id not in local_map:
+                    errors.append(
+                        f"chunk[{index}].gaps[{gap_index}] references unknown "
+                        f"local rule id: {local_id}"
+                    )
+                    continue
+                mapped_affected.append(local_map[local_id])
+            cloned["affected_rule_ids"] = mapped_affected
+            gaps.append(cloned)
+
+        raw_conflicts = draft.get("conflicts") or []
+        if not isinstance(raw_conflicts, list):
+            errors.append(f"chunk[{index}].conflicts must be an array")
+            raw_conflicts = []
+        for conflict_index, item in enumerate(raw_conflicts):
+            if not isinstance(item, dict):
+                errors.append(
+                    f"chunk[{index}].conflicts[{conflict_index}] must be an object"
+                )
+                continue
+            cloned = json.loads(json.dumps(item, ensure_ascii=False))
+            raw_ids = item.get("rule_ids") or []
+            if not isinstance(raw_ids, list):
+                errors.append(
+                    f"chunk[{index}].conflicts[{conflict_index}].rule_ids "
+                    "must be an array"
+                )
+                raw_ids = []
+            mapped_ids: list[str] = []
+            for value in raw_ids:
+                local_id = str(value)
+                if local_id not in local_map:
+                    errors.append(
+                        f"chunk[{index}].conflicts[{conflict_index}] references "
+                        f"unknown local rule id: {local_id}"
+                    )
+                    continue
+                mapped_ids.append(local_map[local_id])
+            cloned["rule_ids"] = mapped_ids
             conflicts.append(cloned)
     missing_chunk_ids = sorted(planned_chunk_ids - submitted_chunk_ids)
     if missing_chunk_ids:
         errors.append(
             "missing planned chunk results: " + ", ".join(missing_chunk_ids)
         )
-    for item in questions:
-        related: list[str] = []
-        for value in item.get("related_rule_ids") or []:
-            mapped = str(value)
-            for id_map in id_maps:
-                if str(value) in id_map:
-                    mapped = id_map[str(value)]
-                    break
-            related.append(mapped)
-        item["related_rule_ids"] = related
-    for item in gaps:
-        affected: list[str] = []
-        for value in item.get("affected_rule_ids") or []:
-            mapped = str(value)
-            for id_map in id_maps:
-                if str(value) in id_map:
-                    mapped = id_map[str(value)]
-                    break
-            affected.append(mapped)
-        item["affected_rule_ids"] = affected
     merged = {
         "schema_version": 1,
         "context_id": str(context.get("context_id") or ""),
@@ -3206,6 +3331,33 @@ def _find_section(
     return matches[0]
 
 
+def _resolve_context_doc(
+    context: dict[str, Any],
+    requested_doc: Any,
+    *,
+    error_prefix: str,
+) -> tuple[str, str]:
+    explicit = str(requested_doc or "").strip()
+    if explicit:
+        return explicit, ""
+    documents: list[str] = []
+    for document in context.get("documents") or []:
+        if not isinstance(document, dict):
+            continue
+        doc = str(document.get("doc") or "").strip()
+        if doc and doc not in documents:
+            documents.append(doc)
+    if len(documents) == 1:
+        return documents[0], ""
+    if not documents:
+        return "", (
+            f"{error_prefix}.doc is required because context has no documents"
+        )
+    return "", (
+        f"{error_prefix}.doc is required when context has multiple documents"
+    )
+
+
 def _sha_json(value: Any) -> str:
     payload = json.dumps(
         value,
@@ -3231,8 +3383,17 @@ def _text_tokens(text: Any) -> list[str]:
     chinese_numbers: list[str] = []
     for match in CHINESE_NUMBER_RE.finditer(value):
         token = match.group(0)
-        prefix = value[: match.start()]
-        if len(token) > 1 or CHINESE_NUMERIC_CUE_RE.search(prefix):
+        prefix = match.group("prefix") or ""
+        body = match.group("body") or ""
+        unit = match.group("unit") or ""
+        before_text = value[: match.start()]
+        has_numeric_context = bool(
+            prefix in {"百分之", "第"}
+            or unit
+            or CHINESE_NUMERIC_CUE_RE.search(before_text)
+        )
+        ambiguous_word = not prefix and not unit and body in {"万一", "千万"}
+        if has_numeric_context or (len(body) > 1 and not ambiguous_word):
             chinese_numbers.append(token)
     return [
         *BACKTICK_RE.findall(value),
@@ -3259,7 +3420,25 @@ def _token_occurs_in_text(token: str, text: str) -> bool:
             end = position + span.end()
             before = text[start - 1] if start > 0 else ""
             after = text[end] if end < len(text) else ""
-            if before in NUMERIC_ADJACENT_CHARS or after in NUMERIC_ADJACENT_CHARS:
+            blocked = (
+                before in NUMERIC_ADJACENT_CHARS
+                or after in NUMERIC_ADJACENT_CHARS
+            )
+            if (
+                not blocked
+                and before in NUMERIC_SEPARATOR_CHARS
+                and start >= 2
+                and text[start - 2] in NUMERIC_ADJACENT_CHARS
+            ):
+                blocked = True
+            if (
+                not blocked
+                and after in NUMERIC_SEPARATOR_CHARS
+                and end + 1 < len(text)
+                and text[end + 1] in NUMERIC_ADJACENT_CHARS
+            ):
+                blocked = True
+            if blocked:
                 valid = False
                 break
         if valid:
@@ -3543,7 +3722,14 @@ def _normalize_rules(
                 if not isinstance(raw_based_on, dict):
                     errors.append(f"{where}.source.based_on must be an object")
                     continue
-                based_doc = str(raw_based_on.get("doc") or "")
+                based_doc, based_doc_error = _resolve_context_doc(
+                    context,
+                    raw_based_on.get("doc"),
+                    error_prefix=f"{where}.source.based_on",
+                )
+                if based_doc_error:
+                    errors.append(based_doc_error)
+                    continue
                 based_section_ref = str(
                     raw_based_on.get("section")
                     or raw_based_on.get("number")
@@ -3585,7 +3771,14 @@ def _normalize_rules(
             section_path = section_ref
             relation_quote = " ".join(grounding_quotes)
         else:
-            doc = str(source.get("doc") or "")
+            doc, doc_error = _resolve_context_doc(
+                context,
+                source.get("doc"),
+                error_prefix=f"{where}.source",
+            )
+            if doc_error:
+                errors.append(doc_error)
+                continue
             section_ref = str(source.get("section") or source.get("number") or "")
             section = _find_section(
                 context,
@@ -4340,7 +4533,9 @@ def _normalize_rule_analysis(
         ids = [str(value) for value in raw_ids]
         unknown = [value for value in ids if value not in key_by_id]
         if unknown:
-            warnings.append(f"conflicts[{index}] references unknown rules: {unknown}")
+            errors.append(
+                f"conflicts[{index}].rule_ids references unknown rules: {unknown}"
+            )
         normalized_conflicts.append(
             {
                 "topic": str(item.get("topic") or f"冲突 {index + 1}"),
@@ -4663,35 +4858,10 @@ def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_ingest_images(args: argparse.Namespace) -> int:
-    try:
-        manifest_path, manifest = _load_manifest(args.workspace)
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    workspace = Path(args.workspace).expanduser().resolve()
-    manual_review_present = False
-    manual_review_valid = False
-    try:
-        images = _load_json(workspace / "images.json")
-        observations = _load_json(Path(args.input).expanduser())
-        context = _load_json(workspace / "context.json")
-        review_path = workspace / "image-review.json"
-        if review_path.is_file():
-            existing_review = _load_json(review_path)
-            manual_review_present = (
-                existing_review.get("policy")
-                in {"manual", "rule-bearing-only"}
-            )
-            manual_review_valid = (
-                manual_review_present
-                and existing_review.get("observations_sha256")
-                == _sha_json(observations)
-            )
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-
+def _validate_image_observations(
+    observations: dict[str, Any],
+    images: dict[str, Any],
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
     errors: list[str] = []
     if observations.get("schema_version") != 1:
         errors.append("image observations schema_version must be 1")
@@ -4735,6 +4905,39 @@ def cmd_ingest_images(args: argparse.Namespace) -> int:
     missing = sorted(set(expected) - set(observed))
     if missing:
         errors.append(f"missing image observations: {', '.join(missing)}")
+    return errors, observed
+
+
+def cmd_ingest_images(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    manual_review_present = False
+    manual_review_valid = False
+    try:
+        images = _load_json(workspace / "images.json")
+        observations = _load_json(Path(args.input).expanduser())
+        context = _load_json(workspace / "context.json")
+        review_path = workspace / "image-review.json"
+        if review_path.is_file():
+            existing_review = _load_json(review_path)
+            manual_review_present = (
+                existing_review.get("policy")
+                in {"manual", "rule-bearing-only"}
+            )
+            manual_review_valid = (
+                manual_review_present
+                and existing_review.get("observations_sha256")
+                == _sha_json(observations)
+            )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    errors, observed = _validate_image_observations(observations, images)
 
     diagnostics_path = workspace / "image-diagnostics.json"
     _write_json(
@@ -5202,11 +5405,14 @@ def _write_consistency_input(
         + "\n\n"
         + adapter.read_text(encoding="utf-8")
         + "\n\n## 深入参考\n\n"
-        + "默认按以上核心契约完成全量扫描。遇到复杂连锁冲突、不可达分支或难判断的"
-        + "关系时，先读取完整参考："
+        + "完整参考较长，不要默认通读；先按标题或关键词检索相关小节。"
+        + "遇到复杂连锁冲突、不可达分支或局部片段仍难判断的关系时，再扩大读取范围："
         + f"`{full_reference.as_posix()}`。\n"
+        + "\n\n生成本地候选 JSON 后，先运行 `rules_skill.py validate --workspace "
+        + "<workspace> --input <candidate.json> --kind consistency`，通过后再 "
+        + "`submit`。\n"
         + "\n\n## 本次规则输入\n\n```json\n"
-        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + _compact_json(payload)
         + "\n```\n"
     )
     _write_text(workspace / "prompt" / "consistency.md", prompt)
@@ -5501,11 +5707,132 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
             "ingested": True,
             "mode": source.get("mode"),
             "conflicts": len(payload.get("conflicts") or []),
-            "questions": len(question_bundle.get("issues") or []),
+            "questions": len(payload.get("questions") or []),
+            "issues": len(question_bundle.get("issues") or []),
             "next_stage": _next_stage(manifest),
         }
     )
     return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    try:
+        _, _ = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    requested_kind = str(getattr(args, "kind", "auto") or "auto")
+    try:
+        payload = _load_json(Path(args.input).expanduser())
+        kind = (
+            _detect_submission_kind(payload)
+            if requested_kind == "auto"
+            else requested_kind
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        _print(
+            {
+                "valid": False,
+                "kind": requested_kind,
+                "errors": [str(exc)],
+                "warnings": [],
+            }
+        )
+        return 2
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    details: dict[str, Any] = {}
+    try:
+        if kind == "consistency":
+            source = _load_json(workspace / "consistency.input.json")
+            errors.extend(_validate_consistency(payload, source))
+            details = {
+                "rules": len(source.get("rules") or []),
+                "groups": len(payload.get("groups") or []),
+                "conflicts": len(payload.get("conflicts") or []),
+                "questions": len(payload.get("questions") or []),
+            }
+        elif kind in {"rule_analysis", "combined"}:
+            context = _load_json(workspace / "context.json")
+            confirmations = _load_confirmations(workspace)
+            draft = (
+                payload
+                if kind == "rule_analysis"
+                else payload.get("rule_analysis")
+            )
+            if not isinstance(draft, dict):
+                errors.append(
+                    "combined submission requires rule_analysis to be an object"
+                )
+            observations = (
+                payload.get("image_observations")
+                if kind == "combined"
+                else None
+            )
+            if kind == "combined":
+                if not isinstance(observations, dict):
+                    errors.append(
+                        "combined submission requires image_observations "
+                        "to be an object"
+                    )
+                else:
+                    images_path = workspace / "images.json"
+                    images = (
+                        _load_json(images_path)
+                        if images_path.is_file()
+                        else {"images": []}
+                    )
+                    image_errors, _ = _validate_image_observations(
+                        observations,
+                        images,
+                    )
+                    errors.extend(image_errors)
+            if isinstance(draft, dict):
+                normalized, _, normalize_errors, normalize_warnings = (
+                    _normalize_rule_analysis(
+                        draft,
+                        context,
+                        confirmations,
+                    )
+                )
+                errors.extend(normalize_errors)
+                warnings.extend(normalize_warnings)
+                details = {
+                    "rules": len(normalized.get("rules") or []),
+                    "questions": len(normalized.get("questions") or []),
+                    "gaps": len(normalized.get("gaps") or []),
+                    "conflicts": len(normalized.get("conflicts") or []),
+                }
+        elif kind == "images":
+            images_path = workspace / "images.json"
+            images = (
+                _load_json(images_path)
+                if images_path.is_file()
+                else {"images": []}
+            )
+            image_errors, _ = _validate_image_observations(payload, images)
+            errors.extend(image_errors)
+            details = {"images": len(payload.get("images") or [])}
+        else:
+            errors.append(
+                f"validate does not support submission kind: {kind!r}; "
+                "use submit for this input"
+            )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        errors.append(str(exc))
+
+    _print(
+        {
+            "valid": not errors,
+            "kind": kind,
+            "errors": errors,
+            "warnings": warnings,
+            **details,
+        }
+    )
+    return 0 if not errors else 2
 
 
 def _merge_image_candidates(
@@ -6107,17 +6434,6 @@ def _collect_question_issues(
         )
 
     def _merge_issue(existing: dict[str, Any], item: dict[str, Any]) -> None:
-        if item.get("kind") == "conflict" and existing.get("kind") != "conflict":
-            existing["kind"] = "conflict"
-            if str(item.get("text") or "").strip():
-                existing["text"] = item["text"]
-        elif (
-            str(item.get("kind")) != "conflict"
-            and str(existing.get("kind")) != "conflict"
-            and len(str(item.get("text") or ""))
-            > len(str(existing.get("text") or ""))
-        ):
-            existing["text"] = item["text"]
         existing["related_rule_ids"] = sorted(
             {
                 *existing.get("related_rule_ids", []),
@@ -7855,7 +8171,11 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     _write_json(workspace / "diagnostics.json", diagnostics)
     _write_json(workspace / "context.merged.json", merged_context)
     _write_json(workspace / "image-evidence.json", image_evidence)
-    _set_stage(manifest, "image_review", "complete")
+    _set_stage(
+        manifest,
+        "image_review",
+        "pending" if image_incomplete else "complete",
+    )
     _set_stage(manifest, "validate", "complete" if not errors else "failed")
 
     if errors:
@@ -7990,7 +8310,11 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         "applied": confirmation_count,
     }
     manifest["package_status"] = package_status
-    _set_stage(manifest, "finalize", "complete")
+    _set_stage(
+        manifest,
+        "finalize",
+        "complete" if package_status in {"complete", "archived"} else "incomplete",
+    )
     _save_manifest(manifest_path, manifest)
     _print(
         {
@@ -8020,7 +8344,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{install,start,status,submit,review,confirm,finish}",
+        metavar="{install,start,status,submit,validate,review,confirm,finish}",
     )
 
     install = commands.add_parser("install", help="install the portable Skill")
@@ -8098,6 +8422,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="disable automatic image review after rule-analysis/images ingestion",
     )
     submit.set_defaults(handler=cmd_submit)
+    validate = commands.add_parser(
+        "validate",
+        help="validate a candidate JSON without changing workspace state",
+    )
+    validate.add_argument("--workspace", required=True, help="analysis workspace")
+    validate.add_argument(
+        "--input",
+        required=True,
+        help="candidate rule-analysis, combined, images, or consistency JSON",
+    )
+    validate.add_argument(
+        "--kind",
+        choices=("auto", "rule_analysis", "combined", "images", "consistency"),
+        default="auto",
+        help="candidate kind; auto detects from JSON",
+    )
+    validate.set_defaults(handler=cmd_validate)
 
     init = commands.add_parser("init")
     init.add_argument("--project", required=True, help="project root")

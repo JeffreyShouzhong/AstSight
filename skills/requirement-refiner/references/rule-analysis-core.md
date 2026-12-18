@@ -8,7 +8,8 @@
 - `context_id` 必须照抄输入；`rules[].type` 只允许 `business_constraint`、`validation`、`calculation`、`state_transition`、`error_handling`、`data_consistency`、`other`。权限、安全、幂等、并发写入 `gaps[].check_dimension` 或 `impact`，不是 `type`。
 - `context.documents[]` 中 `include=false` 的内容（版本记录、背景、目录、附录）只能帮助理解或消歧，不得作为规则 `source`；术语表/名词解释必须先读，但引用仍来自 `include=true` 的 section。
 - `contract_model.operations[]` 只提供已知接口/字段摘要；`contract_model.gaps` 不得补成事实。不输出代码反推（CR）规则。
-- `rule_id` 可省略（框架按顺序分配稳定 `BR-NN`）；提供时从 `BR-01` 连续编号、不跳号且不得重复。`related_rule_ids` / `affected_rule_ids` / `rule_ids` 只能引用本次实际输出的规则。
+- `rule_id` 可省略（框架按顺序分配稳定 `BR-NN`）；提供时从 `BR-01` 连续编号、不跳号且不得重复。`related_rule_ids` / `affected_rule_ids` / `rule_ids` 只能引用本次实际输出的规则；引用不存在的编号会被拒绝。
+- 当 `context.documents` 只有一份文档时，规则 `source.doc` 与 `source.based_on.doc` 均可省略，框架会自动补全唯一文档；多文档时必须显式填写。`source.kind=confirmed` 的主来源固定为 `确认记录.json`。
 - `source.section` 必须取自输入 section 的 `path` 或 `number`；`source.quote` 必须是该 section 文本中逐字连续片段，不得拼接、改写或省略。建议 10–120 字。
 - `authority` 只能是 `A` 或 `B`；`source.kind` 只能是 `explicit`、`inferred` 或 `confirmed`。
 
@@ -53,7 +54,7 @@
 
 - 数字先分类：`constraint` 可作判定；`example`（如/例如/示例/参考）只说明格式，不得当固定值；`estimate`（估算/约/左右）不得标 A；`default` 可作规则但必须说明是否可修改。无法判断时按 `example` 处理并记 gap。
 - `A`：文档显式写明且含具体数字、枚举、状态码、错误码或字段定义；具体值必须逐字出现在 `quote` 中。`A` 还必须满足：性能/容量带测量条件、数值是 `constraint`、不是清单/流程/背景、主体明确；任一不满足降为 `B`。
-- `B`：需要一步业务推断，或显式约束缺少具体值；标 `source.kind=inferred`。不得输出 `C`/`D`。
+- `B`：需要一步业务推断，或显式约束缺少具体值；标 `source.kind=inferred`。不得输出 `C`/`D`；若提供会被降级为 `B` 并记 warning。
 - `CONFIG.*`、示例值、估算值不得写成固定值；一条规则同时含固定阈值和示例时拆分，或把示例留在「如……」。缺值不要用行业默认补齐，标 B、加 `【待确认：需求未定义】` 并进入 `questions`/`gaps`。
 - 规则文本中的数字（含中文数字）、反引号内容、错误码，以及 `constraints.values` / `error_code` / `pattern`，都必须逐字出现在 `source.quote` 中；数字按完整数字边界匹配，`50` 不得命中 `150`，只出现在本 section 其他位置也算未落地，缺失则整条拒绝。
 - 枚举写进 `constraints`（`operator=in`）并放在反引号里；`in`/`not_in` 必须显式给出 `exhaustive`。`values` 每项只放最小判定 token，保持原文写法（如 `X/x`、单位“分”），不放句子、派生表达式、SQL 或英文别名；禁止自造正则。布尔字段按原文判定词，不写 `true`/`false`。`operator=other` 时 `values` 必须为空。表达不了就留空结构化字段，把语义写进 `text`；连语义也不足时进入 `gaps`。
@@ -146,7 +147,8 @@
 
 - 只输出单个 JSON object，不要 Markdown 围栏或解释文字；实际结构以随提示提供的 JSON Schema 为准。
 - `text` 为 1–500 字的一句话，需体现条件与结果；`type`、`impact`、`priority`、`authority` 使用 schema 枚举。
-- `rule_id` 按输出顺序必须从 `BR-01` 连续编号；完全相同的规则会按规则指纹合并并记 warning，不能靠重复编号绕过。
+- `rule_id` 可省略；提供时按输出顺序必须从 `BR-01` 连续编号。完全相同的规则会按规则指纹合并并记 warning，不能靠重复编号绕过。
+- `entities`、`fields`、`constraints`、`relations`、`related_rule_ids` 等可选数组为空时请直接省略，不要输出 `[]` 增加 token；框架按空数组处理。
 - `entities` / `fields` 各不超过 50 项；`constraints` 最多 50 项，`field` 必填；`values` 最多 20 项；同字段同条件的不同错误码会触发框架冲突。
 - `questions[].source` 使用 `doc#section`，`questions[].related_rule_ids`、`gaps[].affected_rule_ids`、`conflicts[].rule_ids` 填本次输出中的关联规则；`gaps[].check_dimension` 使用上述 12 维度枚举；`conflicts[].rule_ids` 会在输出中换算为 `rule_key`。
 - `questions[].id` 必须唯一，`questions[].text` 不得为空；`gaps[].kind` 只允许 `implicit/missing/document_structure/tech_choice`，`desc` 与 `reason` 不得为空，`implicit/missing` 必须填写 `check_dimension`。

@@ -1,5 +1,6 @@
 # 需求规则抽取 · 主提示词
 
+> 读取方式：本文件较长，优先按标题或关键词定位相关小节；仅在跨章节链、复杂状态机或局部片段不足以判断时通读。
 > v6（2026-11-04）。本提示词驱动规则抽取 中唯一的 LLM 节点：从需求/设计文档抽取业务规则，并做**单规则**层的文本可测性审查。
 > 本提示词只生成需求业务规则；接口契约、代码事实和测试资产不在本 Skill 职责内。
 > `output_mode` 只切换输出后端，判据、检查步骤与铁律在两种模式下完全一致。  
@@ -48,11 +49,14 @@
 `error_handling` 承载，具体维度写进 `gaps[].check_dimension` 或规则的 `impact`。
 `type` 只从上面六个值里选；写成维度名会被归一化并记 warning，真正未知的值只拒该条规则。
 
-每条规则必须给本地 `rule_id`（`BR-01` 起按输出顺序连续编号，不跳号）。
+`rule_id` 可省略，由框架按输出顺序分配；提供时必须使用本地 `BR-01` 起连续编号，
+不跳号。
 `questions[].related_rule_ids`、`gaps[].affected_rule_ids`、`conflicts[].rule_ids`
-只能引用**本次实际输出**的这些编号；引用不存在的编号会丢失关联并记 warning。
+只能引用**本次实际输出**的这些编号；引用不存在的编号会被拒绝。
 没有把握时留空，不要引用未输出的规则。
 
+当 `context.documents` 只有一份文档时，规则 `source.doc` 与 `source.based_on.doc` 可以省略，
+框架会自动补全唯一文档；存在多个文档时必须显式填写。
 `source.section` 必须取自某个 section 的 `path` 或 `number`；  
 `source.quote` 必须是该 section `text` 中**逐字连续出现**的片段（建议 10–120 字）。  
 引用不成立时规则会被拒绝，不能靠编造通过。
@@ -198,7 +202,7 @@
 | `A` | 文档显式写明，包含具体数字、枚举、状态码、错误码、字段定义 | 必须给出逐字 `quote`，且具体值必须在 quote 中出现          |
 | `B` | 文档明确描述但需要一步业务推断，或显式约束但缺少具体值   | 给 quote，`source.kind` 标 `inferred`（若确为推断） |
 
-- 输出 `C` / `D` 会被拒绝。C（代码反推）、D（历史事故）不在这份输入的职责内。
+- 正常不应输出 `C` / `D`；若提供，框架会降级为 `B` 并记 warning。C（代码反推）、D（历史事故）不在这份输入的职责内。
 - **示例值不是固定值**：出现「如/例如/比如/示例/估算」或明确来自 `CONFIG.*` 的值，
   只能支撑 B；不得写进 `constraints.values`，也不得在 `text` 里写成固定展示值。
 - 一条规则同时含固定阈值和示例展示时，拆成两条，或把示例留在 `text` 的「如…」里。
@@ -212,7 +216,7 @@
 - **凡用 `in` / `not_in`，必须显式声明 `exhaustive`**：
   - `true`：values 是文档给出的完整集合
   - `false`：文档只列举了部分，或在补全
-  - 省略：框架不知道这个枚举闭没闭合，只能记 warning  
+  - 省略：框架无法判断枚举是否闭合，会被校验器拒绝
     这一项是发现"公式引用了三个状态、文档实际有五个"这类问题的唯一机械手段，不要省。
 - 需求没写清的约束，不要用行业默认值补齐。写成 B 规则并在 `text` 末尾标  
   `【待确认：需求未定义】`，同时放进 `questions` 或 `gaps`。
@@ -587,12 +591,13 @@ A 级的意思是"可判定"，不只是"有出处"。以下任一不满足，�
 | `relations`                    | 最多 20 项；只写原文明确关系，表达式只允许 `$response/$request/$step/$op`（`len/sum/avg/min/max/count_distinct/pluck/add/sub/mul/div`） |
 | `relations[].evidence`         | 必须是规则 `source.quote` 的连续子串；`confirmed` 来源可落在 `source.quote` 或 `source.based_on.quote`                                  |
 | `relations[].target`           | `body_field` 为响应顶层字段；`db_row` 为 `table.column`                                                                               |
-| `source.doc`                   | 通常必须是输入中的文档路径；`confirmed` 来源固定为 `确认记录.json`                                                                     |
+| `source.doc`                   | 单文档时可省略并自动补全；多文档时为输入中的文档路径；`confirmed` 来源固定为 `确认记录.json` |
 | `source.section`               | 通常为输入中的 section `path` 或 `number`；`confirmed` 来源为问题编号                                                                    |
 | `source.quote`                 | 通常为 section 原文连续子串；`confirmed` 来源为确认答案连续子串                                                                                 |
 | `source.kind`                  | `explicit`（原文写明）、`inferred`（业务推断）或 `confirmed`（用户确认）                                                                     |
 | `source.question_id` / `fingerprint` | `confirmed` 来源必填其一，用于定位 `确认记录.json` 中的答案                                                                     |
 | `source.based_on`              | `confirmed` 来源可选的原文依据，包含 `doc` / `section` / `quote`                                                                        |
+| 空的可选数组                    | `entities`、`fields`、`constraints`、`relations`、`related_rule_ids` 等为空时直接省略，框架按空数组处理 |
 | `authority`                    | 只能是 `A` 或 `B`                                                                                                               |
 | `impact`                       | `P0-阻断` / `P1-功能` / `P2-体验` / `P3-边缘`                                                                                       |
 | `priority`                     | `P0` / `P1` / `P2` / `P3`                                                                                                   |

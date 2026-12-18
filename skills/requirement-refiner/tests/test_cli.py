@@ -2477,6 +2477,10 @@ def test_review_markdown_shows_consistency_and_unresolved_images(
         check=False,
     )
     assert ingest_consistency.returncode == 0, ingest_consistency.stderr
+    ingest_payload = json.loads(ingest_consistency.stdout)
+    assert ingest_payload["questions"] == 1
+    assert ingest_payload["conflicts"] == 1
+    assert ingest_payload["issues"] == 3
     finalize = subprocess.run(
         [
             sys.executable,
@@ -2497,6 +2501,20 @@ def test_review_markdown_shows_consistency_and_unresolved_images(
     assert "CONSISTENCY-QUESTION" in markdown
     assert "未决图片" in markdown
     assert image["image_id"] in markdown
+    manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["stages"]["image_review"]["status"] == "pending"
+    status = run_cli(
+        "status",
+        "--workspace",
+        str(workspace),
+        cwd=tmp_path,
+    )
+    assert status.returncode == 0, status.stderr
+    status_payload = json.loads(status.stdout)
+    assert status_payload["next_stage"] == "image_review"
+    assert status_payload["next_action"]["kind"] == "review"
 
 
 def test_collect_is_cached_and_force_invalidates_downstream(
@@ -2585,6 +2603,15 @@ def test_collect_is_cached_and_force_invalidates_downstream(
     )
     (workspace / "规则草稿.json").write_text("{}", encoding="utf-8")
     (workspace / "规则草稿.md").write_text("stale", encoding="utf-8")
+    stale_artifacts = (
+        "待确认问题清单.json",
+        "待确认问题清单.md",
+        "待确认问题清单.xlsx",
+        "版本对比.json",
+        "归档记录.json",
+    )
+    for name in stale_artifacts:
+        (workspace / name).write_text("stale", encoding="utf-8")
 
     forced = subprocess.run(
         [
@@ -2610,6 +2637,8 @@ def test_collect_is_cached_and_force_invalidates_downstream(
     assert refreshed["stages"]["finalize"]["status"] == "pending"
     assert not (workspace / "规则草稿.json").exists()
     assert not (workspace / "规则草稿.md").exists()
+    for name in stale_artifacts:
+        assert not (workspace / name).exists()
 
 
 def test_local_directory_with_single_document_collects_relative_images(
@@ -2994,6 +3023,7 @@ def test_single_consistency_scan_is_prepared_automatically(
     assert len(consistency_prompt.encode("utf-8")) < 20_000
     assert "核心契约" in consistency_prompt
     assert "consistency-scan.md" in consistency_prompt
+    assert '{"schema_version":1,"context_id":' in consistency_prompt
 
     source = json.loads(
         (workspace / "consistency.input.json").read_text(encoding="utf-8")
@@ -3534,9 +3564,12 @@ def test_rule_analysis_prompt_is_compact_and_keeps_full_contract(
     assert "E10" in prompt
     assert "C12" in prompt
     assert "source.kind=confirmed" in prompt
-    assert prompt.count('"title":"CombinedAnalysis"') == 1
+    assert prompt.count('"title":"CombinedAnalysis"') == 0
     assert prompt.count('"title":"RuleDraft"') == 1
-    assert prompt.count('"title":"ImageObservations"') == 1
+    assert prompt.count('"title":"ImageObservations"') == 0
+    assert "当前文档没有图片" in prompt
+    assert "不要默认通读" in prompt
+    assert '"documents":[{"doc":' in prompt
     assert "## 图片观察格式" not in prompt
 
 
@@ -4376,6 +4409,20 @@ def test_many_questions_recommend_requirement_revision(
     assert "需求变更后重算" in (
         workspace / "待确认问题清单.md"
     ).read_text(encoding="utf-8")
+    manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["stages"]["finalize"]["status"] == "incomplete"
+    status = run_cli(
+        "status",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert status.returncode == 0, status.stderr
+    status_payload = json.loads(status.stdout)
+    assert status_payload["next_stage"] == "collect"
+    assert status_payload["next_action"]["kind"] == "collect"
 
 
 def test_blocking_gap_prevents_final_rules_and_reports_counts(
@@ -4420,6 +4467,16 @@ def test_blocking_gap_prevents_final_rules_and_reports_counts(
     assert gap["blocking"] is True
     assert gap["gap_kind"] == "missing"
     assert gap["check_dimension"] == "permission"
+    status = run_cli(
+        "status",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert status.returncode == 0, status.stderr
+    status_payload = json.loads(status.stdout)
+    assert status_payload["next_stage"] == "confirm"
+    assert status_payload["next_action"]["kind"] == "confirm"
 
 
 def test_review_recommendation_distinguishes_gaps_and_minor_conflicts() -> None:
@@ -5457,6 +5514,23 @@ def test_grounding_rejects_numeric_substrings_and_chinese_numeral_changes() -> N
     _, _, errors, _ = module._normalize_rule_analysis(valid, context)
     assert errors == []
 
+    assert module._token_occurs_in_text(
+        "100",
+        "金额不得超过100.",
+    )
+    assert module._token_occurs_in_text(
+        "100",
+        "金额为100, 200",
+    )
+    assert not module._token_occurs_in_text(
+        "100",
+        "金额不得超过100.5",
+    )
+    assert "万一" not in module._text_tokens("万一失败则重试")
+    assert "千万" not in module._text_tokens("千万不要重试")
+    assert "百分之三十" in module._text_tokens("不得超过百分之三十")
+    assert "五" in module._text_tokens("数量为五")
+
 
 def test_authority_a_requires_grounded_concrete_content() -> None:
     module = load_cli_module()
@@ -5497,6 +5571,28 @@ def test_authority_a_requires_grounded_concrete_content() -> None:
     assert errors == []
     assert normalized["rules"][0]["authority"] == "B"
     assert any("authority=A downgraded to B" in item for item in warnings)
+
+    normalized, _, errors, warnings = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "text": "订单需要处理。",
+                    "source": {
+                        "doc": "doc.md",
+                        "section": "背景",
+                        "quote": "订单需要处理。",
+                    },
+                    "authority": "C",
+                }
+            ],
+        },
+        context,
+    )
+    assert errors == []
+    assert normalized["rules"][0]["authority"] == "B"
+    assert any("authority='C' downgraded to B" in item for item in warnings)
 
 
 def test_rule_array_limits_text_length_and_schema_are_enforced() -> None:
@@ -5788,6 +5884,14 @@ def test_questions_and_gaps_runtime_validation() -> None:
                 "affected_rule_ids": ["BR-99"],
             },
         ],
+        "conflicts": [
+            {
+                "topic": "未知引用冲突",
+                "kind": "value",
+                "severity": "silent",
+                "rule_ids": ["BR-99"],
+            }
+        ],
     }
     _, _, errors, _ = module._normalize_rule_analysis(
         draft,
@@ -5808,6 +5912,36 @@ def test_questions_and_gaps_runtime_validation() -> None:
         "gaps[2].affected_rule_ids references unknown" in item
         for item in errors
     )
+    assert any(
+        "conflicts[0].rule_ids references unknown" in item
+        for item in errors
+    )
+
+    _, _, errors, _ = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "text": "订单金额必须大于 10。",
+                    "source": {
+                        "doc": "doc.md",
+                        "section": "规则",
+                        "quote": "订单金额必须大于 10。",
+                    },
+                    "constraints": [
+                        {
+                            "field": "amount",
+                            "operator": "in",
+                            "values": ["10"],
+                        }
+                    ],
+                }
+            ],
+        },
+        context,
+    )
+    assert any("requires boolean exhaustive" in item for item in errors)
 
 
 def test_consistency_validation_enforces_group_count_and_size() -> None:
@@ -5863,6 +5997,29 @@ def test_consistency_validation_enforces_group_count_and_size() -> None:
     errors = module._validate_consistency(singleton, source)
     assert (
         "groups[0].rule_ids must contain at least 2 distinct rules" in errors
+    )
+
+    small_source = {
+        "context_id": "context-01",
+        "rules": [
+            {"rule_id": "BR-01", "text": "规则一"},
+            {"rule_id": "BR-02", "text": "规则二"},
+        ],
+    }
+    small_scan = {
+        "schema_version": 1,
+        "context_id": "context-01",
+        "summary": (
+            "field、entity、action、metric、premise_chain、caliber_chain "
+            "均已说明；规则均为孤立规则。"
+        ),
+        "groups": [],
+        "conflicts": [],
+        "questions": [],
+    }
+    errors = module._validate_consistency(small_scan, small_source)
+    assert (
+        "groups do not cover all input rule ids: BR-01, BR-02" in errors
     )
 
 
@@ -6098,5 +6255,378 @@ def test_duplicate_section_path_resolves_by_quote() -> None:
         context,
     )
     assert errors == []
+
+
+def test_chunk_merge_maps_rule_ids_per_source_chunk() -> None:
+    module = load_cli_module()
+    drafts = [
+        {
+            "chunk_id": "CHUNK-01",
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "rule_id": "BR-01",
+                    "text": "规则一",
+                    "source": {"doc": "doc.md", "quote": "规则一"},
+                }
+            ],
+            "questions": [],
+            "gaps": [],
+            "conflicts": [],
+        },
+        {
+            "chunk_id": "CHUNK-02",
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "rule_id": "BR-01",
+                    "text": "规则二",
+                    "source": {"doc": "doc.md", "quote": "规则二"},
+                },
+                {
+                    "rule_id": "BR-02",
+                    "text": "规则三",
+                    "source": {"doc": "doc.md", "quote": "规则三"},
+                },
+            ],
+            "questions": [
+                {
+                    "id": "Q-01",
+                    "text": "关联两个本地规则",
+                    "related_rule_ids": ["BR-01", "BR-02"],
+                }
+            ],
+            "gaps": [
+                {
+                    "kind": "missing",
+                    "desc": "关联一个本地规则",
+                    "reason": "测试",
+                    "check_dimension": "boundary",
+                    "affected_rule_ids": ["BR-01"],
+                }
+            ],
+            "conflicts": [
+                {
+                    "topic": "跨本地规则冲突",
+                    "kind": "value",
+                    "severity": "silent",
+                    "rule_ids": ["BR-01", "BR-02"],
+                }
+            ],
+        },
+    ]
+    merged, errors = module._merge_chunk_drafts(
+        drafts,
+        {"context_id": "context-01"},
+        {"CHUNK-01", "CHUNK-02"},
+    )
+
+    assert errors == []
+    assert [
+        (rule["rule_id"], rule["text"]) for rule in merged["rules"]
+    ] == [
+        ("BR-01", "规则一"),
+        ("BR-02", "规则二"),
+        ("BR-03", "规则三"),
+    ]
+    assert merged["questions"][0]["related_rule_ids"] == [
+        "BR-02",
+        "BR-03",
+    ]
+    assert merged["gaps"][0]["affected_rule_ids"] == ["BR-02"]
+    assert merged["conflicts"][0]["rule_ids"] == ["BR-02", "BR-03"]
+
+    drafts[1]["conflicts"][0]["rule_ids"] = ["BR-99"]
+    _, errors = module._merge_chunk_drafts(
+        drafts,
+        {"context_id": "context-01"},
+        {"CHUNK-01", "CHUNK-02"},
+    )
+    assert (
+        "chunk[1].conflicts[0] references unknown local rule id: BR-99"
+        in errors
+    )
+
+
+def test_single_document_source_doc_and_based_on_doc_are_optional() -> None:
+    module = load_cli_module()
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {
+                        "path": "规则",
+                        "number": None,
+                        "text": "订单金额必须大于 10。",
+                    }
+                ],
+            }
+        ],
+    }
+    normalized, _, errors, _ = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "text": "订单金额必须大于 10。",
+                    "source": {
+                        "section": "规则",
+                        "quote": "订单金额必须大于 10。",
+                    },
+                }
+            ],
+        },
+        context,
+    )
+    assert errors == []
+    assert normalized["rules"][0]["source"]["doc"] == "doc.md"
+
+    confirmations = {
+        "schema_version": 1,
+        "answers": [
+            {
+                "question_id": "Q-01",
+                "fingerprint": "IQ-confirmed",
+                "confirmation_status": "confirmed",
+                "answer": "金额包含运费。",
+                "confirmed_by": "产品经理",
+                "confirmed_at": "2026-12-18T00:00:00+00:00",
+            }
+        ],
+    }
+    normalized, _, errors, _ = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "text": "金额包含运费。",
+                    "source": {
+                        "kind": "confirmed",
+                        "section": "Q-01",
+                        "question_id": "Q-01",
+                        "fingerprint": "IQ-confirmed",
+                        "quote": "金额包含运费。",
+                        "based_on": {
+                            "section": "规则",
+                            "quote": "订单金额必须大于 10。",
+                        },
+                    },
+                }
+            ],
+        },
+        context,
+        confirmations,
+    )
+    assert errors == []
+    assert normalized["rules"][0]["source"]["doc"] == "确认记录.json"
+    assert normalized["rules"][0]["source"]["based_on"]["doc"] == "doc.md"
+
+    multi_document_context = {
+        "context_id": "context-01",
+        "documents": [
+            context["documents"][0],
+            {
+                "doc": "other.md",
+                "sections": [
+                    {
+                        "path": "规则",
+                        "number": None,
+                        "text": "其他规则。",
+                    }
+                ],
+            },
+        ],
+    }
+    _, _, errors, _ = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                {
+                    "text": "订单金额必须大于 10。",
+                    "source": {
+                        "section": "规则",
+                        "quote": "订单金额必须大于 10。",
+                    },
+                }
+            ],
+        },
+        multi_document_context,
+    )
+    assert (
+        "rules[0].source.doc is required when context has multiple documents"
+        in errors
+    )
+
+
+def test_rule_prompt_selects_combined_schema_only_when_images_exist() -> None:
+    module = load_cli_module()
+    schema = module._rule_analysis_schema()
+    image_schema = module._image_schema()
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {"path": "规则", "number": None, "text": "规则"}
+                ],
+            }
+        ],
+        "images": [{"image_id": "IMG-001"}],
+    }
+    prompt = module._prompt_markdown(context, schema, image_schema)
+
+    assert "输出格式（CombinedAnalysis）" in prompt
+    assert '"title":"CombinedAnalysis"' in prompt
+    assert "若 context 中列出了图片" in prompt
+    assert "不要默认通读" in prompt
+    assert '"documents":[{"doc":' in prompt
+
+
+def test_validate_command_checks_rule_analysis_without_writing(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    requirements = project / "requirements.md"
+    requirements.write_text(
+        "# 需求\n\n订单金额必须大于 10。\n",
+        encoding="utf-8",
+    )
+    started = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirements),
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = Path(json.loads(started.stdout)["workspace"])
+    context = json.loads(
+        (workspace / "context.json").read_text(encoding="utf-8")
+    )
+    document = context["documents"][0]
+    section = document["sections"][0]
+    candidate = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "rules": [
+            {
+                "text": "订单金额必须大于 10。",
+                "source": {
+                    "section": section["path"],
+                    "quote": "订单金额必须大于 10。",
+                },
+            }
+        ],
+    }
+    candidate_path = tmp_path / "candidate-rules.json"
+    candidate_path.write_text(
+        json.dumps(candidate, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    manifest_path = workspace / "manifest.json"
+    manifest_before = manifest_path.read_bytes()
+
+    validated = run_cli(
+        "validate",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(candidate_path),
+        cwd=project,
+    )
+    assert validated.returncode == 0, validated.stderr
+    payload = json.loads(validated.stdout)
+    assert payload["valid"] is True
+    assert payload["kind"] == "rule_analysis"
+    assert payload["rules"] == 1
+    assert manifest_path.read_bytes() == manifest_before
+    assert not (workspace / "rule-analysis.input.json").exists()
+
+    candidate["rules"][0]["source"]["doc"] = "missing.md"
+    candidate_path.write_text(
+        json.dumps(candidate, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    rejected = run_cli(
+        "validate",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(candidate_path),
+        cwd=project,
+    )
+    assert rejected.returncode == 2
+    rejected_payload = json.loads(rejected.stdout)
+    assert rejected_payload["valid"] is False
+    assert rejected_payload["errors"]
+    assert not (workspace / "rule-analysis.input.json").exists()
+
+
+def test_validate_command_checks_consistency_without_writing(
+    tmp_path: Path,
+) -> None:
+    project, workspace, _, _, _ = _start_order_workspace(tmp_path)
+    source = json.loads(
+        (workspace / "consistency.input.json").read_text(encoding="utf-8")
+    )
+    rule_id = source["rules"][0]["rule_id"]
+    candidate = {
+        "schema_version": 1,
+        "context_id": source["context_id"],
+        "summary": (
+            "field、entity、action、metric、premise_chain、caliber_chain "
+            f"均已说明；覆盖 {rule_id}。"
+        ),
+        "groups": [],
+        "conflicts": [],
+        "questions": [],
+    }
+    candidate_path = tmp_path / "candidate-consistency.json"
+    candidate_path.write_text(
+        json.dumps(candidate, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    scan_path = workspace / "consistency.scan.json"
+    scan_before = scan_path.read_bytes()
+
+    validated = run_cli(
+        "validate",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(candidate_path),
+        cwd=project,
+    )
+    assert validated.returncode == 0, validated.stderr
+    payload = json.loads(validated.stdout)
+    assert payload["valid"] is True
+    assert payload["kind"] == "consistency"
+    assert payload["groups"] == 0
+    assert scan_path.read_bytes() == scan_before
+
+    candidate["context_id"] = "wrong-context"
+    candidate_path.write_text(
+        json.dumps(candidate, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    rejected = run_cli(
+        "validate",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(candidate_path),
+        cwd=project,
+    )
+    assert rejected.returncode == 2
+    assert json.loads(rejected.stdout)["valid"] is False
+    assert scan_path.read_bytes() == scan_before
 
 
