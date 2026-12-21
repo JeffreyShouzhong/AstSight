@@ -1,5 +1,8 @@
 # 可移植的独立 A1 规则分析 Skill
 
+> 内部评审基线锁定部分由 [ADR-0002](0002-requirement-refiner-baseline-lock.md) 补充；
+> 本 ADR 中“Skill 不负责 AstSight 规则库版本化”的边界仍然有效。
+
 我们将把 AstSight A1 的需求规则分析能力提取为独立、可安装到多种 Agent 的通用 Skill。该 Skill 接收需求文档 URL，由调用它的 Agent 大模型执行 A1 主分析和 A1b 全量一致性扫描，并理解文档图片；Skill 自身只负责文档获取与快照、章节切分、图片发现、提示词与 schema 生成、确定性校验、阶段恢复和评审包渲染，不调用或配置额外大模型。
 
 该 Skill 只处理 A1 的业务规则 BR，不生成由 AstSight ContractModel 推导的契约规则 CR，也不负责规则入库、版本化、diff、用例生成或人工批准。输入仅为需求文档时，接口、状态码和错误码等文本仍可抽取为 BR，但必须明确标记为未经接口契约验证。

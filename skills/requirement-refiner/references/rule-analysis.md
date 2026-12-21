@@ -608,7 +608,7 @@ A 级的意思是"可判定"，不只是"有出处"。以下任一不满足，�
 | `questions[].id` / `text`      | `id` 必须唯一，`text` 不得为空 |
 | `gaps[].kind`                  | `implicit` / `missing` / `document_structure` / `tech_choice`；`desc`、`reason` 不得为空 |
 | `gaps[].check_dimension`       | 12 维度之一；`kind=implicit/missing` 时必填 |
-| `gaps[].blocking`              | 是否会阻止最终规则定稿；结构缺陷或核心权限/并发/幂等/安全缺口应为 `true`，明确不适用或低优先级展示项为 `false`                                                   |
+| `gaps[].blocking`              | 必须显式填写；核心口径、状态流转/删除/权限/并发/幂等缺失、字段映射导致校验不可执行或关键疑问未决时为 `true`；性能/日志/导入导出兼容/历史数据/字段格式默认 `false`（确认沿用或可暂缓） |
 | `gaps[].affected_rule_ids`     | 受影响的规则；回写需求后据此算影响面                                                                                                          |
 | `conflicts[].kind`             | `semantic` / `cross_section` / `value` / `enumeration_closed` / `unreachable` / `bidirectional` / `self_trigger` / `other`  |
 | `conflicts[].severity`         | `loss`（资损）/ `silent`（静默失效）/ `rights`（权益受损）/ `untestable`（不可测）/ `minor`                                                      |

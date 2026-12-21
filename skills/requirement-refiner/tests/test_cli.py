@@ -6835,3 +6835,1050 @@ def test_failed_images_are_excluded_from_visual_context(
     assert observed == {}
 
 
+def _start_two_rule_baseline(
+    tmp_path: Path,
+) -> tuple[Path, Path, dict, dict, Path]:
+    project = tmp_path / "project"
+    project.mkdir()
+    requirements = project / "requirements.md"
+    requirements.write_text(
+        "# 订单\n\n## 金额\n\n"
+        "订单金额必须大于 10。订单金额必须小于 100。\n",
+        encoding="utf-8",
+    )
+    started = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = Path(json.loads(started.stdout)["workspace"])
+    context = json.loads(
+        (workspace / "context.json").read_text(encoding="utf-8")
+    )
+    document = context["documents"][0]
+    section = next(
+        item for item in document["sections"] if item["text"].strip()
+    )
+    draft = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "金额下限规则。",
+        "rules": [
+            {
+                "rule_id": "BR-01",
+                "text": "订单金额必须大于 10。",
+                "source": {
+                    "doc": document["doc"],
+                    "section": section["path"],
+                    "quote": "订单金额必须大于 10。",
+                    "kind": "explicit",
+                },
+            }
+        ],
+        "questions": [
+            {
+                "id": "Q-01",
+                "text": "金额是否包含运费？",
+                "reason": "需求未说明金额口径。",
+                "impact": "影响金额规则。",
+                "source": f"{document['doc']}#{section['path']}",
+                "related_rule_ids": ["BR-01"],
+                "suggested_resolution": "请确认金额是否包含运费。",
+            }
+        ],
+        "gaps": [],
+        "conflicts": [],
+    }
+    draft_path = tmp_path / "baseline-draft.json"
+    draft_path.write_text(
+        json.dumps(draft, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(draft_path),
+        cwd=project,
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    finish_consistency(CLI, workspace, tmp_path)
+    return project, workspace, context, document, requirements
+
+
+def test_baseline_review_uses_patch_mode_and_preserves_rule_ids(
+    tmp_path: Path,
+) -> None:
+    project, parent, context, document, requirements = (
+        _start_two_rule_baseline(tmp_path)
+    )
+    parent_manifest = json.loads(
+        (parent / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert parent_manifest["current_baseline_sha256"]
+
+    started = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        "--mode",
+        "review",
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    started_payload = json.loads(started.stdout)
+    assert started_payload["created"] is True
+    assert started_payload["analysis_mode"] == "review"
+    workspace = Path(started_payload["workspace"])
+    manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["analysis_mode"] == "review"
+    assert manifest["baseline_sha256"] == parent_manifest[
+        "current_baseline_sha256"
+    ]
+    prompt = (workspace / "prompt" / "rule-analysis.md").read_text(
+        encoding="utf-8"
+    )
+    assert "基线复核模式（Patch Only）" in prompt
+    assert "BaselineReviewPatch" in prompt
+
+    section = next(
+        item
+        for item in document["sections"]
+        if item["text"].strip()
+    )
+    patch = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "baseline_sha256": manifest["baseline_sha256"],
+        "summary": "补充金额上限并关闭金额口径问题。",
+        "rule_changes": [
+            {
+                "action": "add",
+                "rule_id": None,
+                "rule": {
+                    "text": "订单金额必须小于 100。",
+                    "type": "business_constraint",
+                    "source": {
+                        "doc": document["doc"],
+                        "section": section["path"],
+                        "quote": "订单金额必须小于 100。",
+                        "kind": "explicit",
+                    },
+                },
+                "change_reason": "复核补齐原文中的金额上限规则。",
+            }
+        ],
+        "issue_changes": [
+            {
+                "action": "resolve",
+                "kind": "question",
+                "fingerprint": json.loads(
+                    (parent / "待确认问题清单.json").read_text(
+                        encoding="utf-8"
+                    )
+                )["issues"][0]["fingerprint"],
+                "change_reason": "本轮复核确认无需保留该问题。",
+            }
+        ],
+    }
+    patch_path = tmp_path / "baseline-review.patch.json"
+    patch_path.write_text(
+        json.dumps(patch, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    validated = run_cli(
+        "validate",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(patch_path),
+        cwd=project,
+    )
+    assert validated.returncode == 0, validated.stderr
+    assert json.loads(validated.stdout)["kind"] == "baseline_review"
+    submitted = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(patch_path),
+        cwd=project,
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    normalized = json.loads(
+        (workspace / "rule-analysis.json").read_text(encoding="utf-8")
+    )
+    assert [item["rule_id"] for item in normalized["rules"]] == [
+        "BR-01",
+        "BR-02",
+    ]
+
+    finish_consistency(CLI, workspace, tmp_path)
+    comparison = json.loads(
+        (workspace / "版本对比.json").read_text(encoding="utf-8")
+    )
+    assert comparison["schema_version"] == 2
+    assert [item["rule_id"] for item in comparison["rules"]["added"]] == [
+        "BR-02"
+    ]
+    assert comparison["rules"]["unchanged"] == ["BR-01"]
+    assert comparison["issues"]["removed"][0]["fingerprint"]
+
+    finalized = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finalized.returncode == 0, finalized.stderr
+    final_rules = json.loads(
+        (workspace / "最终规则.json").read_text(encoding="utf-8")
+    )
+    assert [item["rule_id"] for item in final_rules["rules"]] == [
+        "BR-01",
+        "BR-02",
+    ]
+
+
+def test_full_mode_requires_reason_and_injects_baseline(
+    tmp_path: Path,
+) -> None:
+    project, _, _, _, requirements = _start_two_rule_baseline(tmp_path)
+    reused = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        cwd=project,
+    )
+    assert reused.returncode == 0, reused.stderr
+    assert json.loads(reused.stdout)["reused"] is True
+
+    without_reason = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        "--mode",
+        "full",
+        cwd=project,
+    )
+    assert without_reason.returncode == 2
+    assert "--reason" in without_reason.stderr
+
+    started = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        "--mode",
+        "full",
+        "--reason",
+        "复核规则时显式全量重算",
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    payload = json.loads(started.stdout)
+    assert payload["analysis_mode"] == "full_with_baseline"
+    workspace = Path(payload["workspace"])
+    prompt = (workspace / "prompt" / "rule-analysis.md").read_text(
+        encoding="utf-8"
+    )
+    assert "既有基线（强制对照）" in prompt
+    assert payload["baseline_sha256"]
+    manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["reanalyze_reason"] == "复核规则时显式全量重算"
+
+
+def test_full_with_baseline_preserves_existing_ids_and_writes_rule_diff(
+    tmp_path: Path,
+) -> None:
+    project, parent, context, document, requirements = (
+        _start_two_rule_baseline(tmp_path)
+    )
+    started = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        "--mode",
+        "full",
+        "--reason",
+        "原需求新增金额上限规则",
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = Path(json.loads(started.stdout)["workspace"])
+    section = next(
+        item
+        for item in document["sections"]
+        if item["text"].strip()
+    )
+    parent_draft = json.loads(
+        (parent / "rule-analysis.json").read_text(encoding="utf-8")
+    )
+    draft = {
+        "schema_version": 1,
+        "context_id": context["context_id"],
+        "summary": "补充金额上限并保留原金额下限。",
+        "rules": [
+            {
+                "text": "订单金额必须小于 100。",
+                "source": {
+                    "doc": document["doc"],
+                    "section": section["path"],
+                    "quote": "订单金额必须小于 100。",
+                    "kind": "explicit",
+                },
+                "change_reason": "本轮全量分析新增原文中的金额上限规则。",
+            },
+            {
+                "rule_id": "BR-01",
+                "text": "订单金额必须大于 10。",
+                "source": {
+                    "doc": document["doc"],
+                    "section": section["path"],
+                    "quote": "订单金额必须大于 10。",
+                    "kind": "explicit",
+                },
+            },
+        ],
+        "questions": parent_draft["questions"],
+        "gaps": [],
+        "conflicts": [],
+    }
+    draft_path = tmp_path / "full-with-baseline.json"
+    draft_path.write_text(
+        json.dumps(draft, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    submitted = run_cli(
+        "submit",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(draft_path),
+        cwd=project,
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    normalized = json.loads(
+        (workspace / "rule-analysis.json").read_text(encoding="utf-8")
+    )
+    assert [item["rule_id"] for item in normalized["rules"]] == [
+        "BR-02",
+        "BR-01",
+    ]
+
+    finish_consistency(CLI, workspace, tmp_path)
+    comparison = json.loads(
+        (workspace / "版本对比.json").read_text(encoding="utf-8")
+    )
+    assert comparison["schema_version"] == 2
+    assert comparison["rules"]["unchanged"] == ["BR-01"]
+    assert [item["rule_id"] for item in comparison["rules"]["added"]] == [
+        "BR-02"
+    ]
+
+
+def test_baseline_issue_diff_rejects_unexplained_new_issue() -> None:
+    module = load_cli_module()
+    rule = {"rule_id": "BR-01", "rule_fingerprint": "RF-01"}
+    baseline = {
+        "rules": [rule],
+        "issues": [
+            {
+                "id": "Q-01",
+                "fingerprint": "IQ-old",
+                "related_rule_ids": ["BR-01"],
+            }
+        ],
+    }
+    normalized = {"rules": [rule]}
+    unchanged = {
+        "id": "Q-01",
+        "fingerprint": "IQ-old",
+        "related_rule_ids": ["BR-01"],
+    }
+    unexplained = {
+        "id": "Q-02",
+        "fingerprint": "IQ-new",
+        "related_rule_ids": ["BR-01"],
+    }
+    errors = module._validate_baseline_issue_diff(
+        {"analysis_mode": "review"},
+        baseline,
+        normalized,
+        [unchanged, unexplained],
+    )
+    assert any("requires change_reason" in item for item in errors)
+
+    explained = {**unexplained, "change_reason": "补充原文证据后新增"}
+    assert (
+        module._validate_baseline_issue_diff(
+            {"analysis_mode": "review"},
+            baseline,
+            normalized,
+            [unchanged, explained],
+        )
+        == []
+    )
+
+
+def test_source_bundle_hash_changes_when_image_bytes_change(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    document = tmp_path / "requirements.md"
+    image = tmp_path / "flow.png"
+    document.write_text(
+        "# 需求\n\n![流程图](flow.png)\n",
+        encoding="utf-8",
+    )
+    image.write_bytes(b"image-v1")
+    first = module._source_bundle_hash(
+        document.read_text(encoding="utf-8"),
+        document.as_uri(),
+    )
+    image.write_bytes(b"image-v2")
+    second = module._source_bundle_hash(
+        document.read_text(encoding="utf-8"),
+        document.as_uri(),
+    )
+    assert first != second
+
+
+def test_committed_baseline_rejects_inplace_mutation_commands(
+    tmp_path: Path,
+) -> None:
+    project, workspace, _, _, requirements = (
+        _start_two_rule_baseline(tmp_path)
+    )
+    start_force = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        "--force",
+        cwd=project,
+    )
+    assert start_force.returncode == 2
+    assert "committed baseline" in start_force.stderr
+
+    collect_force = run_cli(
+        "collect",
+        "--workspace",
+        str(workspace),
+        "--force",
+        cwd=project,
+    )
+    assert collect_force.returncode == 2
+    assert "committed baseline" in collect_force.stderr
+
+    chunks = run_cli(
+        "plan-rule-chunks",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert chunks.returncode == 2
+    assert "committed baseline" in chunks.stderr
+
+    ingest = run_cli(
+        "ingest-rules",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(workspace / "rule-analysis.json"),
+        cwd=project,
+    )
+    assert ingest.returncode == 2
+    assert "committed baseline" in ingest.stderr
+
+
+def test_full_with_baseline_resolved_issues_require_known_fingerprint_and_reason(
+) -> None:
+    module = load_cli_module()
+    rule = {
+        "rule_id": "BR-01",
+        "rule_fingerprint": "RF-01",
+    }
+    baseline = {
+        "rules": [rule],
+        "issues": [
+            {
+                "id": "Q-01",
+                "fingerprint": "IQ-01",
+                "kind": "question",
+                "text": "金额口径",
+                "source": "rule_analysis",
+                "related_rule_ids": ["BR-01"],
+            }
+        ],
+    }
+    normalized = {"rules": [rule]}
+
+    missing_reason = module._validate_baseline_analysis(
+        {
+            "resolved_issues": [
+                {"fingerprint": "IQ-01", "change_reason": ""}
+            ]
+        },
+        normalized,
+        baseline,
+        check_issues=False,
+    )
+    assert any("change_reason is required" in item for item in missing_reason)
+
+    unknown = module._validate_baseline_analysis(
+        {
+            "resolved_issues": [
+                {
+                    "fingerprint": "IQ-unknown",
+                    "change_reason": "无效目标",
+                }
+            ]
+        },
+        normalized,
+        baseline,
+        check_issues=False,
+    )
+    assert any("unknown baseline issue" in item for item in unknown)
+
+    valid = module._validate_baseline_analysis(
+        {
+            "resolved_issues": [
+                {
+                    "fingerprint": "IQ-01",
+                    "change_reason": "复核后确认关闭",
+                }
+            ]
+        },
+        normalized,
+        baseline,
+        check_issues=False,
+    )
+    assert valid == []
+
+
+def test_removed_issue_requires_explicit_resolution_even_when_rule_changed() -> None:
+    module = load_cli_module()
+    baseline = {
+        "rules": [{"rule_id": "BR-01", "rule_fingerprint": "RF-old"}],
+        "issues": [
+            {
+                "id": "Q-01",
+                "fingerprint": "IQ-01",
+                "kind": "question",
+                "related_rule_ids": ["BR-01"],
+            }
+        ],
+    }
+    normalized = {
+        "rules": [{"rule_id": "BR-01", "rule_fingerprint": "RF-new"}]
+    }
+    errors = module._validate_baseline_issue_diff(
+        {"analysis_mode": "full_with_baseline"},
+        baseline,
+        normalized,
+        [],
+    )
+    assert any("requires explicit" in item for item in errors)
+
+    resolved = module._validate_baseline_issue_diff(
+        {
+            "analysis_mode": "full_with_baseline",
+            "resolved_issue_fingerprints": ["IQ-01"],
+        },
+        baseline,
+        normalized,
+        [],
+    )
+    assert resolved == []
+
+
+def test_new_version_inherits_monotonic_id_counters(tmp_path: Path) -> None:
+    project, parent, _, _, requirements = _start_two_rule_baseline(tmp_path)
+    manifest_path = parent / "manifest.json"
+    parent_manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8")
+    )
+    parent_manifest["next_rule_seq"] = 7
+    parent_manifest["next_issue_seq"] = 9
+    manifest_path.write_text(
+        json.dumps(parent_manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    started = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        "--mode",
+        "review",
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    workspace = Path(json.loads(started.stdout)["workspace"])
+    child_manifest = json.loads(
+        (workspace / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert child_manifest["next_rule_seq"] >= 7
+    assert child_manifest["next_issue_seq"] >= 9
+
+
+def test_unlisted_rule_id_is_reassigned_without_counter_jump() -> None:
+    module = load_cli_module()
+    context = {
+        "context_id": "context-01",
+        "documents": [
+            {
+                "doc": "doc.md",
+                "sections": [
+                    {
+                        "path": "规则",
+                        "number": None,
+                        "text": "金额必须大于 10。金额必须小于 100。",
+                    }
+                ],
+            }
+        ],
+    }
+
+    def rule(
+        rule_id: str | None,
+        text: str,
+        quote: str,
+    ) -> dict:
+        payload = {
+            "text": text,
+            "type": "business_constraint",
+            "source": {
+                "doc": "doc.md",
+                "section": "规则",
+                "quote": quote,
+                "kind": "explicit",
+            },
+        }
+        if rule_id:
+            payload["rule_id"] = rule_id
+        return payload
+
+    baseline_draft = {
+        "schema_version": 1,
+        "context_id": "context-01",
+        "rules": [rule("BR-01", "金额必须大于 10。", "金额必须大于 10。")],
+    }
+    baseline_normalized, _, errors, _ = module._normalize_rule_analysis(
+        baseline_draft,
+        context,
+    )
+    assert errors == []
+    baseline = {
+        "rules": baseline_normalized["rules"],
+        "issues": [],
+    }
+    state = {"next_rule_seq": 2}
+    normalized, _, errors, warnings = module._normalize_rule_analysis(
+        {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "rules": [
+                rule(
+                    "BR-999",
+                    "金额必须小于 100。",
+                    "金额必须小于 100。",
+                ),
+                rule(
+                    "BR-01",
+                    "金额必须大于 10。",
+                    "金额必须大于 10。",
+                ),
+            ],
+        },
+        context,
+        enforce_sequential_ids=False,
+        baseline=baseline,
+        id_state=state,
+        reassign_unlisted_rule_ids=True,
+    )
+    assert errors == []
+    assert [item["rule_id"] for item in normalized["rules"]] == [
+        "BR-02",
+        "BR-01",
+    ]
+    assert state["next_rule_seq"] == 3
+    assert any("reassigned" in item for item in warnings)
+
+
+def test_review_mode_enforces_submission_kind(tmp_path: Path) -> None:
+    project, parent, _, _, requirements = _start_two_rule_baseline(tmp_path)
+    started = run_cli(
+        "start",
+        "--input",
+        str(requirements),
+        "--mode",
+        "review",
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    review_workspace = Path(json.loads(started.stdout)["workspace"])
+    wrong_submission = run_cli(
+        "submit",
+        "--workspace",
+        str(review_workspace),
+        "--input",
+        str(parent / "rule-analysis.json"),
+        cwd=project,
+    )
+    assert wrong_submission.returncode == 2
+    assert "BaselineReviewPatch" in wrong_submission.stderr
+
+    wrong_validation = run_cli(
+        "validate",
+        "--workspace",
+        str(review_workspace),
+        "--input",
+        str(parent / "rule-analysis.json"),
+        cwd=project,
+    )
+    assert wrong_validation.returncode == 2
+    assert json.loads(wrong_validation.stdout)["valid"] is False
+
+    wrong_mode_patch = tmp_path / "wrong-mode-patch.json"
+    wrong_mode_patch.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "context_id": "ctx",
+                "baseline_sha256": "sha",
+                "summary": "",
+                "rule_changes": [],
+                "issue_changes": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    wrong_mode = run_cli(
+        "submit",
+        "--workspace",
+        str(parent),
+        "--input",
+        str(wrong_mode_patch),
+        cwd=project,
+    )
+    assert wrong_mode.returncode == 2
+    assert "requires `start --mode review`" in wrong_mode.stderr
+
+
+def test_changed_image_hash_prevents_parent_review_copy(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    parent = tmp_path / "parent"
+    current = tmp_path / "current"
+    parent.mkdir()
+    current.mkdir()
+    for root, sha in ((parent, "image-old"), (current, "image-new")):
+        (root / "context.json").write_text(
+            json.dumps(
+                {"context_id": "context-01"},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (root / "images.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "context_id": "context-01",
+                    "images": [
+                        {
+                            "image_id": "IMG-001",
+                            "source_url": "https://example.test/flow.png",
+                            "alt_text": "流程图",
+                            "status": "fetched",
+                            "sha256": sha,
+                            "error": "",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    (parent / "image-review.json").write_text(
+        json.dumps(
+            {"schema_version": 1, "images": []},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    reused = module._reuse_parent_image_results(
+        current,
+        parent,
+        {},
+        {},
+    )
+    assert reused is False
+    assert not (current / "image-review.json").exists()
+
+
+def test_new_image_issue_gets_baseline_change_reason(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "rule-analysis.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "context_id": "context-01",
+                "summary": "",
+                "rules": [],
+                "questions": [],
+                "gaps": [],
+                "conflicts": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (workspace / "images.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "context_id": "context-01",
+                "images": [
+                    {
+                        "image_id": "IMG-001",
+                        "source_url": "https://example.test/flow.png",
+                        "alt_text": "流程图",
+                        "status": "fetched",
+                        "sha256": "image-new",
+                        "error": "",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (workspace / "image-observations.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "context_id": "context-01",
+                "images": [
+                    {
+                        "image_id": "IMG-001",
+                        "complete": False,
+                        "uncertainty": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (workspace / "image-review.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "context_id": "context-01",
+                "images": [
+                    {
+                        "image_id": "IMG-001",
+                        "decision": "defer",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    baseline_body = {
+        "schema_version": 1,
+        "analysis_id": "v001",
+        "requirement_id": "requirement",
+        "version_label": "v001",
+        "source_bundle_sha256": "bundle-old",
+        "content_sha256": "content",
+        "contract_sha256": "contract",
+        "rules": [],
+        "issues": [],
+        "draft": {
+            "schema_version": 1,
+            "context_id": "context-01",
+            "summary": "",
+            "questions": [],
+            "gaps": [],
+            "conflicts": [],
+        },
+        "consistency": {},
+        "image_hashes": [
+            {
+                "image_id": "IMG-001",
+                "source_url": "https://example.test/flow.png",
+                "alt_text": "流程图",
+                "status": "fetched",
+                "sha256": "image-old",
+                "error": "",
+            }
+        ],
+        "next_rule_seq": 1,
+        "next_issue_seq": 1,
+    }
+    baseline_sha = module._baseline_body_hash(baseline_body)
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(
+        json.dumps(
+            {
+                **baseline_body,
+                "baseline_sha256": baseline_sha,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    manifest = {
+        "analysis_id": "v002",
+        "requirement_id": "requirement",
+        "version_label": "v002",
+        "analysis_mode": "full_with_baseline",
+        "context_id": "context-01",
+        "baseline_snapshot": str(baseline_path),
+        "baseline_sha256": baseline_sha,
+        "next_issue_seq": 1,
+    }
+    bundle = module._write_question_bundle(workspace, manifest, {})
+    image_issues = [
+        item
+        for item in bundle.get("issues") or []
+        if item.get("kind") == "image"
+    ]
+    assert len(image_issues) == 1
+    assert image_issues[0]["change_reason"]
+
+
+def test_baseline_prompt_rule_strips_internal_fields() -> None:
+    module = load_cli_module()
+    rule = {
+        "rule_id": "BR-01",
+        "rule_fingerprint": "RF-internal",
+        "text": "金额必须大于 10。",
+        "type": "business_constraint",
+        "entities": ["金额"],
+        "fields": ["amount"],
+        "constraints": [
+            {
+                "field": "amount",
+                "operator": "min",
+                "values": ["10"],
+            }
+        ],
+        "relations": [
+            {
+                "relation_key": "RR-internal",
+                "target": "amount",
+                "op": "gte",
+                "description": "关系",
+                "evidence": "金额必须大于 10。",
+            }
+        ],
+        "source": {
+            "doc": "doc.md",
+            "section": "规则",
+            "quote": "金额必须大于 10。",
+            "kind": "explicit",
+        },
+        "authority": "A",
+        "impact": "P1-功能",
+        "priority": "P1",
+        "reasoning": "",
+    }
+    prompt_rule = module._baseline_prompt_rule(rule)
+    schema = module._rule_analysis_schema()
+    allowed_rule_keys = set(
+        schema["properties"]["rules"]["items"]["properties"]
+    )
+    allowed_relation_keys = set(
+        schema["properties"]["rules"]["items"]["properties"]["relations"][
+            "items"
+        ]["properties"]
+    )
+    assert "rule_fingerprint" not in prompt_rule
+    assert set(prompt_rule) <= allowed_rule_keys
+    assert set(prompt_rule["relations"][0]) <= allowed_relation_keys
+
+
+def test_collect_uses_preflight_image_payload_without_second_fetch(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    project = tmp_path / "project"
+    project.mkdir()
+    document = project / "requirements.md"
+    image = project / "flow.png"
+    document.write_text(
+        "# 需求\n\n![流程图](flow.png)\n",
+        encoding="utf-8",
+    )
+    image.write_bytes(b"image-v1")
+    initialized = run_cli(
+        "init",
+        "--project",
+        str(project),
+        "--input",
+        str(document),
+        "--analysis-id",
+        "preflight-cache-01",
+        cwd=project,
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    workspace = (
+        project
+        / ".requirement-rules"
+        / "runs"
+        / "preflight-cache-01"
+    )
+    raw_text, normalized_text, final_url, content_type = (
+        module._read_normalized_source(str(document))
+    )
+    image_entries = module._image_hash_entries_for_text(
+        normalized_text,
+        final_url,
+    )
+    assert image_entries[0]["status"] == "fetched"
+    assert image_entries[0]["_payload"] == b"image-v1"
+
+    image.write_bytes(b"image-v2")
+
+    collect_args = type(
+        "CollectArgs",
+        (),
+        {
+            "workspace": str(workspace),
+            "force": False,
+            "preflight": {
+                "text": raw_text,
+                "normalized_text": normalized_text,
+                "final_url": final_url,
+                "content_type": content_type,
+                "images": image_entries,
+            },
+        },
+    )()
+
+    assert module.cmd_collect(collect_args) == 0
+    collected = json.loads(
+        (workspace / "images.json").read_text(encoding="utf-8")
+    )["images"][0]
+    assert collected["sha256"] == image_entries[0]["sha256"]
+    assert (
+        workspace / collected["local_path"]
+    ).read_bytes() == b"image-v1"
+
+

@@ -39,6 +39,8 @@ STAGES = (
     "validate",
     "finalize",
 )
+START_MODES = {"auto", "review", "full"}
+BASELINE_ANALYSIS_MODES = {"review", "full_with_baseline"}
 ANALYSIS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 MAX_RULE_ANALYSIS_BYTES = 5 * 1024 * 1024
@@ -645,6 +647,179 @@ def _canonical_content_hash(text: str) -> str:
     return hashlib.sha256((normalized + "\n").encode("utf-8")).hexdigest()
 
 
+def _skill_contract_hash() -> str:
+    relative_paths = (
+        "SKILL.md",
+        "references/rule-analysis-core.md",
+        "references/consistency-scan-core.md",
+        "references/skill-rule-analysis-adapter.md",
+        "references/skill-consistency-adapter.md",
+    )
+    parts = []
+    for relative in relative_paths:
+        path = SKILL_ROOT / relative
+        if path.is_file():
+            parts.append(
+                {
+                    "path": relative,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+            )
+    return _sha_json(parts)
+
+
+def _image_entries_bundle_hash(
+    content_sha256: str,
+    contract_sha256: str,
+    images: list[dict[str, Any]],
+) -> str:
+    normalized_images = [
+        {
+            "index": index,
+            "source_url": str(item.get("source_url") or ""),
+            "alt_text": str(item.get("alt_text") or ""),
+            "status": str(item.get("status") or ""),
+            "sha256": str(item.get("sha256") or ""),
+            "error": str(item.get("error") or ""),
+        }
+        for index, item in enumerate(images, start=1)
+        if isinstance(item, dict)
+    ]
+    return _sha_json(
+        {
+            "content_sha256": content_sha256,
+            "contract_sha256": contract_sha256,
+            "images": normalized_images,
+        }
+    )
+
+
+def _image_hash_entries_for_text(
+    normalized_text: str,
+    final_url: str,
+) -> list[dict[str, Any]]:
+    refs = [
+        {"src": src, "alt": alt}
+        for alt, src in MARKDOWN_IMAGE_RE.findall(normalized_text)
+    ]
+    allow_file_images = urllib.parse.urlparse(final_url).scheme == "file"
+    entries: list[dict[str, Any]] = []
+    for item in refs:
+        source_url = urllib.parse.urljoin(final_url, item["src"])
+        entry = {
+            "source_url": source_url,
+            "alt_text": item.get("alt") or "",
+            "status": "failed",
+            "sha256": "",
+            "error": "",
+        }
+        try:
+            image_bytes, image_mime = _download_image(
+                source_url,
+                allow_file=allow_file_images,
+            )
+            entry.update(
+                {
+                    "status": "fetched",
+                    "sha256": hashlib.sha256(image_bytes).hexdigest(),
+                    "_payload": image_bytes,
+                    "_mime": image_mime,
+                }
+            )
+        except (OSError, ValueError) as exc:
+            entry["error"] = str(exc)
+        entries.append(entry)
+    return entries
+
+
+def _source_bundle_hash(
+    normalized_text: str,
+    final_url: str,
+    *,
+    image_entries: list[dict[str, Any]] | None = None,
+) -> str:
+    content_hash = _canonical_content_hash(normalized_text)
+    entries = (
+        image_entries
+        if image_entries is not None
+        else _image_hash_entries_for_text(normalized_text, final_url)
+    )
+    return _image_entries_bundle_hash(
+        content_hash,
+        _skill_contract_hash(),
+        entries,
+    )
+
+
+def _rule_content_fingerprint(rule: dict[str, Any]) -> str:
+    payload = {
+        "text": _normalize_text(rule.get("text")),
+        "type": str(rule.get("type") or ""),
+        "entities": sorted(
+            str(item) for item in rule.get("entities") or []
+        ),
+        "fields": sorted(str(item) for item in rule.get("fields") or []),
+        "constraints": rule.get("constraints") or [],
+        "relations": [
+            {
+                key: value
+                for key, value in relation.items()
+                if key not in {"relation_id", "relation_key"}
+            }
+            for relation in rule.get("relations") or []
+            if isinstance(relation, dict)
+        ],
+        "source": rule.get("source") or {},
+        "authority": str(rule.get("authority") or ""),
+        "image_id": str(rule.get("image_id") or ""),
+    }
+    return "RF-" + _sha_json(payload)[:12]
+
+
+def _baseline_prompt_rule(rule: dict[str, Any]) -> dict[str, Any]:
+    allowed_keys = (
+        "rule_id",
+        "text",
+        "type",
+        "entities",
+        "fields",
+        "constraints",
+        "relations",
+        "source",
+        "authority",
+        "impact",
+        "priority",
+        "reasoning",
+    )
+    result = {
+        key: rule[key]
+        for key in allowed_keys
+        if key in rule
+    }
+    if "relations" in result:
+        result["relations"] = [
+            {
+                key: value
+                for key, value in relation.items()
+                if key != "relation_key"
+            }
+            for relation in result["relations"]
+            if isinstance(relation, dict)
+        ]
+    return json.loads(json.dumps(result, ensure_ascii=False))
+
+
+def _next_numeric_id(items: list[dict[str, Any]], prefix: str) -> int:
+    highest = 0
+    pattern = re.compile(rf"^{re.escape(prefix)}-(\d+)$")
+    for item in items:
+        for key in ("rule_id", "id", "issue_id"):
+            match = pattern.match(str(item.get(key) or ""))
+            if match:
+                highest = max(highest, int(match.group(1)))
+    return highest + 1
+
+
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -791,6 +966,15 @@ def _sync_requirement_records(
         "version": int(manifest.get("version_number") or 0),
         "version_label": str(manifest.get("version_label") or analysis_id),
         "content_sha256": str(manifest.get("content_sha256") or ""),
+        "source_bundle_sha256": str(
+            manifest.get("source_bundle_sha256") or ""
+        ),
+        "baseline_sha256": str(
+            manifest.get("current_baseline_sha256")
+            or manifest.get("baseline_sha256")
+            or ""
+        ),
+        "analysis_mode": str(manifest.get("analysis_mode") or "initial"),
         "workspace": workspace.relative_to(project).as_posix(),
         "package_status": str(manifest.get("package_status") or "incomplete"),
         "created_at": str(manifest.get("created_at") or now),
@@ -817,6 +1001,222 @@ def _sync_requirement_records(
         )
     _save_requirement_metadata(requirement_dir, metadata)
     _rebuild_project_index(project)
+
+
+def _baseline_storage_dir(workspace: Path, manifest: dict[str, Any]) -> Path:
+    project_value = str(manifest.get("project") or "")
+    requirement_id = str(manifest.get("requirement_id") or "")
+    if project_value and requirement_id:
+        return (
+            _requirement_dir(
+                Path(project_value).expanduser().resolve(),
+                requirement_id,
+            )
+            / "baselines"
+        )
+    return workspace / "baselines"
+
+
+def _baseline_body_hash(payload: dict[str, Any]) -> str:
+    return _sha_json(
+        {
+            key: value
+            for key, value in payload.items()
+            if key != "baseline_sha256"
+        }
+    )
+
+
+def _load_baseline_snapshot(manifest: dict[str, Any]) -> dict[str, Any]:
+    path_value = str(manifest.get("baseline_snapshot") or "").strip()
+    if not path_value:
+        return {}
+    path = Path(path_value).expanduser()
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("baseline snapshot must be a JSON object")
+    expected = str(manifest.get("baseline_sha256") or "")
+    actual = _baseline_body_hash(payload)
+    if str(payload.get("baseline_sha256") or "") != actual:
+        raise ValueError("baseline snapshot hash does not match its content")
+    if expected and expected != actual:
+        raise ValueError("baseline snapshot is stale for manifest")
+    return payload
+
+
+def _load_current_baseline_snapshot(
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    candidates = (
+        (
+            str(
+                manifest.get("current_baseline_snapshot")
+                or manifest.get("baseline_snapshot")
+                or ""
+            ),
+            str(
+                manifest.get("current_baseline_sha256")
+                or manifest.get("baseline_sha256")
+                or ""
+            ),
+        ),
+    )
+    for path_value, expected in candidates:
+        if not path_value:
+            continue
+        path = Path(path_value).expanduser()
+        if not path.is_file():
+            continue
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("current baseline snapshot must be a JSON object")
+        actual = _baseline_body_hash(payload)
+        if str(payload.get("baseline_sha256") or "") != actual:
+            raise ValueError("current baseline snapshot hash is invalid")
+        if expected and expected != actual:
+            raise ValueError("current baseline snapshot is stale")
+        return payload
+    return {}
+
+
+def _build_baseline_snapshot(
+    workspace: Path,
+    manifest: dict[str, Any],
+    question_bundle: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    draft_path = workspace / "rule-analysis.json"
+    if not draft_path.is_file():
+        return {}
+    draft = _load_json(draft_path)
+    if question_bundle is None:
+        issues_path = workspace / "待确认问题清单.json"
+        if issues_path.is_file():
+            question_bundle = _load_json(issues_path)
+        else:
+            question_bundle = {
+                "issues": _collect_question_issues(workspace, {})
+            }
+    try:
+        consistency = _load_json(workspace / "consistency.scan.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        consistency = {}
+    try:
+        images = _load_json(workspace / "images.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        images = {}
+
+    rules: list[dict[str, Any]] = []
+    for raw_rule in draft.get("rules") or []:
+        if not isinstance(raw_rule, dict):
+            continue
+        rule = json.loads(json.dumps(raw_rule, ensure_ascii=False))
+        rule.setdefault("rule_fingerprint", _rule_content_fingerprint(rule))
+        rules.append(rule)
+
+    issues = [
+        json.loads(json.dumps(item, ensure_ascii=False))
+        for item in question_bundle.get("issues") or []
+        if isinstance(item, dict)
+    ]
+    image_hashes = [
+        {
+            "image_id": str(item.get("image_id") or ""),
+            "source_url": str(item.get("source_url") or ""),
+            "alt_text": str(item.get("alt_text") or ""),
+            "status": str(item.get("status") or ""),
+            "sha256": str(item.get("sha256") or ""),
+            "error": str(item.get("error") or ""),
+        }
+        for item in images.get("images") or []
+        if isinstance(item, dict)
+    ]
+    body = {
+        "schema_version": 1,
+        "analysis_id": str(manifest.get("analysis_id") or ""),
+        "requirement_id": str(manifest.get("requirement_id") or ""),
+        "version_label": str(
+            manifest.get("version_label")
+            or manifest.get("analysis_id")
+            or ""
+        ),
+        "source_bundle_sha256": str(
+            manifest.get("source_bundle_sha256") or ""
+        ),
+        "content_sha256": str(manifest.get("content_sha256") or ""),
+        "contract_sha256": str(
+            manifest.get("contract_sha256") or _skill_contract_hash()
+        ),
+        "rules": rules,
+        "issues": issues,
+        "draft": {
+            "schema_version": 1,
+            "context_id": str(draft.get("context_id") or ""),
+            "summary": str(draft.get("summary") or ""),
+            "questions": draft.get("questions") or [],
+            "gaps": draft.get("gaps") or [],
+            "conflicts": draft.get("conflicts") or [],
+        },
+        "consistency": consistency,
+        "image_hashes": image_hashes,
+        "next_rule_seq": max(
+            int(manifest.get("next_rule_seq") or 1),
+            _next_numeric_id(rules, "BR"),
+        ),
+        "next_issue_seq": max(
+            int(manifest.get("next_issue_seq") or 1),
+            _next_numeric_id(issues, "Q"),
+        ),
+    }
+    return {
+        **body,
+        "baseline_sha256": _baseline_body_hash(body),
+    }
+
+
+def _write_baseline_snapshot(
+    workspace: Path,
+    manifest: dict[str, Any],
+    question_bundle: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    snapshot = _build_baseline_snapshot(workspace, manifest, question_bundle)
+    if not snapshot:
+        return {}
+    baseline_sha256 = str(snapshot["baseline_sha256"])
+    storage_dir = _baseline_storage_dir(workspace, manifest)
+    snapshot_path = storage_dir / f"{baseline_sha256[:16]}.json"
+    if snapshot_path.is_file():
+        existing = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict) or _baseline_body_hash(existing) != baseline_sha256:
+            raise ValueError("existing baseline snapshot is corrupt")
+    else:
+        _write_json(snapshot_path, snapshot)
+    manifest.setdefault(
+        "baseline_snapshot",
+        str(snapshot_path.resolve()),
+    )
+    manifest.setdefault("baseline_sha256", baseline_sha256)
+    manifest.setdefault(
+        "baseline_analysis_id",
+        str(manifest.get("analysis_id") or ""),
+    )
+    manifest["current_baseline_snapshot"] = str(snapshot_path.resolve())
+    manifest["current_baseline_sha256"] = baseline_sha256
+    manifest["current_baseline_analysis_id"] = str(
+        manifest.get("analysis_id") or ""
+    )
+    manifest["next_rule_seq"] = max(
+        int(manifest.get("next_rule_seq") or 1),
+        int(snapshot.get("next_rule_seq") or 1),
+        _next_numeric_id(snapshot.get("rules") or [], "BR"),
+    )
+    manifest["next_issue_seq"] = max(
+        int(manifest.get("next_issue_seq") or 1),
+        int(snapshot.get("next_issue_seq") or 1),
+        _next_numeric_id(snapshot.get("issues") or [], "Q"),
+    )
+    return snapshot
 
 
 def _remove_files(root: Path, names: tuple[str, ...]) -> None:
@@ -1144,6 +1544,8 @@ def _invalidate_rule_results(
         "rules.final.json",
         "rules.final.md",
         "review-recommendation.json",
+        "版本对比.json",
+        "baseline-review.patch.json",
     ]
     if remove_rule_analysis_evidence:
         names.extend(("rule-analysis.json", "evidence.json"))
@@ -1151,6 +1553,26 @@ def _invalidate_rule_results(
     manifest["package_status"] = "incomplete"
     for stage in stages:
         _set_stage(manifest, stage, "pending")
+
+
+def _has_committed_baseline(manifest: dict[str, Any]) -> bool:
+    return bool(
+        manifest.get("current_baseline_sha256")
+        or manifest.get("current_baseline_snapshot")
+    )
+
+
+def _committed_baseline_write_error(
+    manifest: dict[str, Any],
+    operation: str,
+) -> str:
+    if not _has_committed_baseline(manifest):
+        return ""
+    return (
+        f"{operation} cannot overwrite a committed baseline in place; "
+        "use `start --mode review` for patch-only review or "
+        '`start --mode full --reason "..."` for recalculation'
+    )
 
 
 def _status_payload(
@@ -1237,9 +1659,23 @@ def _status_payload(
                     "Read the confirmation patch prompt and submit a "
                     "RuleAnalysisPatch."
                 )
+            elif (
+                next_stage == "rule_analysis"
+                and str(manifest.get("analysis_mode") or "") == "review"
+            ):
+                action["kind"] = "baseline_review"
+                action["description"] = (
+                    "Read the baseline review prompt and submit a "
+                    "BaselineReviewPatch."
+                )
     return {
         "analysis_id": manifest.get("analysis_id"),
         "input": manifest.get("input"),
+        "analysis_mode": str(manifest.get("analysis_mode") or "initial"),
+        "baseline_sha256": str(manifest.get("baseline_sha256") or ""),
+        "source_bundle_sha256": str(
+            manifest.get("source_bundle_sha256") or ""
+        ),
         "package_status": manifest.get("package_status"),
         "next_stage": next_stage,
         "next_action": action,
@@ -1418,6 +1854,99 @@ def _latest_version(metadata: dict[str, Any]) -> dict[str, Any]:
     return versions[-1] if versions else {}
 
 
+def _load_version_baseline(
+    project: Path,
+    latest: dict[str, Any],
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    if not latest:
+        return Path(), {}, {}
+    workspace = (project / str(latest.get("workspace") or "")).resolve()
+    if not (workspace / "manifest.json").is_file():
+        raise FileNotFoundError(
+            f"indexed requirement version workspace is missing: {workspace}"
+        )
+    _, manifest = _load_manifest(str(workspace))
+    snapshot = _load_current_baseline_snapshot(manifest)
+    if not snapshot and (workspace / "rule-analysis.json").is_file():
+        snapshot = _write_baseline_snapshot(workspace, manifest)
+        _save_manifest(workspace / "manifest.json", manifest)
+    return workspace, manifest, snapshot
+
+
+def _reuse_parent_image_results(
+    workspace: Path,
+    parent_workspace: Path,
+    manifest: dict[str, Any],
+    parent_manifest: dict[str, Any],
+) -> bool:
+    if not parent_workspace.is_dir():
+        return False
+    try:
+        current_context = _load_json(workspace / "context.json")
+        parent_context = _load_json(parent_workspace / "context.json")
+        current_images = _load_json(workspace / "images.json").get(
+            "images"
+        ) or []
+        parent_images = _load_json(parent_workspace / "images.json").get(
+            "images"
+        ) or []
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if (
+        str(current_context.get("context_id") or "")
+        != str(parent_context.get("context_id") or "")
+    ):
+        return False
+
+    def _image_signature(items: list[Any]) -> list[tuple[str, ...]]:
+        return [
+            (
+                str(item.get("source_url") or ""),
+                str(item.get("alt_text") or ""),
+                str(item.get("status") or ""),
+                str(item.get("sha256") or ""),
+                str(item.get("error") or ""),
+            )
+            for item in items
+            if isinstance(item, dict)
+        ]
+
+    if _image_signature(current_images) != _image_signature(parent_images):
+        return False
+    reused = False
+    for name in (
+        "image-observations.json",
+        "image-review.json",
+        "image-review.template.json",
+    ):
+        source = parent_workspace / name
+        if source.is_file():
+            shutil.copy2(source, workspace / name)
+            reused = True
+    if not reused:
+        return False
+    if (workspace / "image-review.json").is_file():
+        _record_stage_artifacts(
+            manifest,
+            "images",
+            workspace,
+            (
+                "images.json",
+                "image-observations.json",
+                "image-review.template.json",
+            ),
+        )
+        _record_stage_artifacts(
+            manifest,
+            "image_review",
+            workspace,
+            ("image-review.json",),
+        )
+        _set_stage(manifest, "images", "complete")
+        _set_stage(manifest, "image_review", "complete")
+    return True
+
+
 def _start_versioned_requirement(args: argparse.Namespace) -> int:
     source = str(args.input).strip()
     if not source:
@@ -1425,11 +1954,27 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
         return 2
     project = Path(args.project or ".").expanduser().resolve()
     try:
-        _, normalized_text, final_url, _ = _read_normalized_source(source)
+        raw_text, normalized_text, final_url, content_type = (
+            _read_normalized_source(source)
+        )
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     content_hash = _canonical_content_hash(normalized_text)
+    contract_sha256 = _skill_contract_hash()
+    image_entries = _image_hash_entries_for_text(normalized_text, final_url)
+    source_bundle_sha256 = _image_entries_bundle_hash(
+        content_hash,
+        contract_sha256,
+        image_entries,
+    )
+    preflight = {
+        "text": raw_text,
+        "normalized_text": normalized_text,
+        "final_url": final_url,
+        "content_type": content_type,
+        "images": image_entries,
+    }
     source_key = _canonical_source_key(final_url)
     derived_name = _requirement_name_from_source(
         normalized_text,
@@ -1451,14 +1996,58 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
         or derived_name
     ).strip()
     latest = _latest_version(metadata)
-    if latest and latest.get("content_sha256") == content_hash:
+    requested_mode = str(getattr(args, "mode", "auto") or "auto")
+    reason = str(getattr(args, "reason", "") or "").strip()
+    latest_bundle = str(latest.get("source_bundle_sha256") or "")
+    if not latest_bundle and latest:
+        try:
+            latest_workspace = (
+                project / str(latest.get("workspace") or "")
+            ).resolve()
+            _, latest_manifest = _load_manifest(str(latest_workspace))
+            latest_bundle = str(
+                latest_manifest.get("source_bundle_sha256") or ""
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            latest_bundle = ""
+    same_bundle = bool(
+        latest
+        and latest.get("content_sha256") == content_hash
+        and (not latest_bundle or latest_bundle == source_bundle_sha256)
+    )
+    if requested_mode not in START_MODES:
+        print(f"unsupported analysis mode: {requested_mode}", file=sys.stderr)
+        return 2
+    if requested_mode == "review" and not same_bundle:
+        print(
+            "--mode review requires an existing version with the same "
+            "source bundle hash",
+            file=sys.stderr,
+        )
+        return 2
+    if requested_mode == "full" and same_bundle and not reason:
+        print(
+            "--mode full on an existing baseline requires --reason",
+            file=sys.stderr,
+        )
+        return 2
+
+    if same_bundle and requested_mode == "auto":
         workspace = (project / str(latest.get("workspace") or "")).resolve()
         if not (workspace / "manifest.json").is_file():
             print("indexed requirement version workspace is missing", file=sys.stderr)
             return 2
+        manifest_path, existing_manifest = _load_manifest(str(workspace))
+        existing_manifest["contract_sha256"] = contract_sha256
+        existing_manifest["source_bundle_sha256"] = source_bundle_sha256
+        _save_manifest(manifest_path, existing_manifest)
         collect_code, collect_payload = _capture_handler(
             cmd_collect,
-            argparse.Namespace(workspace=str(workspace), force=bool(args.force)),
+            argparse.Namespace(
+                workspace=str(workspace),
+                force=bool(args.force),
+                preflight=preflight,
+            ),
         )
         _, manifest = _load_manifest(str(workspace))
         status = _status_payload(str(workspace), manifest)
@@ -1467,11 +2056,15 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
                 "created": False,
                 "reused": True,
                 "requirements_versioned": True,
+                "analysis_mode": str(
+                    manifest.get("analysis_mode") or "initial"
+                ),
                 "requirement_id": requirement_id,
                 "requirement_name": title,
                 "analysis_id": manifest.get("analysis_id"),
                 "version": manifest.get("version_number"),
                 "version_label": manifest.get("version_label"),
+                "source_bundle_sha256": source_bundle_sha256,
                 "workspace": str(workspace),
                 "collect": collect_payload,
                 "package_status": status["package_status"],
@@ -1496,9 +2089,43 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
     now = _now()
     parent_workspace = ""
     parent_analysis_id = ""
+    parent_manifest: dict[str, Any] = {}
+    baseline: dict[str, Any] = {}
     if latest:
-        parent_workspace = str((project / str(latest["workspace"])).resolve())
+        try:
+            latest_workspace, parent_manifest, baseline = (
+                _load_version_baseline(project, latest)
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        parent_workspace = str(latest_workspace)
         parent_analysis_id = str(latest.get("analysis_id") or "")
+    if requested_mode == "review" and not baseline:
+        print(
+            "--mode review requires an existing baseline snapshot",
+            file=sys.stderr,
+        )
+        return 2
+    if latest and baseline:
+        analysis_mode = (
+            "review"
+            if same_bundle and requested_mode == "review"
+            else "full_with_baseline"
+        )
+    else:
+        if requested_mode == "review":
+            print(
+                "--mode review requires an existing baseline snapshot",
+                file=sys.stderr,
+            )
+            return 2
+        analysis_mode = "initial"
+    baseline_parent_workspace = (
+        (project / str(latest.get("workspace") or "")).resolve()
+        if latest
+        else Path()
+    )
     manifest_path = workspace / "manifest.json"
     manifest: dict[str, Any] = {
         "schema_version": 1,
@@ -1509,10 +2136,46 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
         "input": source,
         "source_key": source_key,
         "content_sha256": content_hash,
+        "source_bundle_sha256": source_bundle_sha256,
+        "contract_sha256": contract_sha256,
+        "analysis_mode": analysis_mode,
+        "reanalyze_reason": reason,
         "version_number": version_number,
         "version_label": version_label,
         "parent_analysis_id": parent_analysis_id,
         "parent_workspace": parent_workspace,
+        "baseline_analysis_id": str(
+            parent_manifest.get("analysis_id") or ""
+        ),
+        "baseline_snapshot": str(
+            Path(
+                str(
+                    parent_manifest.get("current_baseline_snapshot")
+                    or parent_manifest.get("baseline_snapshot")
+                    or ""
+                )
+            )
+            if (
+                parent_manifest.get("current_baseline_snapshot")
+                or parent_manifest.get("baseline_snapshot")
+            )
+            else ""
+        ),
+        "baseline_sha256": str(
+            parent_manifest.get("current_baseline_sha256")
+            or baseline.get("baseline_sha256")
+            or ""
+        ),
+        "next_rule_seq": max(
+            int(parent_manifest.get("next_rule_seq") or 1),
+            int(baseline.get("next_rule_seq") or 1),
+            _next_numeric_id(baseline.get("rules") or [], "BR"),
+        ),
+        "next_issue_seq": max(
+            int(parent_manifest.get("next_issue_seq") or 1),
+            int(baseline.get("next_issue_seq") or 1),
+            _next_numeric_id(baseline.get("issues") or [], "Q"),
+        ),
         "created_at": now,
         "updated_at": now,
         "package_status": "incomplete",
@@ -1525,21 +2188,67 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
     _sync_requirement_records(workspace, manifest)
     collect_code, collect_payload = _capture_handler(
         cmd_collect,
-        argparse.Namespace(workspace=str(workspace), force=False),
+        argparse.Namespace(
+            workspace=str(workspace),
+            force=False,
+            preflight=preflight,
+        ),
     )
     _, manifest = _load_manifest(str(workspace))
+    if (
+        collect_code == 0
+        and str(manifest.get("source_bundle_sha256") or "")
+        != source_bundle_sha256
+    ):
+        print(
+            "source bundle changed during collection; refusing to reuse "
+            "the selected analysis mode",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        collect_code == 0
+        and analysis_mode == "review"
+        and baseline_parent_workspace.is_dir()
+    ):
+        reused_images = _reuse_parent_image_results(
+            workspace,
+            baseline_parent_workspace,
+            manifest,
+            parent_manifest,
+        )
+        try:
+            current_images = _load_json(workspace / "images.json").get(
+                "images"
+            ) or []
+        except (OSError, ValueError, json.JSONDecodeError):
+            current_images = []
+        if current_images and not reused_images:
+            print(
+                "image bundle changed during review preparation; "
+                "refusing to reuse parent image review",
+                file=sys.stderr,
+            )
+            return 2
+        if reused_images:
+            _save_manifest(manifest_path, manifest)
     status = _status_payload(str(workspace), manifest)
     _print(
         {
             "created": True,
             "reused": False,
             "requirements_versioned": True,
+            "analysis_mode": analysis_mode,
             "requirement_id": requirement_id,
             "requirement_name": title,
             "analysis_id": analysis_id,
             "version": version_number,
             "version_label": version_label,
             "parent_analysis_id": parent_analysis_id,
+            "baseline_sha256": str(
+                manifest.get("baseline_sha256") or ""
+            ),
+            "source_bundle_sha256": source_bundle_sha256,
             "workspace": str(workspace),
             "collect": collect_payload,
             "package_status": status["package_status"],
@@ -1554,6 +2263,12 @@ def cmd_start(args: argparse.Namespace) -> int:
     args.project = str(args.project or ".")
     if not args.analysis_id:
         return _start_versioned_requirement(args)
+    if str(getattr(args, "mode", "auto") or "auto") == "review":
+        print(
+            "baseline review requires versioned analysis; remove --analysis-id",
+            file=sys.stderr,
+        )
+        return 2
     init_code, init_payload = _capture_handler(
         cmd_init,
         argparse.Namespace(
@@ -1585,6 +2300,11 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def _detect_submission_kind(payload: dict[str, Any]) -> str:
+    if isinstance(payload.get("rule_changes"), list) and isinstance(
+        payload.get("issue_changes"),
+        list,
+    ):
+        return "baseline_review"
     if isinstance(payload.get("rule_analysis"), dict) and isinstance(
         payload.get("image_observations"),
         dict,
@@ -1623,6 +2343,38 @@ def cmd_submit(args: argparse.Namespace) -> int:
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
+        return 2
+    try:
+        _, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    analysis_mode = str(manifest.get("analysis_mode") or "initial")
+    if analysis_mode == "review" and kind in {
+        "combined",
+        "rule_analysis",
+        "chunks",
+    }:
+        print(
+            "review mode accepts BaselineReviewPatch only; "
+            "use `submit --kind baseline_review`",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        analysis_mode in BASELINE_ANALYSIS_MODES
+        and kind == "chunks"
+    ):
+        print(
+            "baseline-aware analyses do not accept chunked submissions",
+            file=sys.stderr,
+        )
+        return 2
+    if kind == "baseline_review" and analysis_mode != "review":
+        print(
+            "BaselineReviewPatch requires `start --mode review`",
+            file=sys.stderr,
+        )
         return 2
     if kind == "combined":
         if len(paths) != 1:
@@ -1744,6 +2496,12 @@ def cmd_submit(args: argparse.Namespace) -> int:
             )
         elif kind == "rule_patch":
             handler = cmd_ingest_rule_patch
+            handler_args = argparse.Namespace(
+                workspace=args.workspace,
+                input=input_path,
+            )
+        elif kind == "baseline_review":
+            handler = cmd_ingest_baseline_review
             handler_args = argparse.Namespace(
                 workspace=args.workspace,
                 input=input_path,
@@ -2249,6 +3007,36 @@ def _rule_analysis_schema() -> dict[str, Any]:
             "schema_version": {"type": "integer", "const": 1},
             "context_id": {"type": "string"},
             "summary": {"type": "string"},
+            "removed_rules": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["rule_id", "change_reason"],
+                    "properties": {
+                        "rule_id": {"type": "string"},
+                        "change_reason": {
+                            "type": "string",
+                            "minLength": 1,
+                        },
+                    },
+                },
+            },
+            "resolved_issues": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["fingerprint", "change_reason"],
+                    "properties": {
+                        "fingerprint": {"type": "string"},
+                        "change_reason": {
+                            "type": "string",
+                            "minLength": 1,
+                        },
+                    },
+                },
+            },
             "rules": {
                 "type": "array",
                 "maxItems": MAX_RULES,
@@ -2363,6 +3151,10 @@ def _rule_analysis_schema() -> dict[str, Any]:
                         "impact": {"type": "string"},
                         "priority": {"type": "string"},
                         "reasoning": {"type": "string"},
+                        "supersedes_rule_id": {
+                            "type": ["string", "null"],
+                        },
+                        "change_reason": {"type": "string"},
                     },
                 },
             },
@@ -2385,6 +3177,8 @@ def _rule_analysis_schema() -> dict[str, Any]:
                             "type": "array",
                             "items": {"type": "string"},
                         },
+                        "supersedes_fingerprint": {"type": "string"},
+                        "change_reason": {"type": "string"},
                     },
                 },
             },
@@ -2417,6 +3211,8 @@ def _rule_analysis_schema() -> dict[str, Any]:
                             "type": "array",
                             "items": {"type": "string"},
                         },
+                        "supersedes_fingerprint": {"type": "string"},
+                        "change_reason": {"type": "string"},
                     },
                 },
             },
@@ -2449,6 +3245,79 @@ def _rule_analysis_schema() -> dict[str, Any]:
                         },
                         "decision": {"type": "string"},
                         "suggested_resolution": {
+                            "type": "string",
+                            "minLength": 1,
+                        },
+                        "supersedes_fingerprint": {"type": "string"},
+                        "change_reason": {"type": "string"},
+                    },
+                },
+            },
+        },
+    }
+
+
+def _baseline_review_schema() -> dict[str, Any]:
+    rule_item_schema = _rule_analysis_schema()["properties"]["rules"]["items"]
+    return {
+        "title": "BaselineReviewPatch",
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "schema_version",
+            "context_id",
+            "baseline_sha256",
+            "summary",
+            "rule_changes",
+            "issue_changes",
+        ],
+        "properties": {
+            "schema_version": {"type": "integer", "const": 1},
+            "context_id": {"type": "string"},
+            "baseline_sha256": {"type": "string", "minLength": 1},
+            "summary": {"type": "string"},
+            "rule_changes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["action", "change_reason"],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["add", "modify", "remove"],
+                        },
+                        "rule_id": {"type": ["string", "null"]},
+                        "rule": rule_item_schema,
+                        "change_reason": {
+                            "type": "string",
+                            "minLength": 1,
+                        },
+                    },
+                },
+            },
+            "issue_changes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "action",
+                        "kind",
+                        "change_reason",
+                    ],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["add", "modify", "resolve"],
+                        },
+                        "kind": {
+                            "type": "string",
+                            "enum": ["question", "gap", "conflict"],
+                        },
+                        "fingerprint": {"type": ["string", "null"]},
+                        "issue": {"type": "object"},
+                        "change_reason": {
                             "type": "string",
                             "minLength": 1,
                         },
@@ -2487,6 +3356,7 @@ def _prompt_markdown(
     schema: dict[str, Any],
     image_schema: dict[str, Any],
     confirmations: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> str:
     reference = SKILL_ROOT / "references" / "rule-analysis-core.md"
     full_reference = SKILL_ROOT / "references" / "rule-analysis.md"
@@ -2552,6 +3422,52 @@ def _prompt_markdown(
             f"{_compact_json({'answers': confirmed_answers})}\n"
             "```\n"
         )
+    if baseline:
+        baseline_view = {
+            "baseline_sha256": str(
+                baseline.get("baseline_sha256") or ""
+            ),
+            "source_bundle_sha256": str(
+                baseline.get("source_bundle_sha256") or ""
+            ),
+            "rules": [
+                _baseline_prompt_rule(item)
+                for item in baseline.get("rules") or []
+                if isinstance(item, dict)
+            ],
+            "rule_fingerprints": {
+                str(item.get("rule_id") or ""): str(
+                    item.get("rule_fingerprint")
+                    or _rule_content_fingerprint(item)
+                )
+                for item in baseline.get("rules") or []
+                if isinstance(item, dict) and item.get("rule_id")
+            },
+            "issues": [
+                {
+                    "id": str(item.get("id") or ""),
+                    "fingerprint": str(item.get("fingerprint") or ""),
+                    "kind": str(item.get("kind") or ""),
+                    "text": str(item.get("text") or ""),
+                    "related_rule_ids": item.get("related_rule_ids") or [],
+                }
+                for item in baseline.get("issues") or []
+                if isinstance(item, dict)
+            ],
+        }
+        prompt += (
+            "\n## 既有基线（强制对照）\n\n"
+            "本次属于 `full_with_baseline`。不得把基线当成无历史分析："
+            "未修改规则必须沿用原 `rule_id`；修改规则也必须保留原 `rule_id` 并填写 "
+            "`change_reason`；新规则省略 `rule_id` 并填写 `change_reason`；"
+            "删除基线规则必须写入顶层 `removed_rules` 并填写原因。"
+            "问题沿用基线指纹；新增问题填写 `change_reason`；修改问题填写 "
+            "`supersedes_fingerprint` 与 `change_reason`；消失的基线问题写入 "
+            "`resolved_issues`。没有明确证据变化不得新增问题。\n\n"
+            "```json\n"
+            f"{_compact_json(baseline_view)}\n"
+            "```\n"
+        )
     return prompt
 
 
@@ -2559,7 +3475,17 @@ def _write_rule_analysis_prompt(
     workspace: Path,
     context: dict[str, Any],
     confirmations: dict[str, Any] | None = None,
+    manifest: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> None:
+    if manifest and str(manifest.get("analysis_mode") or "") == "review":
+        _write_baseline_review_prompt(
+            workspace,
+            context,
+            manifest,
+            baseline or {},
+        )
+        return
     schema = _rule_analysis_schema()
     image_schema = _image_schema()
     _write_json(workspace / "schema" / "rule-draft.schema.json", schema)
@@ -2569,8 +3495,76 @@ def _write_rule_analysis_prompt(
     )
     _write_text(
         workspace / "prompt" / "rule-analysis.md",
-        _prompt_markdown(context, schema, image_schema, confirmations),
+        _prompt_markdown(
+            context,
+            schema,
+            image_schema,
+            confirmations,
+            baseline,
+        ),
     )
+
+
+def _write_baseline_review_prompt(
+    workspace: Path,
+    context: dict[str, Any],
+    manifest: dict[str, Any],
+    baseline: dict[str, Any],
+) -> None:
+    schema = _baseline_review_schema()
+    _write_json(
+        workspace / "schema" / "baseline-review.schema.json",
+        schema,
+    )
+    reference = SKILL_ROOT / "references" / "rule-analysis-core.md"
+    full_reference = SKILL_ROOT / "references" / "rule-analysis.md"
+    adapter = SKILL_ROOT / "references" / "skill-rule-analysis-adapter.md"
+    baseline_view = {
+        "baseline_sha256": str(baseline.get("baseline_sha256") or ""),
+        "source_bundle_sha256": str(
+            baseline.get("source_bundle_sha256") or ""
+        ),
+        "rules": [
+            _baseline_prompt_rule(item)
+            for item in baseline.get("rules") or []
+            if isinstance(item, dict)
+        ],
+        "rule_fingerprints": {
+            str(item.get("rule_id") or ""): str(
+                item.get("rule_fingerprint")
+                or _rule_content_fingerprint(item)
+            )
+            for item in baseline.get("rules") or []
+            if isinstance(item, dict) and item.get("rule_id")
+        },
+        "issues": baseline.get("issues") or [],
+    }
+    prompt = (
+        reference.read_text(encoding="utf-8")
+        + "\n\n"
+        + adapter.read_text(encoding="utf-8")
+        + "\n\n## 基线复核模式（Patch Only）\n\n"
+        + "当前需求与基线使用相同的 `source_bundle_sha256`。"
+        + "不得重新全量抽取规则，只输出 `BaselineReviewPatch`："
+        + "未变化规则、未变化问题不要重复输出；"
+        + "修改规则保留原 `rule_id`，删除规则填写 `rule_id`，新增规则 `rule_id=null`；"
+        + "每项规则变化必须填写 `change_reason`。"
+        + "问题修改必须提供原 `fingerprint`，解决必须提供 `fingerprint`，"
+        + "新增问题填写完整 issue 对象；每项问题变化必须填写 `change_reason`。"
+        + "没有可复现证据变化时保持原基线不变。\n\n"
+        + "## 输出 Schema（BaselineReviewPatch）\n\n```json\n"
+        + _compact_json(schema)
+        + "\n```\n\n"
+        + "## 既有基线\n\n```json\n"
+        + _compact_json(baseline_view)
+        + "\n```\n\n"
+        + "## 当前文档上下文\n\n```json\n"
+        + _compact_json(context)
+        + "\n```\n\n"
+        + "完整参考仅在局部判断不足时检索："
+        + f"`{full_reference.as_posix()}`。\n"
+    )
+    _write_text(workspace / "prompt" / "rule-analysis.md", prompt)
 
 
 def _rule_patch_schema() -> dict[str, Any]:
@@ -2674,6 +3668,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    if args.force:
+        message = _committed_baseline_write_error(manifest, "collect --force")
+        if message:
+            print(message, file=sys.stderr)
+            return 2
 
     workspace = Path(args.workspace).expanduser().resolve()
     collected = (
@@ -2706,19 +3705,35 @@ def cmd_collect(args: argparse.Namespace) -> int:
         manifest,
         stages=("images", "rule_analysis", "consistency", "image_review", "validate", "finalize"),
     )
-    try:
-        text, final_url, content_type = _read_source(str(manifest.get("input") or ""))
-    except (OSError, ValueError) as exc:
-        _set_stage(manifest, "collect", "failed")
-        _save_manifest(manifest_path, manifest)
-        print(str(exc), file=sys.stderr)
-        return 2
+    preflight = getattr(args, "preflight", None)
+    preflight_images: list[dict[str, Any]] = []
+    if isinstance(preflight, dict):
+        text = str(preflight.get("text") or "")
+        final_url = str(preflight.get("final_url") or "")
+        content_type = str(preflight.get("content_type") or "")
+        preflight_images = [
+            item
+            for item in preflight.get("images") or []
+            if isinstance(item, dict)
+        ]
+    else:
+        try:
+            text, final_url, content_type = _read_source(
+                str(manifest.get("input") or "")
+            )
+        except (OSError, ValueError) as exc:
+            _set_stage(manifest, "collect", "failed")
+            _save_manifest(manifest_path, manifest)
+            print(str(exc), file=sys.stderr)
+            return 2
 
     is_html = content_type == "text/html" or bool(
         re.search(r"<html\b|<body\b", text[:1000], flags=re.IGNORECASE)
     )
     image_refs: list[dict[str, str]] = []
-    if is_html:
+    if isinstance(preflight, dict) and preflight.get("normalized_text") is not None:
+        normalized_text = str(preflight.get("normalized_text") or "")
+    elif is_html:
         normalized_text, html_images = _html_document(text)
         image_refs.extend(html_images)
     else:
@@ -2735,9 +3750,6 @@ def cmd_collect(args: argparse.Namespace) -> int:
         print("document contains no non-empty sections", file=sys.stderr)
         return 2
 
-    context_id = hashlib.sha256(
-        f"{final_url}\0{content_hash}".encode()
-    ).hexdigest()[:24]
     image_entries: list[dict[str, Any]] = []
     allow_file_images = urllib.parse.urlparse(final_url).scheme == "file"
     for index, item in enumerate(image_refs, start=1):
@@ -2755,25 +3767,79 @@ def cmd_collect(args: argparse.Namespace) -> int:
             "sha256": "",
             "error": "",
         }
-        try:
-            image_bytes, image_mime = _download_image(
-                source_url,
-                allow_file=allow_file_images,
+        cached = (
+            preflight_images[index - 1]
+            if index - 1 < len(preflight_images)
+            else None
+        )
+        if cached:
+            entry["source_url"] = str(
+                cached.get("source_url") or source_url
             )
-            destination = workspace / relative_path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(image_bytes)
-            entry.update(
-                {
-                    "status": "fetched",
-                    "mime": image_mime,
-                    "sha256": hashlib.sha256(image_bytes).hexdigest(),
-                }
+            entry["alt_text"] = str(
+                cached.get("alt_text") or entry["alt_text"]
             )
-        except (OSError, ValueError) as exc:
-            entry.update({"status": "failed", "error": str(exc)})
+            if (
+                cached.get("status") == "fetched"
+                and isinstance(cached.get("_payload"), bytes)
+            ):
+                try:
+                    image_bytes = cached["_payload"]
+                    destination = workspace / relative_path
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(image_bytes)
+                    entry.update(
+                        {
+                            "status": "fetched",
+                            "mime": str(cached.get("_mime") or ""),
+                            "sha256": hashlib.sha256(image_bytes).hexdigest(),
+                        }
+                    )
+                except OSError as exc:
+                    entry.update(
+                        {"status": "failed", "error": str(exc)}
+                    )
+            else:
+                entry.update(
+                    {
+                        "status": "failed",
+                        "error": str(
+                            cached.get("error") or "preflight image failed"
+                        ),
+                    }
+                )
+        else:
+            try:
+                image_bytes, image_mime = _download_image(
+                    source_url,
+                    allow_file=allow_file_images,
+                )
+                destination = workspace / relative_path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(image_bytes)
+                entry.update(
+                    {
+                        "status": "fetched",
+                        "mime": image_mime,
+                        "sha256": hashlib.sha256(image_bytes).hexdigest(),
+                    }
+                )
+            except (OSError, ValueError) as exc:
+                entry.update({"status": "failed", "error": str(exc)})
         image_entries.append(entry)
 
+    contract_sha256 = _skill_contract_hash()
+    source_bundle_sha256 = _image_entries_bundle_hash(
+        canonical_content_hash,
+        contract_sha256,
+        image_entries,
+    )
+    context_id_source = f"{final_url}\0{content_hash}"
+    if image_entries:
+        context_id_source += f"\0{source_bundle_sha256}"
+    context_id = hashlib.sha256(
+        context_id_source.encode()
+    ).hexdigest()[:24]
     structure_warnings = _document_structure_warnings(final_url, sections)
     context = {
         "context_id": context_id,
@@ -2834,10 +3900,23 @@ def cmd_collect(args: argparse.Namespace) -> int:
         workspace / "schema" / "combined-analysis.schema.json",
         _combined_schema(schema, image_schema),
     )
-    _write_rule_analysis_prompt(workspace, context)
+    baseline = (
+        _load_baseline_snapshot(manifest)
+        if str(manifest.get("analysis_mode") or "initial")
+        in BASELINE_ANALYSIS_MODES
+        else {}
+    )
+    _write_rule_analysis_prompt(
+        workspace,
+        context,
+        manifest=manifest,
+        baseline=baseline,
+    )
     manifest["context_id"] = context_id
     manifest["content_sha256"] = canonical_content_hash
     manifest["raw_content_sha256"] = content_hash
+    manifest["contract_sha256"] = contract_sha256
+    manifest["source_bundle_sha256"] = source_bundle_sha256
     _record_stage_artifacts(
         manifest,
         "collect",
@@ -2916,6 +3995,20 @@ def cmd_plan_rule_analysis_chunks(args: argparse.Namespace) -> int:
         manifest_path, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
+        return 2
+    if str(manifest.get("analysis_mode") or "initial") in BASELINE_ANALYSIS_MODES:
+        print(
+            "baseline-aware analyses must submit one RuleDraft; "
+            "chunked analysis is disabled to preserve stable rule IDs",
+            file=sys.stderr,
+        )
+        return 2
+    message = _committed_baseline_write_error(
+        manifest,
+        "plan-rule-chunks",
+    )
+    if message:
+        print(message, file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
     try:
@@ -3260,6 +4353,19 @@ def cmd_merge_rule_analysis_chunks(args: argparse.Namespace) -> int:
         manifest_path, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
+        return 2
+    message = _committed_baseline_write_error(
+        manifest,
+        "merge-rule-chunks",
+    )
+    if message:
+        print(message, file=sys.stderr)
+        return 2
+    if str(manifest.get("analysis_mode") or "initial") in BASELINE_ANALYSIS_MODES:
+        print(
+            "baseline-aware analyses do not accept chunked submissions",
+            file=sys.stderr,
+        )
         return 2
     workspace = Path(args.workspace).expanduser().resolve()
     try:
@@ -3666,6 +4772,10 @@ def _normalize_rules(
     confirmations: dict[str, Any] | None = None,
     *,
     enforce_sequential_ids: bool = True,
+    baseline_rule_ids: set[str] | None = None,
+    baseline_rule_fingerprints: dict[str, str] | None = None,
+    id_state: dict[str, int] | None = None,
+    reassign_unlisted_rule_ids: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
     rules: list[dict[str, Any]] = []
     evidence_rules: list[dict[str, Any]] = []
@@ -3674,6 +4784,9 @@ def _normalize_rules(
     seen_rule_signatures: dict[tuple[str, str], str] = {}
     rule_id_by_key: dict[str, str] = {}
     seen_requested_ids: set[str] = set()
+    baseline_ids = set(baseline_rule_ids or set())
+    fingerprint_to_baseline_id = dict(baseline_rule_fingerprints or {})
+    baseline_mode = baseline_rule_ids is not None
     confirmations_by_fingerprint, confirmations_by_id = _confirmation_index(
         confirmations
     )
@@ -4145,6 +5258,8 @@ def _normalize_rules(
                 "source": source_payload,
             }
         )
+        rule_fingerprint = "RF-" + signature[:12]
+        baseline_match_id = fingerprint_to_baseline_id.get(rule_fingerprint, "")
         existing_rule_id = seen_rule_signatures.get((key, signature))
         if existing_rule_id:
             if authority == "A":
@@ -4170,7 +5285,21 @@ def _normalize_rules(
         requested_valid = bool(
             requested_id and re.fullmatch(r"BR-\d{2,}", requested_id)
         )
-        if enforce_sequential_ids:
+        if baseline_mode and baseline_match_id:
+            if requested_id and requested_id != baseline_match_id:
+                warnings.append(
+                    f"{where}.rule_id={requested_id!r} restored to baseline "
+                    f"{baseline_match_id}"
+                )
+            if baseline_match_id in seen_requested_ids:
+                errors.append(
+                    f"{where}.rule_id duplicates baseline rule "
+                    f"{baseline_match_id}"
+                )
+                continue
+            seen_requested_ids.add(baseline_match_id)
+            rule_id = baseline_match_id
+        elif enforce_sequential_ids:
             expected_id = f"BR-{len(rules) + 1:02d}"
             if requested_id and not requested_valid:
                 warnings.append(
@@ -4190,6 +5319,42 @@ def _normalize_rules(
                         f"{requested_id} (expected {expected_id})"
                     )
             rule_id = expected_id
+        elif baseline_mode:
+            if (
+                requested_id
+                and requested_valid
+                and requested_id in baseline_ids
+            ):
+                if requested_id in seen_requested_ids:
+                    errors.append(
+                        f"{where}.rule_id is duplicated: {requested_id}"
+                    )
+                    continue
+                seen_requested_ids.add(requested_id)
+                rule_id = requested_id
+            else:
+                if requested_id and not reassign_unlisted_rule_ids:
+                    errors.append(
+                        f"{where}.rule_id is not in the active baseline: "
+                        f"{requested_id}; omit rule_id for a new rule"
+                    )
+                    continue
+                if requested_id:
+                    warnings.append(
+                        f"{where}.rule_id={requested_id!r} reassigned; "
+                        "the script owns new baseline IDs"
+                    )
+                if id_state is None:
+                    id_state = {"next_rule_seq": 1}
+                candidate = max(1, int(id_state.get("next_rule_seq") or 1))
+                while (
+                    f"BR-{candidate:02d}" in seen_requested_ids
+                    or f"BR-{candidate:02d}" in baseline_ids
+                ):
+                    candidate += 1
+                rule_id = f"BR-{candidate:02d}"
+                id_state["next_rule_seq"] = candidate + 1
+                seen_requested_ids.add(rule_id)
         elif requested_valid:
             if requested_id in seen_requested_ids:
                 errors.append(
@@ -4212,6 +5377,7 @@ def _normalize_rules(
         rule_id_by_key.setdefault(key, rule_id)
         rule = {
             "rule_id": rule_id,
+            "rule_fingerprint": rule_fingerprint,
             "text": text,
             "type": rule_type,
             "entities": [str(item) for item in raw_entities],
@@ -4226,6 +5392,12 @@ def _normalize_rules(
         }
         if raw.get("image_id"):
             rule["image_id"] = str(raw.get("image_id"))
+        if str(raw.get("change_reason") or "").strip():
+            rule["change_reason"] = str(raw.get("change_reason")).strip()
+        if str(raw.get("supersedes_rule_id") or "").strip():
+            rule["supersedes_rule_id"] = str(
+                raw.get("supersedes_rule_id")
+            ).strip()
         for relation in relations:
             relation["relation_key"] = "RR-" + _sha_json(
                 {"rule_key": key, **relation}
@@ -4529,6 +5701,9 @@ def _normalize_rule_analysis(
     confirmations: dict[str, Any] | None = None,
     *,
     enforce_sequential_ids: bool = True,
+    baseline: dict[str, Any] | None = None,
+    id_state: dict[str, int] | None = None,
+    reassign_unlisted_rule_ids: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -4555,11 +5730,36 @@ def _normalize_rule_analysis(
         errors.append("gaps must be an array")
         raw_gaps = []
 
+    baseline_rule_ids: set[str] | None = None
+    baseline_rule_fingerprints: dict[str, str] | None = None
+    if baseline is not None:
+        baseline_rules = [
+            item
+            for item in baseline.get("rules") or []
+            if isinstance(item, dict)
+        ]
+        baseline_rule_ids = {
+            str(item.get("rule_id") or "")
+            for item in baseline_rules
+            if str(item.get("rule_id") or "")
+        }
+        baseline_rule_fingerprints = {
+            str(
+                item.get("rule_fingerprint")
+                or _rule_content_fingerprint(item)
+            ): str(item.get("rule_id") or "")
+            for item in baseline_rules
+            if str(item.get("rule_id") or "")
+        }
     rules, evidence_rules, rule_errors, rule_warnings = _normalize_rules(
         raw_rules,
         context,
         confirmations,
         enforce_sequential_ids=enforce_sequential_ids,
+        baseline_rule_ids=baseline_rule_ids,
+        baseline_rule_fingerprints=baseline_rule_fingerprints,
+        id_state=id_state,
+        reassign_unlisted_rule_ids=reassign_unlisted_rule_ids,
     )
     errors.extend(rule_errors)
     warnings.extend(rule_warnings)
@@ -4590,22 +5790,25 @@ def _normalize_rule_analysis(
             errors.append(
                 f"conflicts[{index}].rule_ids references unknown rules: {unknown}"
             )
-        normalized_conflicts.append(
-            {
-                "topic": str(item.get("topic") or f"冲突 {index + 1}"),
-                "kind": kind,
-                "severity": severity,
-                "rule_ids": ids,
-                "rule_keys": [
-                    key_by_id[value] for value in ids if value in key_by_id
-                ],
-                "docs": [str(value) for value in item.get("docs") or []],
-                "decision": str(item.get("decision") or ""),
-                "suggested_resolution": str(
-                    item.get("suggested_resolution") or ""
-                ),
-            }
-        )
+        normalized_conflict = {
+            "topic": str(item.get("topic") or f"冲突 {index + 1}"),
+            "kind": kind,
+            "severity": severity,
+            "rule_ids": ids,
+            "rule_keys": [
+                key_by_id[value] for value in ids if value in key_by_id
+            ],
+            "docs": [str(value) for value in item.get("docs") or []],
+            "decision": str(item.get("decision") or ""),
+            "suggested_resolution": str(
+                item.get("suggested_resolution") or ""
+            ),
+        }
+        for optional_key in ("change_reason", "supersedes_fingerprint"):
+            optional_value = str(item.get(optional_key) or "").strip()
+            if optional_value:
+                normalized_conflict[optional_key] = optional_value
+        normalized_conflicts.append(normalized_conflict)
 
     questions: list[dict[str, Any]] = []
     used_question_ids: set[str] = set()
@@ -4644,19 +5847,22 @@ def _normalize_rule_analysis(
                 f"questions[{index}].related_rule_ids references unknown "
                 f"rules: {unknown_related}"
             )
-        questions.append(
-            {
-                "id": question_id,
-                "text": text,
-                "reason": str(item.get("reason") or ""),
-                "impact": str(item.get("impact") or ""),
-                "source": str(item.get("source") or ""),
-                "suggested_resolution": str(
-                    item.get("suggested_resolution") or ""
-                ),
-                "related_rule_ids": related,
-            }
-        )
+        normalized_question = {
+            "id": question_id,
+            "text": text,
+            "reason": str(item.get("reason") or ""),
+            "impact": str(item.get("impact") or ""),
+            "source": str(item.get("source") or ""),
+            "suggested_resolution": str(
+                item.get("suggested_resolution") or ""
+            ),
+            "related_rule_ids": related,
+        }
+        for optional_key in ("change_reason", "supersedes_fingerprint"):
+            optional_value = str(item.get(optional_key) or "").strip()
+            if optional_value:
+                normalized_question[optional_key] = optional_value
+        questions.append(normalized_question)
 
     gaps: list[dict[str, Any]] = []
     for index, item in enumerate(raw_gaps):
@@ -4719,20 +5925,23 @@ def _normalize_rule_analysis(
                 gap_kind == "missing"
                 and dimension in BLOCKING_GAP_DIMENSIONS
             )
-        gaps.append(
-            {
-                "kind": gap_kind,
-                "desc": desc,
-                "reason": reason,
-                "blocking": blocking,
-                "suggested_resolution": str(
-                    item.get("suggested_resolution") or ""
-                ),
-                "related_interfaces": [str(value) for value in raw_interfaces],
-                "check_dimension": dimension,
-                "affected_rule_ids": affected_rule_ids,
-            }
-        )
+        normalized_gap = {
+            "kind": gap_kind,
+            "desc": desc,
+            "reason": reason,
+            "blocking": blocking,
+            "suggested_resolution": str(
+                item.get("suggested_resolution") or ""
+            ),
+            "related_interfaces": [str(value) for value in raw_interfaces],
+            "check_dimension": dimension,
+            "affected_rule_ids": affected_rule_ids,
+        }
+        for optional_key in ("change_reason", "supersedes_fingerprint"):
+            optional_value = str(item.get(optional_key) or "").strip()
+            if optional_value:
+                normalized_gap[optional_key] = optional_value
+        gaps.append(normalized_gap)
 
     normalized = {
         "schema_version": 1,
@@ -4755,6 +5964,569 @@ def _normalize_rule_analysis(
         "conflicts": framework_conflicts,
     }
     return normalized, evidence, errors, warnings
+
+
+def _draft_issue_fingerprints(
+    draft: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    fingerprints: dict[str, dict[str, Any]] = {}
+    for item in draft.get("questions") or []:
+        if not isinstance(item, dict):
+            continue
+        text = _normalize_text(item.get("text"))
+        if not text:
+            continue
+        related = [
+            str(value) for value in item.get("related_rule_ids") or []
+        ]
+        source = str(item.get("source") or "rule_analysis")
+        fingerprint = _issue_fingerprint(
+            "question",
+            text,
+            related,
+            source,
+        )
+        fingerprints[fingerprint] = {
+            "item": item,
+            "kind": "question",
+        }
+    for item in draft.get("conflicts") or []:
+        if not isinstance(item, dict):
+            continue
+        topic = _normalize_text(item.get("topic"))
+        if not topic:
+            continue
+        related = [str(value) for value in item.get("rule_ids") or []]
+        fingerprint = _issue_fingerprint(
+            "conflict",
+            topic,
+            related,
+            "rule_analysis",
+        )
+        fingerprints[fingerprint] = {
+            "item": item,
+            "kind": "conflict",
+        }
+    for item in draft.get("gaps") or []:
+        if not isinstance(item, dict):
+            continue
+        desc = _normalize_text(item.get("desc"))
+        if not desc:
+            continue
+        related = [
+            str(value) for value in item.get("affected_rule_ids") or []
+        ]
+        source = str(item.get("check_dimension") or "").strip() or "gap"
+        fingerprint = _issue_fingerprint(
+            "gap",
+            desc,
+            related,
+            source,
+        )
+        fingerprints[fingerprint] = {
+            "item": item,
+            "kind": "gap",
+        }
+    return fingerprints
+
+
+def _validate_baseline_analysis(
+    draft: dict[str, Any],
+    normalized: dict[str, Any],
+    baseline: dict[str, Any],
+    *,
+    check_issues: bool = True,
+) -> list[str]:
+    errors: list[str] = []
+    baseline_rules = {
+        str(item.get("rule_id") or ""): item
+        for item in baseline.get("rules") or []
+        if isinstance(item, dict) and item.get("rule_id")
+    }
+    baseline_rule_fingerprints = {
+        rule_id: str(
+            item.get("rule_fingerprint")
+            or _rule_content_fingerprint(item)
+        )
+        for rule_id, item in baseline_rules.items()
+    }
+    current_rule_fingerprints = {
+        str(item.get("rule_id") or ""): str(
+            item.get("rule_fingerprint")
+            or _rule_content_fingerprint(item)
+        )
+        for item in normalized.get("rules") or []
+        if isinstance(item, dict) and item.get("rule_id")
+    }
+
+    for rule in normalized.get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        rule_id = str(rule.get("rule_id") or "")
+        fingerprint = str(
+            rule.get("rule_fingerprint")
+            or _rule_content_fingerprint(rule)
+        )
+        baseline_fingerprint = baseline_rule_fingerprints.get(rule_id)
+        changed = (
+            baseline_fingerprint is None
+            or baseline_fingerprint != fingerprint
+        )
+        if changed and not str(rule.get("change_reason") or "").strip():
+            action = "added" if baseline_fingerprint is None else "modified"
+            errors.append(
+                f"{action} rule {rule_id} requires change_reason in "
+                "baseline-aware analysis"
+            )
+
+    removed_entries = draft.get("removed_rules") or []
+    if not isinstance(removed_entries, list):
+        errors.append("removed_rules must be an array when provided")
+        removed_entries = []
+    supplied_removals: dict[str, str] = {}
+    for index, entry in enumerate(removed_entries):
+        if not isinstance(entry, dict):
+            errors.append(f"removed_rules[{index}] must be an object")
+            continue
+        rule_id = str(entry.get("rule_id") or "").strip()
+        reason = str(entry.get("change_reason") or "").strip()
+        if not rule_id or rule_id not in baseline_rules:
+            errors.append(
+                f"removed_rules[{index}] references unknown baseline rule: "
+                f"{rule_id or '(empty)'}"
+            )
+            continue
+        if not reason:
+            errors.append(
+                f"removed_rules[{index}].change_reason is required"
+            )
+            continue
+        supplied_removals[rule_id] = reason
+
+    actual_removed = sorted(
+        set(baseline_rules) - set(current_rule_fingerprints)
+    )
+    missing_removal_reasons = [
+        rule_id
+        for rule_id in actual_removed
+        if rule_id not in supplied_removals
+    ]
+    if missing_removal_reasons:
+        errors.append(
+            "removed baseline rules require an entry in removed_rules: "
+            + ", ".join(missing_removal_reasons)
+        )
+    for rule_id in supplied_removals:
+        if rule_id in current_rule_fingerprints:
+            errors.append(
+                f"removed_rules lists a rule that still exists: {rule_id}"
+            )
+
+    baseline_issues = {
+        str(item.get("fingerprint") or ""): item
+        for item in baseline.get("issues") or []
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
+    current_issues = _draft_issue_fingerprints(normalized)
+    resolved_entries = draft.get("resolved_issues") or []
+    if not isinstance(resolved_entries, list):
+        errors.append("resolved_issues must be an array when provided")
+        resolved_entries = []
+    resolved_reasons: dict[str, str] = {}
+    for index, entry in enumerate(resolved_entries):
+        if not isinstance(entry, dict):
+            errors.append(f"resolved_issues[{index}] must be an object")
+            continue
+        fingerprint = str(entry.get("fingerprint") or "").strip()
+        reason = str(entry.get("change_reason") or "").strip()
+        if fingerprint not in baseline_issues:
+            errors.append(
+                f"resolved_issues[{index}] references unknown baseline issue: "
+                f"{fingerprint or '(empty)'}"
+            )
+            continue
+        if not reason:
+            errors.append(
+                f"resolved_issues[{index}].change_reason is required"
+            )
+            continue
+        resolved_reasons[fingerprint] = reason
+
+    superseded = {
+        str(record["item"].get("supersedes_fingerprint") or "").strip()
+        for record in current_issues.values()
+        if str(record["item"].get("supersedes_fingerprint") or "").strip()
+    }
+    if check_issues:
+        for fingerprint in sorted(set(baseline_issues) - set(current_issues)):
+            if (
+                fingerprint not in superseded
+                and fingerprint not in resolved_reasons
+            ):
+                errors.append(
+                    "removed baseline issue requires resolved_issues or a "
+                    f"superseding issue: {fingerprint}"
+                )
+    for fingerprint, record in current_issues.items():
+        if fingerprint in baseline_issues:
+            continue
+        item = record["item"]
+        supersedes = str(item.get("supersedes_fingerprint") or "").strip()
+        if supersedes and supersedes not in baseline_issues:
+            errors.append(
+                f"issue supersedes unknown baseline fingerprint: {supersedes}"
+            )
+        if not supersedes and not str(item.get("change_reason") or "").strip():
+            errors.append(
+                f"new issue {fingerprint} requires change_reason in "
+                "baseline-aware analysis"
+            )
+        if supersedes and not str(item.get("change_reason") or "").strip():
+            errors.append(
+                f"modified issue {fingerprint} requires change_reason"
+            )
+    return errors
+
+
+def _changed_rule_ids(
+    baseline: dict[str, Any],
+    normalized: dict[str, Any],
+) -> list[str]:
+    baseline_rules = {
+        str(item.get("rule_id") or ""): str(
+            item.get("rule_fingerprint")
+            or _rule_content_fingerprint(item)
+        )
+        for item in baseline.get("rules") or []
+        if isinstance(item, dict) and item.get("rule_id")
+    }
+    return sorted(
+        str(item.get("rule_id") or "")
+        for item in normalized.get("rules") or []
+        if isinstance(item, dict)
+        and item.get("rule_id")
+        and baseline_rules.get(str(item.get("rule_id") or ""))
+        != str(
+            item.get("rule_fingerprint")
+            or _rule_content_fingerprint(item)
+        )
+    )
+
+
+def _baseline_image_changes(
+    workspace: Path,
+    baseline: dict[str, Any],
+) -> dict[str, str]:
+    baseline_images = {
+        str(item.get("image_id") or ""): {
+            "source_url": str(item.get("source_url") or ""),
+            "sha256": str(item.get("sha256") or ""),
+            "status": str(item.get("status") or ""),
+        }
+        for item in baseline.get("image_hashes") or []
+        if isinstance(item, dict) and item.get("image_id")
+    }
+    try:
+        current_items = _load_json(workspace / "images.json").get(
+            "images"
+        ) or []
+    except (OSError, ValueError, json.JSONDecodeError):
+        current_items = []
+    changes: dict[str, str] = {}
+    for item in current_items:
+        if not isinstance(item, dict):
+            continue
+        image_id = str(item.get("image_id") or "")
+        if not image_id:
+            continue
+        current = {
+            "source_url": str(item.get("source_url") or ""),
+            "sha256": str(item.get("sha256") or ""),
+            "status": str(item.get("status") or ""),
+        }
+        previous = baseline_images.get(image_id)
+        if previous is None:
+            changes[image_id] = "新增图片进入评审"
+        elif previous != current:
+            changes[image_id] = "图片内容或获取状态发生变化"
+    return changes
+
+
+def _build_version_diff(
+    manifest: dict[str, Any],
+    baseline: dict[str, Any],
+    normalized: dict[str, Any],
+    issues: list[dict[str, Any]],
+    raw_draft: dict[str, Any] | None = None,
+    image_changes: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    baseline_rules = {
+        str(item.get("rule_id") or ""): item
+        for item in baseline.get("rules") or []
+        if isinstance(item, dict) and item.get("rule_id")
+    }
+    current_rules = {
+        str(item.get("rule_id") or ""): item
+        for item in normalized.get("rules") or []
+        if isinstance(item, dict) and item.get("rule_id")
+    }
+    removed_reasons = {
+        str(item.get("rule_id") or ""): str(
+            item.get("change_reason") or ""
+        )
+        for item in (raw_draft or {}).get("removed_rules") or []
+        if isinstance(item, dict) and item.get("rule_id")
+    }
+    resolved_issue_reasons = {
+        str(key): str(value)
+        for key, value in (
+            manifest.get("resolved_issue_reasons") or {}
+        ).items()
+        if str(key).strip()
+    }
+    resolved_issue_reasons.update({
+        str(item.get("fingerprint") or ""): str(
+            item.get("change_reason") or ""
+        )
+        for item in (raw_draft or {}).get("resolved_issues") or []
+        if isinstance(item, dict) and item.get("fingerprint")
+    })
+    unchanged_rule_ids: list[str] = []
+    modified_rules: list[dict[str, Any]] = []
+    for rule_id, current in current_rules.items():
+        before = baseline_rules.get(rule_id)
+        before_fingerprint = (
+            str(
+                before.get("rule_fingerprint")
+                or _rule_content_fingerprint(before)
+            )
+            if before
+            else ""
+        )
+        after_fingerprint = str(
+            current.get("rule_fingerprint")
+            or _rule_content_fingerprint(current)
+        )
+        if before and before_fingerprint == after_fingerprint:
+            unchanged_rule_ids.append(rule_id)
+        else:
+            modified_rules.append(
+                {
+                    "rule_id": rule_id,
+                    "before_fingerprint": before_fingerprint or None,
+                    "after_fingerprint": after_fingerprint,
+                    "change_reason": str(
+                        current.get("change_reason") or ""
+                    ),
+                }
+            )
+    added_rules = [
+        item for item in modified_rules if not item["before_fingerprint"]
+    ]
+    modified_rules = [
+        item for item in modified_rules if item["before_fingerprint"]
+    ]
+    removed_rules = [
+        {
+            "rule_id": rule_id,
+            "rule_fingerprint": str(
+                rule.get("rule_fingerprint")
+                or _rule_content_fingerprint(rule)
+            ),
+            "change_reason": removed_reasons.get(rule_id, ""),
+        }
+        for rule_id, rule in baseline_rules.items()
+        if rule_id not in current_rules
+    ]
+
+    baseline_issues = {
+        str(item.get("fingerprint") or ""): item
+        for item in baseline.get("issues") or []
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
+    current_issues = {
+        str(item.get("fingerprint") or ""): item
+        for item in issues
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
+    superseded = {
+        str(item.get("supersedes_fingerprint") or "")
+        for item in issues
+        if isinstance(item, dict) and item.get("supersedes_fingerprint")
+    }
+    unchanged_issues: list[dict[str, Any]] = []
+    added_issues: list[dict[str, Any]] = []
+    modified_issues: list[dict[str, Any]] = []
+    for fingerprint, item in current_issues.items():
+        if fingerprint in baseline_issues:
+            unchanged_issues.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "fingerprint": fingerprint,
+                }
+            )
+            continue
+        previous_fingerprint = str(
+            item.get("supersedes_fingerprint") or ""
+        )
+        if previous_fingerprint in baseline_issues:
+            modified_issues.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "before_fingerprint": previous_fingerprint,
+                    "after_fingerprint": fingerprint,
+                    "change_reason": str(
+                        item.get("change_reason") or ""
+                    ),
+                }
+            )
+        else:
+            added_issues.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "fingerprint": fingerprint,
+                    "change_reason": str(
+                        item.get("change_reason") or ""
+                    ),
+                }
+            )
+    removed_issues = [
+        {
+            "id": str(item.get("id") or ""),
+            "fingerprint": fingerprint,
+            "change_reason": resolved_issue_reasons.get(
+                fingerprint,
+                (
+                    (image_changes or {}).get(
+                        str(item.get("source") or "")
+                    )
+                    or str(item.get("change_reason") or "")
+                    if item.get("kind") == "image"
+                    else str(item.get("change_reason") or "")
+                ),
+            ),
+        }
+        for fingerprint, item in baseline_issues.items()
+        if fingerprint not in current_issues
+        and fingerprint not in superseded
+    ]
+    return {
+        "schema_version": 2,
+        "mode": str(manifest.get("analysis_mode") or "initial"),
+        "parent_analysis_id": str(
+            baseline.get("analysis_id") or ""
+        ),
+        "current_analysis_id": str(
+            manifest.get("analysis_id") or ""
+        ),
+        "baseline_sha256": str(
+            baseline.get("baseline_sha256") or ""
+        ),
+        "rules": {
+            "unchanged": sorted(unchanged_rule_ids),
+            "added": sorted(added_rules, key=lambda item: item["rule_id"]),
+            "removed": sorted(
+                removed_rules,
+                key=lambda item: item["rule_id"],
+            ),
+            "modified": sorted(
+                modified_rules,
+                key=lambda item: item["rule_id"],
+            ),
+        },
+        "issues": {
+            "unchanged": sorted(
+                unchanged_issues,
+                key=lambda item: (
+                    item["id"],
+                    item["fingerprint"],
+                ),
+            ),
+            "added": sorted(
+                added_issues,
+                key=lambda item: item["fingerprint"],
+            ),
+            "removed": sorted(
+                removed_issues,
+                key=lambda item: item["fingerprint"],
+            ),
+            "modified": sorted(
+                modified_issues,
+                key=lambda item: item["after_fingerprint"],
+            ),
+        },
+    }
+
+
+def _validate_baseline_issue_diff(
+    manifest: dict[str, Any],
+    baseline: dict[str, Any],
+    normalized: dict[str, Any],
+    issues: list[dict[str, Any]],
+    image_changes: dict[str, str] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    baseline_issues = {
+        str(item.get("fingerprint") or ""): item
+        for item in baseline.get("issues") or []
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
+    current_issues = {
+        str(item.get("fingerprint") or ""): item
+        for item in issues
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
+    changed_rule_ids = set(_changed_rule_ids(baseline, normalized))
+    resolved = {
+        str(value)
+        for value in manifest.get("resolved_issue_fingerprints") or []
+        if str(value).strip()
+    }
+    superseded = {
+        str(item.get("supersedes_fingerprint") or "")
+        for item in current_issues.values()
+        if item.get("supersedes_fingerprint")
+    }
+    for fingerprint, item in current_issues.items():
+        if fingerprint in baseline_issues:
+            continue
+        previous = str(item.get("supersedes_fingerprint") or "")
+        reason = str(item.get("change_reason") or "").strip()
+        related = {
+            str(value) for value in item.get("related_rule_ids") or []
+        }
+        if previous:
+            if previous not in baseline_issues:
+                errors.append(
+                    "issue supersedes unknown baseline fingerprint: "
+                    f"{previous}"
+                )
+            if not reason:
+                errors.append(
+                    f"modified issue {fingerprint} requires change_reason"
+                )
+        elif reason or related & changed_rule_ids:
+            continue
+        else:
+            errors.append(
+                f"new issue {fingerprint} requires change_reason or a "
+                "relation to a changed rule"
+            )
+    for fingerprint in sorted(set(baseline_issues) - set(current_issues)):
+        if fingerprint in resolved or fingerprint in superseded:
+            continue
+        baseline_item = baseline_issues[fingerprint]
+        if (
+            baseline_item.get("kind") == "image"
+            and str(baseline_item.get("source") or "")
+            in (image_changes or {})
+        ):
+            continue
+        errors.append(
+            f"removed baseline issue {fingerprint} requires explicit "
+            "resolved_issues or supersedes_fingerprint"
+        )
+    return errors
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -4786,6 +6558,20 @@ def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    if str(manifest.get("analysis_mode") or "initial") == "review":
+        print(
+            "review mode accepts BaselineReviewPatch only; "
+            "use `submit --kind baseline_review`",
+            file=sys.stderr,
+        )
+        return 2
+    message = _committed_baseline_write_error(
+        manifest,
+        "ingest-rules",
+    )
+    if message:
+        print(message, file=sys.stderr)
+        return 2
     workspace = Path(args.workspace).expanduser().resolve()
     _remove_files(
         workspace,
@@ -4808,16 +6594,52 @@ def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
         context = _load_json(workspace / "context.json")
         draft = _load_json(Path(args.input).expanduser())
         confirmations = _load_confirmations(workspace)
+        baseline = (
+            _load_baseline_snapshot(manifest)
+            if str(manifest.get("analysis_mode") or "initial")
+            in BASELINE_ANALYSIS_MODES
+            else {}
+        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    if (
+        str(manifest.get("analysis_mode") or "initial")
+        in BASELINE_ANALYSIS_MODES
+        and not baseline
+    ):
+        print("active baseline snapshot is required for analysis_mode", file=sys.stderr)
+        return 2
 
+    id_state: dict[str, int] | None = None
+    if baseline:
+        id_state = {
+            "next_rule_seq": max(
+                int(manifest.get("next_rule_seq") or 1),
+                _next_numeric_id(baseline.get("rules") or [], "BR"),
+            )
+        }
     normalized, evidence, errors, warnings = _normalize_rule_analysis(
         draft,
         context,
         confirmations,
+        enforce_sequential_ids=baseline is None,
+        baseline=baseline or None,
+        id_state=id_state,
     )
-    _write_json(workspace / "rule-analysis.input.json", draft)
+    if baseline and not errors:
+        errors.extend(
+            _validate_baseline_analysis(
+                draft,
+                normalized,
+                baseline,
+                check_issues=False,
+            )
+        )
+    stored_draft = json.loads(json.dumps(draft, ensure_ascii=False))
+    if baseline:
+        stored_draft["rules"] = normalized["rules"]
+    _write_json(workspace / "rule-analysis.input.json", stored_draft)
     _write_json(
         workspace / "diagnostics.json",
         {
@@ -4858,6 +6680,15 @@ def cmd_ingest_rule_analysis(args: argparse.Namespace) -> int:
         stages=("consistency", "validate", "finalize"),
     )
     _set_stage(manifest, "rule_analysis", "complete")
+    if id_state is not None:
+        manifest["next_rule_seq"] = int(id_state["next_rule_seq"])
+    if baseline:
+        manifest["resolved_issue_fingerprints"] = [
+            str(item.get("fingerprint") or "").strip()
+            for item in draft.get("resolved_issues") or []
+            if isinstance(item, dict)
+            and str(item.get("fingerprint") or "").strip()
+        ]
     _save_manifest(manifest_path, manifest)
     auto_review_result: dict[str, Any] = {
         "reviewed": False,
@@ -5383,8 +7214,11 @@ def _consistency_rule(rule: dict[str, Any], *, image_id: str = "") -> dict[str, 
 def _consistency_payload(
     normalized: dict[str, Any],
     context: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "schema_version": 1,
         "context_id": str(context.get("context_id") or ""),
         "mode": "final",
@@ -5398,11 +7232,78 @@ def _consistency_payload(
         "questions": normalized.get("questions") or [],
         "gaps": normalized.get("gaps") or [],
     }
+    if baseline:
+        baseline_rules = {
+            str(item.get("rule_id") or ""): str(
+                item.get("rule_fingerprint")
+                or _rule_content_fingerprint(item)
+            )
+            for item in baseline.get("rules") or []
+            if isinstance(item, dict) and item.get("rule_id")
+        }
+        current_rules = {
+            str(item.get("rule_id") or ""): str(
+                item.get("rule_fingerprint")
+                or _rule_content_fingerprint(item)
+            )
+            for item in normalized.get("rules") or []
+            if isinstance(item, dict) and item.get("rule_id")
+        }
+        changed_rule_ids = sorted(
+            rule_id
+            for rule_id, fingerprint in current_rules.items()
+            if baseline_rules.get(rule_id) != fingerprint
+        )
+        removed_rule_ids = sorted(
+            set(baseline_rules) - set(current_rules)
+        )
+        payload.update(
+            {
+                "mode": "incremental",
+                "changed_rule_ids": changed_rule_ids,
+                "removed_rule_ids": removed_rule_ids,
+                "baseline_sha256": str(
+                    baseline.get("baseline_sha256") or ""
+                ),
+                "baseline_issues": [
+                    {
+                        "id": str(item.get("id") or ""),
+                        "fingerprint": str(
+                            item.get("fingerprint") or ""
+                        ),
+                        "kind": str(item.get("kind") or ""),
+                        "text": str(item.get("text") or ""),
+                        "related_rule_ids": item.get(
+                            "related_rule_ids"
+                        )
+                        or [],
+                    }
+                    for item in baseline.get("issues") or []
+                    if isinstance(item, dict)
+                ],
+            }
+        )
+    resolved = (
+        [
+            str(value)
+            for value in (manifest or {}).get(
+                "resolved_issue_fingerprints"
+            )
+            or []
+            if str(value).strip()
+        ]
+        if manifest
+        else []
+    )
+    if resolved:
+        payload["resolved_issue_fingerprints"] = resolved
+    return payload
 
 
 def _build_consistency_input(
     workspace: Path,
     context: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     draft_path = workspace / "rule-analysis.input.json"
     if not draft_path.is_file():
@@ -5417,6 +7318,13 @@ def _build_consistency_input(
         context,
         workspace,
     )
+    baseline = (
+        _load_baseline_snapshot(manifest)
+        if manifest
+        and str(manifest.get("analysis_mode") or "initial")
+        in BASELINE_ANALYSIS_MODES
+        else {}
+    )
     normalized, _, normalize_errors, _ = _normalize_rule_analysis(
         merged,
         merged_context,
@@ -5426,7 +7334,15 @@ def _build_consistency_input(
     errors = [*image_errors, *normalize_errors]
     if errors:
         return {}, errors
-    return _consistency_payload(normalized, context), []
+    return (
+        _consistency_payload(
+            normalized,
+            context,
+            manifest=manifest,
+            baseline=baseline or None,
+        ),
+        [],
+    )
 
 
 def _maybe_prepare_consistency_input(
@@ -5441,7 +7357,11 @@ def _maybe_prepare_consistency_input(
         for stage in required
     ):
         return False, []
-    payload, errors = _build_consistency_input(workspace, context)
+    payload, errors = _build_consistency_input(
+        workspace,
+        context,
+        manifest,
+    )
     if errors:
         return False, errors
     _write_consistency_input(
@@ -5479,6 +7399,15 @@ def _write_consistency_input(
         + "\n\n生成本地候选 JSON 后，先运行 `rules_skill.py validate --workspace "
         + "<workspace> --input <candidate.json> --kind consistency`，通过后再 "
         + "`submit`。\n"
+        + (
+            "\n\n## 增量复核约束\n\n"
+            + "输入是增量复核：`baseline_issues` 中已有问题不得原样重复输出。"
+            + "新增问题必须关联 `changed_rule_ids` 中的规则并填写 "
+            + "`change_reason`；修改既有问题必须填写 `supersedes_fingerprint` "
+            + "和 `change_reason`；无实质变化时保持已有结论。\n"
+            if payload.get("mode") == "incremental"
+            else ""
+        )
         + "\n\n## 本次规则输入\n\n```json\n"
         + _compact_json(payload)
         + "\n```\n"
@@ -5512,7 +7441,7 @@ def cmd_prepare_consistency(args: argparse.Namespace) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    payload, errors = _build_consistency_input(workspace, context)
+    payload, errors = _build_consistency_input(workspace, context, manifest)
     if errors:
         _set_stage(manifest, "consistency", "failed")
         _save_manifest(manifest_path, manifest)
@@ -5725,6 +7654,12 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         _print({"ingested": False, "errors": errors})
         return 2
     payload["input_sha256"] = str(source.get("input_sha256") or "")
+    for carry_key in (
+        "baseline_sha256",
+        "resolved_issue_fingerprints",
+    ):
+        if carry_key in source:
+            payload[carry_key] = source[carry_key]
     output_name = "consistency.scan.json"
     _write_json(workspace / output_name, payload)
     _record_stage_artifacts(
@@ -5758,6 +7693,63 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
         payload,
         confirmations,
     )
+    try:
+        baseline = _load_baseline_snapshot(manifest)
+        normalized_draft = _load_json(workspace / "rule-analysis.json")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        baseline = {}
+        normalized_draft = {}
+        errors = [str(exc)]
+    else:
+        errors = []
+    image_changes = (
+        _baseline_image_changes(workspace, baseline)
+        if baseline
+        else {}
+    )
+    if baseline:
+        errors.extend(
+            _validate_baseline_issue_diff(
+                manifest,
+                baseline,
+                normalized_draft,
+                question_bundle.get("issues") or [],
+                image_changes,
+            )
+        )
+    if errors:
+        _remove_files(
+            workspace,
+            (
+                "consistency.scan.json",
+                "待确认问题清单.json",
+                "待确认问题清单.xlsx",
+                "评审建议.json",
+                "版本对比.json",
+            ),
+        )
+        manifest["package_status"] = "incomplete"
+        _set_stage(manifest, "consistency", "failed")
+        _set_stage(manifest, "validate", "pending")
+        _set_stage(manifest, "finalize", "pending")
+        _save_manifest(manifest_path, manifest)
+        _print({"ingested": False, "errors": errors})
+        return 2
+    if baseline:
+        try:
+            raw_draft = _load_json(workspace / "rule-analysis.input.json")
+        except (OSError, ValueError, json.JSONDecodeError):
+            raw_draft = normalized_draft
+        comparison = _build_version_diff(
+            manifest,
+            baseline,
+            normalized_draft,
+            question_bundle.get("issues") or [],
+            raw_draft,
+            image_changes,
+        )
+        _write_json(workspace / "版本对比.json", comparison)
+    _write_baseline_snapshot(workspace, manifest, question_bundle)
     _record_stage_artifacts(
         manifest,
         "consistency",
@@ -5766,6 +7758,7 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
             "待确认问题清单.json",
             "待确认问题清单.xlsx",
             "评审建议.json",
+            "版本对比.json",
         ),
     )
     _save_manifest(manifest_path, manifest)
@@ -5784,7 +7777,7 @@ def cmd_ingest_consistency(args: argparse.Namespace) -> int:
 
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
-        _, _ = _load_manifest(args.workspace)
+        _, manifest = _load_manifest(args.workspace)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -5811,6 +7804,19 @@ def cmd_validate(args: argparse.Namespace) -> int:
     errors: list[str] = []
     warnings: list[str] = []
     details: dict[str, Any] = {}
+    analysis_mode = str(manifest.get("analysis_mode") or "initial")
+    if analysis_mode == "review" and kind in {
+        "combined",
+        "rule_analysis",
+        "chunks",
+    }:
+        errors.append(
+            "review mode accepts BaselineReviewPatch only"
+        )
+    if kind == "baseline_review" and analysis_mode != "review":
+        errors.append(
+            "BaselineReviewPatch requires analysis_mode=review"
+        )
     try:
         if kind == "consistency":
             source = _load_json(workspace / "consistency.input.json")
@@ -5841,6 +7847,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 confirmation_context,
                 confirmations,
                 payload,
+                manifest=manifest,
             )
             errors.extend(patch_errors)
             warnings.extend(patch_warnings)
@@ -5853,9 +7860,47 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 "added_rules": len(added_ids),
                 "removed_rules": len(removed_ids),
             }
+        elif kind == "baseline_review":
+            context = _load_json(workspace / "context.json")
+            baseline = _load_baseline_snapshot(manifest)
+            if not baseline:
+                errors.append("active baseline snapshot is required")
+            else:
+                (
+                    _,
+                    normalized,
+                    _,
+                    patch_errors,
+                    patch_warnings,
+                    update_ids,
+                    added_ids,
+                    removed_ids,
+                    resolved_fingerprints,
+                ) = _prepare_baseline_review_patch(
+                    workspace,
+                    manifest,
+                    baseline,
+                    context,
+                    payload,
+                )
+                errors.extend(patch_errors)
+                warnings.extend(patch_warnings)
+                details = {
+                    "rules": len(normalized.get("rules") or []),
+                    "updated_rules": len(update_ids),
+                    "added_rules": len(added_ids),
+                    "removed_rules": len(removed_ids),
+                    "resolved_issues": len(resolved_fingerprints),
+                }
         elif kind in {"rule_analysis", "combined"}:
             context = _load_json(workspace / "context.json")
             confirmations = _load_confirmations(workspace)
+            baseline = (
+                _load_baseline_snapshot(manifest)
+                if str(manifest.get("analysis_mode") or "initial")
+                in BASELINE_ANALYSIS_MODES
+                else {}
+            )
             draft = (
                 payload
                 if kind == "rule_analysis"
@@ -5889,15 +7934,40 @@ def cmd_validate(args: argparse.Namespace) -> int:
                     )
                     errors.extend(image_errors)
             if isinstance(draft, dict):
+                id_state = (
+                    {
+                        "next_rule_seq": max(
+                            int(manifest.get("next_rule_seq") or 1),
+                            _next_numeric_id(
+                                baseline.get("rules") or [],
+                                "BR",
+                            ),
+                        )
+                    }
+                    if baseline
+                    else None
+                )
                 normalized, _, normalize_errors, normalize_warnings = (
                     _normalize_rule_analysis(
                         draft,
                         context,
                         confirmations,
+                        enforce_sequential_ids=baseline is None,
+                        baseline=baseline or None,
+                        id_state=id_state,
                     )
                 )
                 errors.extend(normalize_errors)
                 warnings.extend(normalize_warnings)
+                if baseline and not errors:
+                    errors.extend(
+                        _validate_baseline_analysis(
+                            draft,
+                            normalized,
+                            baseline,
+                            check_issues=False,
+                        )
+                    )
                 details = {
                     "rules": len(normalized.get("rules") or []),
                     "questions": len(normalized.get("questions") or []),
@@ -6253,6 +8323,17 @@ def _issue_kind_bucket(kind: str) -> str:
     return kind
 
 
+def _issue_with_change_fields(
+    payload: dict[str, Any],
+    source: dict[str, Any],
+) -> dict[str, Any]:
+    for key in ("change_reason", "supersedes_fingerprint"):
+        value = str(source.get(key) or "").strip()
+        if value:
+            payload[key] = value
+    return payload
+
+
 def _issue_fingerprint(
     kind: str,
     text: str,
@@ -6313,6 +8394,9 @@ def _issue_source_location(item: dict[str, Any]) -> str:
 def _collect_question_issues(
     workspace: Path,
     consistency: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
     draft_path = workspace / "rule-analysis.json"
@@ -6332,7 +8416,7 @@ def _collect_question_issues(
         related = [str(value) for value in item.get("related_rule_ids") or []]
         source = str(item.get("source") or "rule_analysis")
         issues.append(
-            {
+            _issue_with_change_fields({
                 "kind": "question",
                 "text": text,
                 "reason": str(item.get("reason") or ""),
@@ -6349,7 +8433,7 @@ def _collect_question_issues(
                     related,
                     source,
                 ),
-            }
+            }, item)
         )
 
     for item in draft.get("conflicts") or []:
@@ -6362,7 +8446,7 @@ def _collect_question_issues(
         severity = str(item.get("severity") or "")
         source = "rule_analysis"
         issues.append(
-            {
+            _issue_with_change_fields({
                 "kind": "conflict",
                 "text": text,
                 "reason": f"{item.get('kind') or 'other'} / {severity}".strip(" /"),
@@ -6379,7 +8463,7 @@ def _collect_question_issues(
                     related,
                     source,
                 ),
-            }
+            }, item)
         )
 
     for item in draft.get("gaps") or []:
@@ -6401,7 +8485,7 @@ def _collect_question_issues(
                 and dimension in BLOCKING_GAP_DIMENSIONS
             )
         issues.append(
-            {
+            _issue_with_change_fields({
                 "kind": "gap",
                 "gap_kind": gap_kind,
                 "text": text,
@@ -6415,7 +8499,7 @@ def _collect_question_issues(
                 "related_rule_ids": related,
                 "blocking": blocking,
                 "fingerprint": _issue_fingerprint("gap", text, related, source),
-            }
+            }, item)
         )
 
     for item in consistency.get("questions") or []:
@@ -6427,7 +8511,7 @@ def _collect_question_issues(
         related = [str(value) for value in item.get("related_rule_ids") or []]
         source = "consistency"
         issues.append(
-            {
+            _issue_with_change_fields({
                 "kind": "question",
                 "text": text,
                 "reason": str(item.get("reason") or ""),
@@ -6444,7 +8528,7 @@ def _collect_question_issues(
                     related,
                     source,
                 ),
-            }
+            }, item)
         )
 
     for item in consistency.get("conflicts") or []:
@@ -6457,7 +8541,7 @@ def _collect_question_issues(
         severity = str(item.get("severity") or "")
         source = "consistency"
         issues.append(
-            {
+            _issue_with_change_fields({
                 "kind": "conflict",
                 "text": text,
                 "reason": str(item.get("reason") or ""),
@@ -6474,7 +8558,7 @@ def _collect_question_issues(
                     related,
                     source,
                 ),
-            }
+            }, item)
         )
 
     try:
@@ -6601,8 +8685,52 @@ def _collect_question_issues(
             str(item["text"]),
         ),
     )
-    for index, item in enumerate(ordered, start=1):
-        item["id"] = f"Q-{index:02d}"
+    baseline_issues = (
+        {
+            str(item.get("fingerprint") or ""): item
+            for item in (baseline or {}).get("issues") or []
+            if isinstance(item, dict) and item.get("fingerprint")
+        }
+        if baseline
+        else {}
+    )
+    baseline_mode = bool(manifest and baseline)
+    if baseline_mode:
+        next_issue_seq = max(
+            int((manifest or {}).get("next_issue_seq") or 1),
+            _next_numeric_id((baseline or {}).get("issues") or [], "Q"),
+        )
+        used_issue_ids: set[str] = set()
+        for item in ordered:
+            fingerprint = str(item.get("fingerprint") or "")
+            supersedes = str(
+                item.get("supersedes_fingerprint") or ""
+            ).strip()
+            previous = baseline_issues.get(fingerprint) or (
+                baseline_issues.get(supersedes) if supersedes else None
+            )
+            previous_id = str((previous or {}).get("id") or "")
+            if previous_id and previous_id not in used_issue_ids:
+                item["id"] = previous_id
+                if (
+                    previous
+                    and previous.get("fingerprint")
+                    and previous.get("fingerprint") != fingerprint
+                ):
+                    item["previous_fingerprint"] = str(
+                        previous.get("fingerprint")
+                    )
+            else:
+                while f"Q-{next_issue_seq:02d}" in used_issue_ids:
+                    next_issue_seq += 1
+                item["id"] = f"Q-{next_issue_seq:02d}"
+                next_issue_seq += 1
+            used_issue_ids.add(str(item["id"]))
+        if manifest is not None:
+            manifest["next_issue_seq"] = next_issue_seq
+    else:
+        for index, item in enumerate(ordered, start=1):
+            item["id"] = f"Q-{index:02d}"
 
     rules_by_id: dict[str, dict[str, Any]] = {
         str(rule.get("rule_id") or ""): rule
@@ -6843,7 +8971,71 @@ def _write_question_bundle(
     consistency: dict[str, Any],
     confirmations: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    issues = _collect_question_issues(workspace, consistency)
+    try:
+        baseline = _load_baseline_snapshot(manifest)
+        identity_baseline = (
+            _load_current_baseline_snapshot(manifest) or baseline
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        baseline = {}
+        identity_baseline = {}
+    issues = _collect_question_issues(
+        workspace,
+        consistency,
+        manifest=manifest,
+        baseline=identity_baseline,
+    )
+    resolved_fingerprints = {
+        str(value)
+        for value in consistency.get("resolved_issue_fingerprints") or []
+        if str(value).strip()
+    }
+    if resolved_fingerprints:
+        issues = [
+            item
+            for item in issues
+            if str(item.get("fingerprint") or "")
+            not in resolved_fingerprints
+        ]
+    if (
+        baseline
+        and str(manifest.get("analysis_mode") or "initial")
+        in BASELINE_ANALYSIS_MODES
+    ):
+        baseline_issue_fingerprints = {
+            str(item.get("fingerprint") or "")
+            for item in baseline.get("issues") or []
+            if isinstance(item, dict)
+        }
+        try:
+            normalized_draft = _load_json(workspace / "rule-analysis.json")
+            changed_rule_ids = set(
+                _changed_rule_ids(baseline, normalized_draft)
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            changed_rule_ids = set()
+        image_changes = _baseline_image_changes(workspace, baseline)
+        for item in issues:
+            fingerprint = str(item.get("fingerprint") or "")
+            if (
+                fingerprint in baseline_issue_fingerprints
+                or item.get("supersedes_fingerprint")
+                or str(item.get("change_reason") or "").strip()
+            ):
+                continue
+            if item.get("kind") == "image":
+                image_id = str(item.get("source") or "")
+                item["change_reason"] = image_changes.get(
+                    image_id,
+                    "图片评审未决状态发生变化",
+                )
+                continue
+            related = {
+                str(value)
+                for value in item.get("related_rule_ids") or []
+            }
+            if related & changed_rule_ids:
+                item["change_reason"] = "相关规则在本轮发生变化"
     if confirmations is None:
         confirmations = _load_confirmations(workspace)
 
@@ -7059,6 +9251,13 @@ def _write_question_bundle(
                     str(item.get("fingerprint") or ""): item
                     for item in open_issues
                 }
+                existing_comparison: dict[str, Any] = {}
+                comparison_path = workspace / "版本对比.json"
+                if comparison_path.is_file():
+                    try:
+                        existing_comparison = _load_json(comparison_path)
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        existing_comparison = {}
                 comparison = {
                     "schema_version": 1,
                     "parent_version": previous.get("version_label"),
@@ -7076,6 +9275,17 @@ def _write_question_bundle(
                         for key in sorted(current_issues.keys() & previous_issues.keys())
                     ],
                 }
+                for carry_key in (
+                    "schema_version",
+                    "mode",
+                    "parent_analysis_id",
+                    "current_analysis_id",
+                    "baseline_sha256",
+                    "rules",
+                    "issues",
+                ):
+                    if carry_key in existing_comparison:
+                        comparison[carry_key] = existing_comparison[carry_key]
                 _write_json(workspace / "版本对比.json", comparison)
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
@@ -7412,11 +9622,424 @@ def _filter_confirmed_issues(
     return filtered
 
 
+def _prepare_baseline_review_patch(
+    workspace: Path,
+    manifest: dict[str, Any],
+    baseline: dict[str, Any],
+    context: dict[str, Any],
+    patch: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, Any],
+    list[str],
+    list[str],
+    list[str],
+    list[str],
+    list[str],
+    list[str],
+]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    if patch.get("schema_version") != 1:
+        errors.append("schema_version must be 1")
+    if str(patch.get("context_id") or "") != str(
+        context.get("context_id") or ""
+    ):
+        errors.append("patch context_id does not match collected context")
+    if str(patch.get("baseline_sha256") or "") != str(
+        baseline.get("baseline_sha256") or ""
+    ):
+        errors.append("patch baseline_sha256 does not match active baseline")
+    rule_changes = patch.get("rule_changes")
+    issue_changes = patch.get("issue_changes")
+    if not isinstance(rule_changes, list):
+        errors.append("rule_changes must be an array")
+        rule_changes = []
+    if not isinstance(issue_changes, list):
+        errors.append("issue_changes must be an array")
+        issue_changes = []
+    if errors:
+        return {}, {}, {}, errors, warnings, [], [], [], []
+
+    baseline_draft = baseline.get("draft") or {}
+    draft = {
+        "schema_version": 1,
+        "context_id": str(context.get("context_id") or ""),
+        "summary": str(baseline_draft.get("summary") or ""),
+        "rules": [
+            json.loads(json.dumps(item, ensure_ascii=False))
+            for item in baseline.get("rules") or []
+            if isinstance(item, dict)
+        ],
+        "questions": json.loads(
+            json.dumps(
+                baseline_draft.get("questions") or [],
+                ensure_ascii=False,
+            )
+        ),
+        "gaps": json.loads(
+            json.dumps(
+                baseline_draft.get("gaps") or [],
+                ensure_ascii=False,
+            )
+        ),
+        "conflicts": json.loads(
+            json.dumps(
+                baseline_draft.get("conflicts") or [],
+                ensure_ascii=False,
+            )
+        ),
+        "removed_rules": [],
+        "resolved_issues": [],
+    }
+    baseline_rules = {
+        str(item.get("rule_id") or ""): item
+        for item in draft["rules"]
+        if item.get("rule_id")
+    }
+    removed_ids: list[str] = []
+    update_ids: list[str] = []
+    added_ids: list[str] = []
+    for index, change in enumerate(rule_changes):
+        if not isinstance(change, dict):
+            errors.append(f"rule_changes[{index}] must be an object")
+            continue
+        action = str(change.get("action") or "")
+        rule_id = str(change.get("rule_id") or "").strip()
+        reason = str(change.get("change_reason") or "").strip()
+        if action not in {"add", "modify", "remove"}:
+            errors.append(
+                f"rule_changes[{index}].action is unsupported: {action!r}"
+            )
+            continue
+        if not reason:
+            errors.append(
+                f"rule_changes[{index}].change_reason is required"
+            )
+            continue
+        if action == "add":
+            if rule_id:
+                errors.append(
+                    f"rule_changes[{index}] add must omit rule_id"
+                )
+                continue
+            rule = change.get("rule")
+            if not isinstance(rule, dict):
+                errors.append(
+                    f"rule_changes[{index}].rule is required for add"
+                )
+                continue
+            cloned = json.loads(json.dumps(rule, ensure_ascii=False))
+            cloned.pop("rule_id", None)
+            cloned["change_reason"] = reason
+            draft["rules"].append(cloned)
+            added_ids.append("(assigned)")
+            continue
+        if rule_id not in baseline_rules:
+            errors.append(
+                f"rule_changes[{index}] references unknown baseline rule: "
+                f"{rule_id or '(empty)'}"
+            )
+            continue
+        if baseline_rules[rule_id].get("image_id"):
+            errors.append(
+                f"rule_changes[{index}] cannot modify/resolve image-derived "
+                f"rule in same-bundle review: {rule_id}"
+            )
+            continue
+        if action == "remove":
+            if rule_id in removed_ids:
+                errors.append(
+                    f"rule_changes[{index}] duplicates removal: {rule_id}"
+                )
+                continue
+            draft["rules"] = [
+                item
+                for item in draft["rules"]
+                if str(item.get("rule_id") or "") != rule_id
+            ]
+            draft["removed_rules"].append(
+                {
+                    "rule_id": rule_id,
+                    "change_reason": reason,
+                }
+            )
+            removed_ids.append(rule_id)
+            continue
+        if rule_id in update_ids:
+            errors.append(
+                f"rule_changes[{index}] duplicates modification: {rule_id}"
+            )
+            continue
+        rule = change.get("rule")
+        if not isinstance(rule, dict):
+            errors.append(
+                f"rule_changes[{index}].rule is required for modify"
+            )
+            continue
+        cloned = json.loads(json.dumps(rule, ensure_ascii=False))
+        cloned["rule_id"] = rule_id
+        cloned["change_reason"] = reason
+        for rule_index, current in enumerate(draft["rules"]):
+            if str(current.get("rule_id") or "") == rule_id:
+                draft["rules"][rule_index] = cloned
+                break
+        update_ids.append(rule_id)
+
+    baseline_issues = {
+        str(item.get("fingerprint") or ""): item
+        for item in baseline.get("issues") or []
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
+    resolved_fingerprints: list[str] = []
+    for index, change in enumerate(issue_changes):
+        if not isinstance(change, dict):
+            errors.append(f"issue_changes[{index}] must be an object")
+            continue
+        action = str(change.get("action") or "")
+        kind = str(change.get("kind") or "")
+        fingerprint = str(change.get("fingerprint") or "").strip()
+        reason = str(change.get("change_reason") or "").strip()
+        if action not in {"add", "modify", "resolve"}:
+            errors.append(
+                f"issue_changes[{index}].action is unsupported: {action!r}"
+            )
+            continue
+        if kind not in {"question", "gap", "conflict"}:
+            errors.append(
+                f"issue_changes[{index}].kind is unsupported: {kind!r}"
+            )
+            continue
+        if not reason:
+            errors.append(
+                f"issue_changes[{index}].change_reason is required"
+            )
+            continue
+        if action in {"modify", "resolve"}:
+            if not fingerprint:
+                errors.append(
+                    f"issue_changes[{index}].fingerprint is required for "
+                    f"{action}"
+                )
+                continue
+            if fingerprint not in baseline_issues:
+                errors.append(
+                    f"issue_changes[{index}] references unknown baseline issue: "
+                    f"{fingerprint}"
+                )
+                continue
+            if fingerprint in resolved_fingerprints:
+                errors.append(
+                    f"issue_changes[{index}] duplicates resolution: "
+                    f"{fingerprint}"
+                )
+                continue
+            resolved_fingerprints.append(fingerprint)
+            draft["resolved_issues"].append(
+                {
+                    "fingerprint": fingerprint,
+                    "change_reason": reason,
+                }
+            )
+        if action == "resolve":
+            continue
+        issue = change.get("issue")
+        if not isinstance(issue, dict):
+            errors.append(
+                f"issue_changes[{index}].issue is required for {action}"
+            )
+            continue
+        cloned_issue = json.loads(json.dumps(issue, ensure_ascii=False))
+        cloned_issue["change_reason"] = reason
+        if action == "modify":
+            cloned_issue["supersedes_fingerprint"] = fingerprint
+        if kind == "question":
+            draft["questions"].append(cloned_issue)
+        elif kind == "gap":
+            draft["gaps"].append(cloned_issue)
+        else:
+            draft["conflicts"].append(cloned_issue)
+
+    if errors:
+        return (
+            draft,
+            {},
+            {},
+            errors,
+            warnings,
+            update_ids,
+            added_ids,
+            removed_ids,
+            resolved_fingerprints,
+        )
+
+    merged_draft, merged_context, _, image_errors = (
+        _merge_image_candidates(
+            draft,
+            context,
+            workspace,
+        )
+    )
+    if image_errors:
+        errors.extend(image_errors)
+    id_state = {
+        "next_rule_seq": max(
+            int(manifest.get("next_rule_seq") or 1),
+            _next_numeric_id(baseline.get("rules") or [], "BR"),
+        )
+    }
+    normalized, evidence, normalize_errors, normalize_warnings = (
+        _normalize_rule_analysis(
+            merged_draft,
+            merged_context,
+            enforce_sequential_ids=False,
+            baseline=baseline,
+            id_state=id_state,
+        )
+    )
+    errors.extend(normalize_errors)
+    warnings.extend(normalize_warnings)
+    if not errors:
+        errors.extend(
+            _validate_baseline_analysis(
+                merged_draft,
+                normalized,
+                baseline,
+                check_issues=False,
+            )
+        )
+    if not errors:
+        manifest["next_rule_seq"] = int(id_state["next_rule_seq"])
+        merged_draft["rules"] = normalized["rules"]
+    return (
+        merged_draft,
+        normalized,
+        evidence,
+        errors,
+        warnings,
+        update_ids,
+        added_ids,
+        removed_ids,
+        resolved_fingerprints,
+    )
+
+
+def cmd_ingest_baseline_review(args: argparse.Namespace) -> int:
+    try:
+        manifest_path, manifest = _load_manifest(args.workspace)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if str(manifest.get("analysis_mode") or "initial") != "review":
+        print(
+            "BaselineReviewPatch requires `start --mode review`",
+            file=sys.stderr,
+        )
+        return 2
+    message = _committed_baseline_write_error(
+        manifest,
+        "baseline-review",
+    )
+    if message:
+        print(message, file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser().resolve()
+    try:
+        context = _load_json(workspace / "context.json")
+        baseline = _load_baseline_snapshot(manifest)
+        patch = _load_json(Path(args.input).expanduser())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not baseline:
+        print("baseline review requires an active baseline snapshot", file=sys.stderr)
+        return 2
+
+    (
+        merged_draft,
+        normalized,
+        evidence,
+        errors,
+        warnings,
+        update_ids,
+        added_ids,
+        removed_ids,
+        resolved_fingerprints,
+    ) = _prepare_baseline_review_patch(
+        workspace,
+        manifest,
+        baseline,
+        context,
+        patch,
+    )
+    _write_json(
+        workspace / "diagnostics.json",
+        {
+            "valid": not errors,
+            "errors": errors,
+            "warnings": warnings,
+            "stage": "baseline_review",
+        },
+    )
+    if errors:
+        manifest["package_status"] = "incomplete"
+        _set_stage(manifest, "rule_analysis", "failed")
+        _save_manifest(manifest_path, manifest)
+        _print({"ingested": False, "errors": errors})
+        return 2
+
+    _write_json(workspace / "baseline-review.patch.json", patch)
+    _write_json(workspace / "rule-analysis.input.json", merged_draft)
+    _write_json(workspace / "rule-analysis.json", normalized)
+    _write_json(workspace / "evidence.json", evidence)
+    _record_stage_artifacts(
+        manifest,
+        "rule_analysis",
+        workspace,
+        (
+            "baseline-review.patch.json",
+            "rule-analysis.input.json",
+            "rule-analysis.json",
+            "evidence.json",
+            "diagnostics.json",
+        ),
+    )
+    _invalidate_rule_results(
+        workspace,
+        manifest,
+        stages=("consistency", "validate", "finalize"),
+    )
+    _set_stage(manifest, "rule_analysis", "complete")
+    manifest["resolved_issue_fingerprints"] = resolved_fingerprints
+    consistency_prepared, consistency_errors = (
+        _maybe_prepare_consistency_input(workspace, manifest, context)
+    )
+    _save_manifest(manifest_path, manifest)
+    _print(
+        {
+            "ingested": True,
+            "kind": "baseline_review",
+            "rules": len(normalized.get("rules") or []),
+            "updated_rules": len(update_ids),
+            "added_rules": len(added_ids),
+            "removed_rules": len(removed_ids),
+            "resolved_issues": len(resolved_fingerprints),
+            "consistency_input_prepared": consistency_prepared,
+            "consistency_prepare_errors": consistency_errors,
+            "next_stage": _next_stage(manifest),
+        }
+    )
+    return 0
+
+
 def _prepare_rule_patch(
     base: dict[str, Any],
     confirmation_context: dict[str, Any],
     confirmations: dict[str, Any],
     patch: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None = None,
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -7549,12 +10172,31 @@ def _prepare_rule_patch(
             confirmations,
         ),
     }
+    confirmation_baseline = (
+        _load_baseline_snapshot(manifest) if manifest else {}
+    )
+    confirmation_id_state = (
+        {
+            "next_rule_seq": max(
+                int(manifest.get("next_rule_seq") or 1),
+                _next_numeric_id(
+                    confirmation_baseline.get("rules") or [],
+                    "BR",
+                ),
+            )
+        }
+        if confirmation_baseline
+        else None
+    )
     normalized, evidence, normalize_errors, warnings = (
         _normalize_rule_analysis(
             merged_draft,
             confirmation_context,
             confirmations,
             enforce_sequential_ids=False,
+            baseline=confirmation_baseline or None,
+            id_state=confirmation_id_state,
+            reassign_unlisted_rule_ids=True,
         )
     )
     errors.extend(normalize_errors)
@@ -7747,12 +10389,29 @@ def cmd_ingest_rule_patch(args: argparse.Namespace) -> int:
             confirmations,
         ),
     }
+    confirmation_baseline = _load_baseline_snapshot(manifest)
+    confirmation_id_state = (
+        {
+            "next_rule_seq": max(
+                int(manifest.get("next_rule_seq") or 1),
+                _next_numeric_id(
+                    confirmation_baseline.get("rules") or [],
+                    "BR",
+                ),
+            )
+        }
+        if confirmation_baseline
+        else None
+    )
     normalized, evidence, normalize_errors, warnings = (
         _normalize_rule_analysis(
             merged_draft,
             confirmation_context,
             confirmations,
             enforce_sequential_ids=False,
+            baseline=confirmation_baseline or None,
+            id_state=confirmation_id_state,
+            reassign_unlisted_rule_ids=True,
         )
     )
     errors.extend(normalize_errors)
@@ -7831,12 +10490,41 @@ def cmd_ingest_rule_patch(args: argparse.Namespace) -> int:
         stages=("consistency", "validate", "finalize"),
     )
     _set_stage(manifest, "rule_analysis", "complete")
+    if confirmation_id_state is not None:
+        manifest["next_rule_seq"] = int(
+            confirmation_id_state["next_rule_seq"]
+        )
     manifest["confirmation_patch"] = {
         "status": "applied",
         "updated_rules": len(update_ids),
         "added_rules": len(added_ids),
         "removed_rules": len(removed_ids),
     }
+    resolved_fingerprints = {
+        str(value)
+        for value in manifest.get("resolved_issue_fingerprints") or []
+        if str(value).strip()
+    }
+    resolved_reasons = {
+        str(key): str(value)
+        for key, value in (
+            manifest.get("resolved_issue_reasons") or {}
+        ).items()
+        if str(key).strip()
+    }
+    for item in _confirmed_answers(confirmations):
+        fingerprint = str(item.get("fingerprint") or "").strip()
+        if not fingerprint:
+            continue
+        resolved_fingerprints.add(fingerprint)
+        answer = _confirmation_answer_text(item)
+        if answer:
+            resolved_reasons[fingerprint] = f"已确认：{answer[:400]}"
+    manifest["resolved_issue_fingerprints"] = sorted(
+        resolved_fingerprints
+    )
+    if resolved_reasons:
+        manifest["resolved_issue_reasons"] = resolved_reasons
     _save_manifest(manifest_path, manifest)
     context = _load_json(workspace / "context.json")
     consistency_input_prepared, consistency_prepare_errors = (
@@ -8369,6 +11057,12 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     merged_draft, merged_context, image_evidence, image_errors = (
         _merge_image_candidates(draft, context, workspace)
     )
+    finalize_baseline = (
+        _load_baseline_snapshot(manifest)
+        if str(manifest.get("analysis_mode") or "initial")
+        in BASELINE_ANALYSIS_MODES
+        else {}
+    )
     normalized, evidence, errors, warnings = _normalize_rule_analysis(
         merged_draft,
         merged_context,
@@ -8387,7 +11081,12 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         image_id = str((item.get("image") or {}).get("image_id") or "")
         item["derived_rule_ids"] = evidence_by_image.get(image_id, [])
     image_incomplete = bool(_unresolved_image_reasons(image_evidence))
-    current_consistency = _consistency_payload(normalized, context)
+    current_consistency = _consistency_payload(
+        normalized,
+        context,
+        manifest=manifest,
+        baseline=finalize_baseline or None,
+    )
     current_consistency_hash = _consistency_input_hash(current_consistency)
     try:
         prepared_consistency = _load_json(workspace / "consistency.input.json")
@@ -8560,6 +11259,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         "finalize",
         "complete" if package_status in {"complete", "archived"} else "incomplete",
     )
+    _write_baseline_snapshot(workspace, manifest, question_bundle)
     _save_manifest(manifest_path, manifest)
     _print(
         {
@@ -8633,6 +11333,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="re-collect an existing analysis",
     )
+    start.add_argument(
+        "--mode",
+        choices=sorted(START_MODES),
+        default="auto",
+        help=(
+            "analysis mode: auto reuses an identical bundle, review creates "
+            "a baseline patch run, full forces baseline-aware recalculation"
+        ),
+    )
+    start.add_argument(
+        "--reason",
+        help="required reason when forcing full recalculation of the same bundle",
+    )
     start.set_defaults(handler=cmd_start)
 
     submit = commands.add_parser(
@@ -8653,13 +11366,17 @@ def build_parser() -> argparse.ArgumentParser:
             "combined",
             "rule_analysis",
             "rule_patch",
+            "baseline_review",
             "images",
             "consistency",
             "chunks",
             "review",
         ),
         default="auto",
-        help="submission kind; auto detects from JSON, including rule_patch",
+        help=(
+            "submission kind; auto detects from JSON, including rule_patch "
+            "and baseline_review"
+        ),
     )
     submit.add_argument(
         "--no-auto-review",
@@ -8676,8 +11393,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--input",
         required=True,
         help=(
-            "candidate rule-analysis, rule_patch, combined, images, "
-            "or consistency JSON"
+            "candidate rule-analysis, rule_patch, baseline_review, "
+            "combined, images, or consistency JSON"
         ),
     )
     validate.add_argument(
@@ -8686,6 +11403,7 @@ def build_parser() -> argparse.ArgumentParser:
             "auto",
             "rule_analysis",
             "rule_patch",
+            "baseline_review",
             "combined",
             "images",
             "consistency",
