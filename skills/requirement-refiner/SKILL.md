@@ -1,5 +1,10 @@
 ---
 name: requirement-refiner
+version: 1.0.0
+display_name: 需求规则分析与定稿
+display_name_en: Requirement Rule Analysis and Finalization
+description_zh: 从需求文档 URL 或本地文档生成可评审的业务规则、待确认问题和最终规则，支持少量问题确认定稿或需求修订后重算。
+description_en: Generate reviewable business rules, confirmation questions, and final rules from requirement document URLs or local files, supporting confirmation-based finalization for small issue sets or recalculation after requirement revisions.
 description: 从需求文档 URL 或本地文档生成可评审的业务规则、待确认问题和最终规则，支持少量问题确认定稿或需求修订后重算。
 ---
 
