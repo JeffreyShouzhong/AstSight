@@ -4336,6 +4336,7 @@ def _start_order_workspace(
     tmp_path: Path,
     *,
     question_count: int = 1,
+    question_blocking: bool | None = None,
     draft_gaps: list[dict] | None = None,
     suggested_resolution: str = "",
 ) -> tuple[Path, Path, dict, dict, Path]:
@@ -4361,8 +4362,9 @@ def _start_order_workspace(
     section = next(
         item for item in document["sections"] if item["text"].strip()
     )
-    questions = [
-        {
+    questions = []
+    for index in range(1, question_count + 1):
+        question = {
             "id": f"Q-{index:02d}",
             "text": f"金额口径问题 {index}？",
             "reason": "需求未说明金额口径。",
@@ -4371,8 +4373,9 @@ def _start_order_workspace(
             "related_rule_ids": [],
             "suggested_resolution": suggested_resolution,
         }
-        for index in range(1, question_count + 1)
-    ]
+        if question_blocking is not None:
+            question["blocking"] = question_blocking
+        questions.append(question)
     draft = {
         "schema_version": 1,
         "context_id": context["context_id"],
@@ -5399,6 +5402,30 @@ def test_confirm_keeps_legacy_answer_column_compatibility(
     assert recorded["answers"][0]["confirmation_status"] == "confirmed"
     assert recorded["answers"][0]["answer"] == "金额包含运费。"
     assert recorded["source_input"]["file_name"] == "legacy-questions.xlsx"
+
+
+def test_confirm_rejects_nonstandard_xlsx_headers(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    project, workspace, _, _, _ = _start_order_workspace(tmp_path)
+    rows = module._read_xlsx_rows(workspace / "待确认问题清单.xlsx")
+    headers = list(rows[0])
+    headers[headers.index("备注")] = "修改说明"
+    bad_path = tmp_path / "renamed-headers.xlsx"
+    module._write_xlsx_rows(bad_path, headers, rows[1:])
+
+    rejected = run_cli(
+        "confirm",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(bad_path),
+        cwd=project,
+    )
+    assert rejected.returncode == 2
+    assert "表头不符合脚本模板" in rejected.stderr
+    assert not (workspace / "确认记录.json").exists()
 
 
 def test_mixed_confirmed_and_deferred_rows_only_patch_confirmed(
@@ -7880,5 +7907,70 @@ def test_collect_uses_preflight_image_payload_without_second_fetch(
     assert (
         workspace / collected["local_path"]
     ).read_bytes() == b"image-v1"
+
+
+def test_skill_contract_hash_ignores_docs_and_tracks_hard_contract(
+    tmp_path: Path,
+) -> None:
+    module = load_cli_module()
+    original_hash = module._skill_contract_hash()
+    original_root = module.SKILL_ROOT
+    try:
+        (tmp_path / "references").mkdir()
+        (tmp_path / "SKILL.md").write_text(
+            "wording-only change\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "references" / "rule-analysis-core.md").write_text(
+            "wording-only change\n",
+            encoding="utf-8",
+        )
+        module.SKILL_ROOT = tmp_path
+        assert module._skill_contract_hash() == original_hash
+
+        module.RULE_TYPES.add("__contract_probe__")
+        assert module._skill_contract_hash() != original_hash
+    finally:
+        module.SKILL_ROOT = original_root
+        module.RULE_TYPES.discard("__contract_probe__")
+
+
+def test_non_blocking_question_does_not_block_final_rules(
+    tmp_path: Path,
+) -> None:
+    project, workspace, _, _, _ = _start_order_workspace(
+        tmp_path,
+        question_count=1,
+        question_blocking=False,
+    )
+    normalized = json.loads(
+        (workspace / "rule-analysis.json").read_text(encoding="utf-8")
+    )
+    assert normalized["questions"][0]["blocking"] is False
+
+    question_bundle = json.loads(
+        (workspace / "待确认问题清单.json").read_text(encoding="utf-8")
+    )
+    assert len(question_bundle["issues"]) == 1
+    assert question_bundle["issues"][0]["blocking"] is False
+
+    recommendation = json.loads(
+        (workspace / "评审建议.json").read_text(encoding="utf-8")
+    )
+    assert recommendation["blocking_requirement_issue_count"] == 0
+    assert recommendation["recommended_mode"] == "complete"
+
+    finalized = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        cwd=project,
+    )
+    assert finalized.returncode == 0, finalized.stderr
+    finalized_payload = json.loads(finalized.stdout)
+    assert finalized_payload["package_status"] == "complete"
+    assert finalized_payload["final_rules"] is True
+    assert finalized_payload["open_issues"] == 1
+    assert finalized_payload["blocking_open_issues"] == 0
 
 

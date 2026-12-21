@@ -13,20 +13,23 @@
 - 脚本根据 `source_bundle_sha256` 选择模式；`full_with_baseline` 必须沿用未变规则的 `rule_id`，修改规则保留原 `rule_id` 并填写 `change_reason`，新规则省略 `rule_id`、由脚本分配，删除规则写入 `removed_rules`。
 - 基线问题通过 `supersedes_fingerprint` 表示修改；已解决但不再输出的基线问题写入 `resolved_issues`，每一项都必须带 `change_reason`。脚本会拒绝无解释的新增、删除或改号。
 
-## 固定规则粒度
+## 固定规则粒度（业务意图）
 
-- 字段删除或展示调整按字段逐条拆分；操作删除或新增按操作逐条拆分。
-- 表头顺序调整按连续字段段拆分，不逐列拆分。
-- 多章节重复出现的同类流程按章节分别保留，不跨章节合并；通过 `related_rule_ids` 或文本中的联动定位体现关系。
-- 每条规则只表达一个最小可判定约束（条件与结果），不得把多个独立字段、操作或决策塞进同一条规则。
-- 仅当单字段约束在同一 scope 下语义、阈值和证据完全相同时，才可按 E6 去重并标联动。
+- 一条规则对应一个完整业务意图：同一页面或章节内，围绕同一对象、同一业务动作、同一作用域和同一结果的多个字段、操作、触发条件或判定分支，合并为一条规则；枚举项写入 `text` 和/或 `constraints`。
+- 字段删除或展示调整：同一句或同一需求段落中共同执行同一展示动作的字段合并一条；不同页面、动作或作用域分别保留。
+- 操作删除或新增：同一页面、状态或列表区域中共同调整的一组操作合并一条；不同状态、页面或权限场景分别保留。
+- 表头顺序调整：一张表或一个导入/导出章节的完整字段顺序合并一条，按表中顺序列出全部字段，不按连续字段段拆成多条。
+- 校验流程：同一入口、同一查询键和同一判定链（触发 → 查重 → 重叠/状态判断 → 拒绝或放行）合并一条；不同入口或查询键分别保留，可复用规则用 `related_rule_ids` 关联。
+- 只有业务动作或结果不同、页面/章节/作用域不同、校验入口或查询键不同、独立权限/数据决策不同，或单条规则无法在 schema 限制内表达时才拆分；不得仅因同一句列出多个字段、操作、状态或分支而拆条。
+- 多章节出现同类业务意图时，不同入口或场景分别保留；仅重复说明同一事实时保留完整一条并标联动。
+- 合并必须受同一 `source.quote` 支持；跨 section 不得拼接 quote，应拆分并通过 `related_rule_ids` 或 `conflicts` 建立关系。
 
 ## 输入与来源
 
 - `context_id` 必须照抄输入；`rules[].type` 只允许 schema 的 7 类：`business_constraint`、`validation`、`calculation`、`state_transition`、`error_handling`、`data_consistency`、`other`。权限、安全、幂等、并发写入 `gaps[].check_dimension` 或 `impact`，不是 `type`。
 - `context.documents[]` 中 `include=false` 的内容（版本记录、背景、目录、附录）只能帮助理解或消歧，不得作为规则 `source`；术语表/名词解释必须先读，但引用仍来自 `include=true` 的 section。
 - `contract_model.operations[]` 只提供已知接口/字段摘要；`contract_model.gaps` 不得补成事实；不输出代码反推（CR）规则。
-- `rule_id` 可省略（框架按顺序分配 `BR-NN`）；提供时须从 `BR-01` 连续、不跳号、不重复。`related_rule_ids` / `affected_rule_ids` / `rule_ids` 只能引用本次实际输出的规则，引用不存在编号会被拒绝。
+- `rule_id` 在初次分析可省略（框架按输出顺序分配 `BR-NN`）；初次分析若提供，须从 `BR-01` 连续、不跳号、不重复。带基线分析必须沿用未变/修改规则的基线 `rule_id`，新规则省略 `rule_id`、由脚本从单调计数器分配，禁止重排或复用已删除编号。`related_rule_ids` / `affected_rule_ids` / `rule_ids` 只能引用本次实际输出的规则，引用不存在编号会被拒绝。
 - 单文档时规则 `source.doc` 与 `source.based_on.doc` 均可省略，框架自动补全唯一文档；多文档时必须显式填写。`source.kind=confirmed` 的主来源固定为 `确认记录.json`。
 - `source.section` 取输入 section 的 `path` 或 `number`；`source.quote` 必须是该 section 文本中的逐字连续片段（建议 10–120 字），不得拼接、改写或省略。
 - `authority` 只能是 `A` 或 `B`；`source.kind` 只能是 `explicit`、`inferred` 或 `confirmed`。
@@ -78,7 +81,7 @@
 - **E3 范围**：「所有/一律/必须/禁止/仅/任何」必须在 quote 出现；否则收窄到本节主语。
 - **E4 字段域**：同一 `field` 只能有一个值域；UI 标签与后端枚举分开，混用则产出 gap。
 - **E5 可执行**：`pattern` 只用于原文给出的正则；`max`/`min` 每字段只放一个阈值；`transition` 只能写同一字段的 `[迁移前, 迁移后]`；不要把 P95/P99、标签、示例、派生表达式混入 `values`。
-- **E6 去重**：完全相同的单字段约束在同一 scope 下保留一条并标联动；多章节重复流程按“固定规则粒度”分章保留；scope 不同则报 `cross_section` conflict。
+- **E6 去重**：业务意图、条件、作用域与证据完全相同的规则保留一条并标联动；不同入口/章节按“固定规则粒度（业务意图）”保留；scope 不同则报 `cross_section` conflict。
 - **E7 数字串与长度**：数字串必须说明「全部为数字」；长度必须说明计数单位、是否 `trim`、是否允许全角，缺失则降 B 并记 gap。
 - **E8 主体过滤**：计数、金额、聚合类规则必须写明归属谓词（如 `partner_id = 当前登录合伙人`）；仅在相邻规则写“本人”不算。
 - **E9 兜底完备**：缺失/非法值的兜底必须覆盖整个值域，漏状态或漏非整数都属于不完整，输出 gap。
@@ -126,16 +129,18 @@
 ## 阻塞判定
 
 - `blocking=true` 仅用于以下情形：核心业务口径不一致；状态流转、删除、权限、并发或幂等缺失；字段映射缺失导致校验无法执行；原文疑问句未给出结论且影响本需求实现。
+- `questions[].blocking` 可省略，省略时默认 `true` 以兼容既有行为。只有当问题不影响本需求的规则判定或实现、可以暂缓确认时，才显式标 `false`，并在 `reason` / `impact` 说明其非阻塞影响。
+- `questions[].blocking=false` 不阻止最终规则生成；未确认或暂缓的 `blocking=true` 问题仍阻止定稿。
 - 性能、日志、导入/导出兼容、历史数据处理、字段格式默认标 `blocking=false`，建议口径为“确认沿用/可暂缓”；除非原文明确要求本次改造，且缺失该约束会导致核心规则无法判定，否则不得升级为阻塞。
 - `gaps[].blocking` 必须显式填写，不得依赖省略时的默认值；“可能”“建议关注”或预防性检查项不得设为阻塞。
 
 ## 输出语义约束
 
 - 只输出单个 JSON object，不要 Markdown 围栏或解释文字；实际结构以随提示提供的 JSON Schema 为准。`text` 为 1–500 字的一句话，需体现条件与结果；`type`、`impact`、`priority`、`authority` 使用 schema 枚举。
-- `rule_id` 可省略；提供时按输出顺序从 `BR-01` 连续编号。完全相同的规则会按规则指纹合并并记 warning，不能靠重复编号绕过。
+- `rule_id` 在初次分析可省略；若提供，按输出顺序从 `BR-01` 连续编号。带基线分析遵循“稳定模式”的编号规则，不得按 `BR-01` 重排，也不得让模型自行选择新编号。完全相同的规则会按规则指纹合并并记 warning，不能靠重复编号绕过。
 - `entities`、`fields`、`constraints`、`relations`、`related_rule_ids` 等可选数组为空时直接省略，不输出 `[]`；框架按空数组处理。`entities` / `fields` 各不超过 50 项；`constraints` 最多 50 项且 `field` 必填；`values` 最多 20 项；同字段同条件的不同错误码会触发框架冲突。
 - `questions[].source` 使用 `doc#section`；`questions[].related_rule_ids`、`gaps[].affected_rule_ids`、`conflicts[].rule_ids` 填本次输出中的关联规则；`gaps[].check_dimension` 使用上述 12 维度枚举；`conflicts[].rule_ids` 会在输出中换算为 `rule_key`。
-- `questions[].id` 必须唯一，`questions[].text` 不得为空；`gaps[].kind` 只允许 `implicit/missing/document_structure/tech_choice`，`desc` 与 `reason` 不得为空，`implicit/missing` 必须填写 `check_dimension`。
+- `questions[].id` 必须唯一，`questions[].text` 不得为空；`questions[].blocking` 可省略并默认 `true`，显式值必须是布尔值；`gaps[].kind` 只允许 `implicit/missing/document_structure/tech_choice`，`desc` 与 `reason` 不得为空，`implicit/missing` 必须填写 `check_dimension`。
 - `gaps[].blocking`：必须按“阻塞判定”显式填写；只有会阻止核心规则判定或实现的缺口标 `true`，其余标 `false` 并写明“确认沿用/可暂缓”或具体非阻塞原因，不得依赖省略时的默认值。
 - 基线模式下可选变化字段：规则使用 `change_reason` / `supersedes_rule_id`，问题使用 `change_reason` / `supersedes_fingerprint`；顶层使用 `removed_rules` / `resolved_issues`。这些字段用于脚本硬校验和版本差异，不替代证据字段。
 - `relations` 只在文档明确写出相等/大小/计算关系时使用，最多 20 项；不要顺手补公式。表达式只允许 `$response`、`$request`、`$step` 与 `$op`，`$op` 仅允许 `len/sum/avg/min/max/count_distinct/pluck/add/sub/mul/div`。

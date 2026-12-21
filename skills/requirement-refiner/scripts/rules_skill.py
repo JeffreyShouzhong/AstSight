@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 SKILL_NAME = "requirement-refiner"
+SKILL_CONTRACT_VERSION = 1
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = Path(".requirement-rules") / "runs"
 PROJECT_RULES_ROOT = Path(".requirement-rules")
@@ -202,6 +203,12 @@ QUESTION_WORKBOOK_HEADERS = [
     "确认状态",
     "确认方案",
     "确认人",
+    "备注",
+]
+LEGACY_QUESTION_WORKBOOK_HEADERS = QUESTION_WORKBOOK_HEADERS[:10] + [
+    "回答",
+    "确认人",
+    "确认时间",
     "备注",
 ]
 QUESTION_WORKBOOK_WIDTHS = {
@@ -648,24 +655,43 @@ def _canonical_content_hash(text: str) -> str:
 
 
 def _skill_contract_hash() -> str:
-    relative_paths = (
-        "SKILL.md",
-        "references/rule-analysis-core.md",
-        "references/consistency-scan-core.md",
-        "references/skill-rule-analysis-adapter.md",
-        "references/skill-consistency-adapter.md",
+    # 说明文档的措辞变化不应让历史基线失效；只有此处列出的硬契约或
+    # SKILL_CONTRACT_VERSION 变化才应产生新的 source_bundle_sha256。
+    return _sha_json(
+        {
+            "skill": SKILL_NAME,
+            "contract_version": SKILL_CONTRACT_VERSION,
+            "schema_version": 1,
+            "stages": list(STAGES),
+            "start_modes": sorted(START_MODES),
+            "baseline_analysis_modes": sorted(BASELINE_ANALYSIS_MODES),
+            "rule_types": sorted(RULE_TYPES),
+            "rule_operators": sorted(RULE_OPERATORS),
+            "source_kinds": sorted(SOURCE_KINDS),
+            "conflict_kinds": sorted(CONFLICT_KINDS),
+            "conflict_severities": sorted(CONFLICT_SEVERITIES),
+            "check_dimensions": sorted(CHECK_DIMENSIONS),
+            "gap_kinds": sorted(GAP_KINDS),
+            "relation_kinds": sorted(RELATION_KINDS),
+            "priorities": sorted(PRIORITIES),
+            "body_ops": sorted(BODY_OPS),
+            "db_ops": sorted(DB_OPS),
+            "relation_keys": sorted(RELATION_KEYS),
+            "op_arity": {
+                key: list(value)
+                for key, value in sorted(OP_ARITY.items())
+            },
+            "limits": {
+                "max_rules": MAX_RULES,
+                "max_rule_text_chars": MAX_RULE_TEXT_CHARS,
+                "max_rule_entities": MAX_RULE_ENTITIES,
+                "max_rule_fields": MAX_RULE_FIELDS,
+                "max_rule_constraints": MAX_RULE_CONSTRAINTS,
+                "max_rule_relations": MAX_RULE_RELATIONS,
+                "max_constraint_values": MAX_CONSTRAINT_VALUES,
+            },
+        }
     )
-    parts = []
-    for relative in relative_paths:
-        path = SKILL_ROOT / relative
-        if path.is_file():
-            parts.append(
-                {
-                    "path": relative,
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                }
-            )
-    return _sha_json(parts)
 
 
 def _image_entries_bundle_hash(
@@ -3177,6 +3203,7 @@ def _rule_analysis_schema() -> dict[str, Any]:
                             "type": "array",
                             "items": {"type": "string"},
                         },
+                        "blocking": {"type": "boolean"},
                         "supersedes_fingerprint": {"type": "string"},
                         "change_reason": {"type": "string"},
                     },
@@ -5847,6 +5874,16 @@ def _normalize_rule_analysis(
                 f"questions[{index}].related_rule_ids references unknown "
                 f"rules: {unknown_related}"
             )
+        raw_blocking = item.get("blocking")
+        if isinstance(raw_blocking, bool):
+            blocking = raw_blocking
+        else:
+            if raw_blocking is not None:
+                warnings.append(
+                    f"questions[{index}].blocking={raw_blocking!r} is not "
+                    "boolean; defaulted to true"
+                )
+            blocking = True
         normalized_question = {
             "id": question_id,
             "text": text,
@@ -5857,6 +5894,7 @@ def _normalize_rule_analysis(
                 item.get("suggested_resolution") or ""
             ),
             "related_rule_ids": related,
+            "blocking": blocking,
         }
         for optional_key in ("change_reason", "supersedes_fingerprint"):
             optional_value = str(item.get(optional_key) or "").strip()
@@ -7595,6 +7633,13 @@ def _validate_consistency(
         if not isinstance(question, dict):
             errors.append(f"questions[{index}] must be an object")
             continue
+        if (
+            "blocking" in question
+            and not isinstance(question.get("blocking"), bool)
+        ):
+            errors.append(
+                f"questions[{index}].blocking must be boolean"
+            )
         raw_ids = question.get("related_rule_ids")
         if not isinstance(raw_ids, list):
             errors.append(
@@ -8426,7 +8471,11 @@ def _collect_question_issues(
                     item.get("suggested_resolution") or ""
                 ),
                 "related_rule_ids": related,
-                "blocking": True,
+                "blocking": (
+                    item["blocking"]
+                    if isinstance(item.get("blocking"), bool)
+                    else True
+                ),
                 "fingerprint": _issue_fingerprint(
                     "question",
                     text,
@@ -8521,7 +8570,11 @@ def _collect_question_issues(
                     item.get("suggested_resolution") or ""
                 ),
                 "related_rule_ids": related,
-                "blocking": True,
+                "blocking": (
+                    item["blocking"]
+                    if isinstance(item.get("blocking"), bool)
+                    else True
+                ),
                 "fingerprint": _issue_fingerprint(
                     "question",
                     text,
@@ -9406,6 +9459,31 @@ def _attach_confirmation_source(
     return payload
 
 
+def _validate_confirmation_workbook_headers(
+    rows: list[list[Any]],
+) -> None:
+    if not rows:
+        raise ValueError(
+            "待确认问题清单.xlsx 为空或缺少表头；"
+            "请使用脚本生成的模板"
+        )
+    headers = [
+        str(value or "").strip().lstrip("\ufeff")
+        for value in rows[0]
+    ]
+    while headers and not headers[-1]:
+        headers.pop()
+    allowed = (
+        QUESTION_WORKBOOK_HEADERS,
+        LEGACY_QUESTION_WORKBOOK_HEADERS,
+    )
+    if headers not in allowed:
+        raise ValueError(
+            "待确认问题清单.xlsx 表头不符合脚本模板；"
+            "请使用脚本生成的模板，不要改名、增删或重排列"
+        )
+
+
 def _confirmation_payload_from_rows(
     rows: list[list[Any]],
     questions: dict[str, Any],
@@ -9483,9 +9561,11 @@ def _read_confirmations_input(
 ) -> dict[str, Any]:
     suffix = path.suffix.lower()
     if suffix in {".xlsx", ".xlsm"}:
+        rows = _read_xlsx_rows(path)
+        _validate_confirmation_workbook_headers(rows)
         return _attach_confirmation_source(
             _confirmation_payload_from_rows(
-                _read_xlsx_rows(path),
+                rows,
                 questions,
             ),
             path,

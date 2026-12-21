@@ -72,11 +72,11 @@
 - `summary`：扫描规则数、组数、冲突数、问题数，并说明未覆盖的维度或孤立规则
 - `groups[]`：`key`、`dimension`（`field/entity/action/metric/premise_chain/caliber_chain`）、`rule_ids`、`relations_checked`、`conclusion`（`conflict/question/clean`）、`note`，`key` 与 `note` 为字符串
 - `conflicts[]`：`topic`、`kind`、`severity`、`rule_ids`、`reason`、`suggested_resolution`（必填）
-- `questions[]`：`id`、`text`、`reason`、`impact`、`related_rule_ids`、`suggested_resolution`（必填）
+- `questions[]`：`id`、`text`、`reason`、`impact`、`related_rule_ids`、`suggested_resolution`（必填）；可选 `blocking` 布尔值，省略默认 `true`，仅不影响本组判定且可暂缓时才显式填 `false`
 
 字段约束：
 
-- `groups[].relations_checked` 必须同时包含 `mutual_exclusion`、`redundancy`、`gap`、`mismatch`；
+- `groups[].relations_checked` 必须是字符串数组，且同时包含 `["mutual_exclusion","redundancy","gap","mismatch"]` 四个值；
 - `conflicts[].kind`：`semantic` / `cross_section` / `value` / `enumeration_closed` / `unreachable` / `bidirectional` / `self_trigger` / `other`；
 - `conflicts[].severity`：`loss` / `silent` / `rights` / `untestable` / `minor`；
 - `conflicts[].rule_ids` 必须对应输入规则，至少两条（`unreachable` 可一条）；

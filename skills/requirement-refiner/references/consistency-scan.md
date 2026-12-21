@@ -187,12 +187,13 @@
 | 字段 | 约束 |
 |---|---|
 | `groups[].dimension` | `field` / `entity` / `action` / `metric` / `premise_chain` / `caliber_chain` |
-| `groups[].relations_checked` | 四类关系的英文名，**四个都要在** |
+| `groups[].relations_checked` | 字符串数组；必须同时包含 `["mutual_exclusion","redundancy","gap","mismatch"]` |
 | `groups[].conclusion` | `conflict` / `question` / `clean` |
 | `conflicts[].kind` | 与规则抽取 一致：`semantic` / `cross_section` / `value` / `enumeration_closed` / `unreachable` / `bidirectional` / `self_trigger` / `other` |
 | `conflicts[].severity` | `loss` / `silent` / `rights` / `untestable` / `minor` |
 | `conflicts[].rule_ids` | 必须能对应到输入里的规则，至少两条（`unreachable` 例外，可一条） |
 | `questions[].related_rule_ids` | 阻塞哪些规则 |
+| `questions[].blocking` | 可选布尔值；省略默认 `true`，仅可暂缓且不影响本组判定的问题才为 `false` |
 | `conflicts[].suggested_resolution` / `questions[].suggested_resolution` | 每条必填的可执行中文推荐方案；不是已确认结论；证据不足时给最小风险建议并注明“需业务确认”，不得留空或只写“请确认” |
 
 ---
