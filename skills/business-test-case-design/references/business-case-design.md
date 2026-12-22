@@ -2,7 +2,7 @@
 
 ## 目标
 
-从已校验的 `case-design-context.json`（由业务模型、场景矩阵和去重来源输入生成）把业务场景展开为详细测试用例。输出供人工审核，不输出代码级测试。
+从已校验的 `case-design-context.json`（由业务模型、场景矩阵和去重来源输入生成）把业务场景展开为详细测试用例，供最终 XMind 模板生成；不输出代码级测试。
 
 只输出一个 JSON object，不输出 Markdown 围栏、解释或额外文本。
 
@@ -22,7 +22,7 @@
 
 ## 业务术语与前置条件保真
 
-- 用例的 `title`、`objective`、`preconditions`、步骤 `action` 和 `expected_results` 必须沿用需求、规则中的字段名、状态名、枚举值和操作名。
+- 用例的 `title`、`preconditions`、步骤 `action` 和 `expected_results` 必须沿用需求、规则中的字段名、状态名、枚举值和操作名。
 - 不得把原文的完整字段清单改写成 `五字段`、`三字段`、`联合键`、`组合键`、`唯一键` 等原文未出现的简称；原文没有这些词时，应直接重复原文字段名或完整字段清单。
 - 不得虚构“用户确认”“业务已确认”等来源。无法确认时写入 `questions`，不得把推测写成既定事实。
 - 前置条件会写入 XMind 的 `pc:` 节点，必须自包含且可判定。涉及“已存在记录”“已有记录”“命中记录”或“重叠校验”时，`preconditions` 必须写明原文列出的全部查询字段、比较字段和状态值，不能只写“已存在重叠的审核通过记录”等概括描述。
@@ -40,12 +40,9 @@
   },
   "cases": [
     {
-      "case_key": "pending_partner_cannot_sign",
       "title": "审核未通过的合伙人不能进入签约",
-      "objective": "验证审核未通过时签约入口被业务规则拦截",
       "scenario_keys": ["pending_partner_negative"],
       "scenario_type": "negative",
-      "priority": "P0",
       "requirement_refs": ["REQ-..."],
       "rule_refs": ["BR-..."],
       "technical_refs": [],
@@ -58,49 +55,17 @@
       "steps": [
         {
           "action": "使用审核未通过的合伙人账号登录",
-          "expected_results": ["成功进入待审核合伙人首页"],
-          "assertion_evidence": [
-            {
-              "assertion": "成功进入待审核合伙人首页",
-              "evidence_refs": [
-                {
-                  "target_id": "BR-...",
-                  "quote": "<规则原文中的逐字片段>"
-                }
-              ]
-            }
-          ]
+          "expected_results": ["成功进入待审核合伙人首页"]
         },
         {
           "action": "尝试进入签约页面",
           "expected_results": [
             "系统拒绝进入签约页面",
             "合伙人看到业务文档规定的不可签约提示"
-          ],
-          "assertion_evidence": [
-            {
-              "assertion": "系统拒绝进入签约页面",
-              "evidence_refs": [
-                {
-                  "target_id": "BR-...",
-                  "quote": "<规则原文中的逐字片段>"
-                }
-              ]
-            },
-            {
-              "assertion": "合伙人看到业务文档规定的不可签约提示",
-              "evidence_refs": [
-                {
-                  "target_id": "REQ-...",
-                  "quote": "<需求原文中的逐字片段>"
-                }
-              ]
-            }
           ]
         }
       ],
       "postconditions": [],
-      "risk": "高：错误放行会造成不合规签约",
       "assumptions": [],
       "notes": ""
     }
@@ -131,9 +96,7 @@
 
 ## 用例字段规则
 
-- `case_key`：稳定业务标识，匹配 `^[a-z][a-z0-9_]{2,63}$`，同一输出内唯一。
 - `title`：业务人员能理解的一句话。
-- `objective`：说明该用例验证什么业务结论。
 - `scenario_keys`：至少一个，必须存在于 `case-design-context.json` 的 `scenarios`。
 - `scenario_type`：只能使用：
   - `positive`
@@ -148,35 +111,25 @@
   - `notification`
   - `audit`
   - `other`
-- `priority`：`P0`、`P1`、`P2` 或 `P3`。
 - `requirement_refs`：至少一个 `REQ-` 覆盖目标。
 - `rule_refs`：至少一个 `BR-` 覆盖目标。
 - `technical_refs`：可选，只能引用 `case-design-context.json` 的 `technical_documents` 中的 `doc_id`。
-- `steps`：至少两步。每一步必须包含 `action` 和至少一条 `expected_results`，按业务人员实际操作顺序描述。`assertion_evidence` 用于把每条预期结果绑定到具体引用。
+- `steps`：至少两步。每一步必须包含 `action` 和至少一条 `expected_results`，按业务人员实际操作顺序描述。
 - `preconditions`、`postconditions`、`assumptions`：字符串数组。
 - `test_data`：对象、数组或字符串；没有具体数据时使用空对象。
 - `uncovered_scenarios`：业务模型中的每个场景都必须展开为用例，或在此处写明未展开原因。
 
-不得输出审核决定、审核人、审核时间或框架生成字段。
-
-## 断言级证据
-
-- `assertion_evidence` 一旦提供，必须覆盖该步骤的全部 `expected_results`：每条预期结果恰好对应一项，重复或遗漏都会拒绝。
-- 每项使用 `{assertion, evidence_refs}`；`assertion` 必须逐字等于对应预期结果，`evidence_refs` 至少一项。
-- 每个证据引用都必须已经在用例级 `requirement_refs` 或 `rule_refs` 中声明，并包含有效 `target_id` 和原文逐字 `quote`。
-- 框架会拒绝与断言没有任何有意义词汇关联的引用。例如“删除用例”只引用“审核通过”枚举原文，即使 ID 存在且 quote 逐字命中，也会被判为不支持断言。
-- 词汇关联只是结构证据，不能证明语义蕴含。缺少 `assertion_evidence` 时用例保持 `needs_review`；证据完整但未经独立复核时保持 `unverified`；只有独立语义复核或人工语义检查通过后才是 `passed`。
-
 ## XMind 模板映射
 
-最终用例只按 `templates/测试用例格式模版.xmind` 的可见结构输出：
+最终用例只按 `templates/云效测试用例格式模版.xmind` 的可见结构输出：
 
+- 顶层 → `模块` → 用例；
 - `case.title` → `tc:用例标题`；
 - `case.preconditions` → 一个 `pc:` 节点，多条前置条件用 `；` 连接；无前置条件时写 `pc:无`；
 - `steps[].action` → `步骤N:操作步骤`；
 - `steps[].expected_results[]` → 对应步骤下的普通子节点，不再添加“预期：”前缀。
 
-`objective`、`priority`、`risk`、`notes`、语义状态和断言证据保存在 XMind topic notes，不改变模板可见层级。`case_key` 与 `case_fingerprint` 只写入 `test-cases.review.xmind` 的 topic labels 用于审核绑定；最终 `test-cases.xmind` 不包含它们和 `审核` 子树。
+XMind 不写入额外 labels、notes、审核节点、`case_key`、`case_fingerprint`、目标、优先级、风险、语义状态或断言证据。
 
 ## 覆盖目标
 
@@ -211,16 +164,11 @@
 - 同一规则、同一前置状态、同一关键数据和同一预期不应重复生成。
 - 异常用例应说明被改变的唯一关键条件。
 - 前置数据由用例自己声明，不依赖环境里碰巧存在的真实记录。
-- 技术细节只写在 `technical_refs`、`risk`、`assumptions`、`notes` 或 XMind topic notes 中，不进入业务步骤和预期。
+- 技术细节只写在 `technical_refs`、`assumptions` 或 `notes` 中，不进入业务步骤和预期。
 
-提交后框架分别输出两类结论：
+提交后框架输出 `compliance_score` / `compliance_grade`，只衡量 schema、场景关联、可执行性、预期可观察性、前置数据、业务语言和唯一性等机械约束；追溯性作为硬门禁。用例不生成语义状态、优先级、风险或审核字段。
 
-- `compliance_score` / `compliance_grade`：只衡量 schema、场景关联、可执行性、预期可观察性、前置数据、业务语言和唯一性等机械约束；追溯性作为硬门禁，不再贡献固定送分。
-- `semantic_status`：独立记录语义验证状态，取值为 `unverified`、`needs_review` 或 `passed`。结构合规分 100 仍可能处于 `needs_review` 或 `unverified`，不能作为内容正确性的背书。
-
-独立语义复核使用 `semantic-review` 提交；人工审核中的 `decision_chain_ok` 和 `evidence_relevance_ok` 也是强制检查项。规则见 [validation-rules.md](validation-rules.md) 和 [review-workflow.md](review-workflow.md)。
-
-语义相似度较高的用例会进入 `DUP-*` 分组。不得为了提高覆盖率保留明显重复用例；重复分组由审核人决定保留、合并或修改。
+语义相似度较高的用例会进入 `DUP-*` 分组。不得为了提高覆盖率保留明显重复用例。
 
 ## 问题分类
 
