@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import hashlib
 import io
@@ -20,10 +21,11 @@ from pathlib import Path
 from typing import Any
 
 SKILL_NAME = "business-test-case-design"
-SKILL_VERSION = "1.2.0"
+SKILL_VERSION = "1.3.0"
 # Bump when validation/output contracts change in a way that requires regeneration.
-SKILL_CONTRACT_VERSION = 3
+SKILL_CONTRACT_VERSION = 4
 SKILL_ROOT = Path(__file__).resolve().parents[1]
+XMIND_TEMPLATE_PATH = SKILL_ROOT / "templates" / "测试用例格式模版.xmind"
 PROJECT_ROOT = Path(".business-test-cases")
 SOURCE_EXTENSIONS = {".md", ".markdown", ".txt", ".html", ".htm", ".json"}
 MAX_SOURCE_BYTES = 5 * 1024 * 1024
@@ -694,20 +696,20 @@ def _next_action(manifest: dict[str, Any]) -> dict[str, Any] | None:
             "kind": "finish",
             "description": (
                 "可先运行 semantic-review 记录独立语义复核；"
-                "确认后运行 finish 生成待审核用例文档、导入 CSV 和 review CSV。"
+                "确认后运行 finish 生成按模板组织的 test-cases.review.xmind。"
             ),
             "workspace": workspace,
         }
     if status == "awaiting_review":
         return {
             "kind": "review",
-            "description": "人工填写 test-cases.review.csv 后，用 finish --review 回填。",
+            "description": "人工填写 test-cases.review.xmind 后，用 finish --review 回填。",
             "workspace": workspace,
         }
     if status in {"reviewed", "reviewed_incomplete"}:
         return {
             "kind": "done",
-            "description": "查看 test-cases.md、test-cases.csv、review-log.json 和 version-comparison.json。",
+            "description": "查看 test-cases.xmind、review-log.json 和 version-comparison.json。",
             "workspace": workspace,
         }
     return None
@@ -1399,7 +1401,7 @@ def _case_design_prompt_text(
         "上一版审核反馈只用于避免重复问题和参考已采用用例风格，不是新的业务规则。"
         "用例必须沿用原文中的字段名、状态名、枚举值和操作名，不得把完整字段清单改写成"
         "“五字段”“组合键”等原文未出现的简称，也不得虚构“用户确认”等来源。"
-        "前置条件会直接导出到测试用例导入 CSV；涉及已存在记录、命中记录或时间重叠时，"
+        "前置条件会写入 XMind 的 pc: 节点；涉及已存在记录、命中记录或时间重叠时，"
         "case.preconditions 必须自包含地写明原文列出的全部查询字段、比较字段和状态值，"
         "不能只写“已存在重叠记录”。"
         "涉及 decision_chains 的场景必须按 gate_trace 的 pass/match/not_evaluated 顺序展开，"
@@ -6394,229 +6396,166 @@ def _xmind_kv(text: str) -> tuple[str, str] | None:
     return None
 
 
-def _xmind_case_topic(case: dict[str, Any], *, final: bool) -> dict[str, Any]:
+def _xmind_review_topic(case: dict[str, Any]) -> dict[str, Any]:
     key = str(case["case_key"])
     review = case.get("review") or {}
-    status = str(review.get("status") or "pending")
-    quality = case.get("quality") or {}
-    children: list[dict[str, Any]] = [
-        _xmind_topic(f"case_key: {key}", key, "case_key"),
-        _xmind_topic(
-            f"case_fingerprint: {case['fingerprint']}",
-            key,
-            "case_fingerprint",
-        ),
-        _xmind_topic(f"优先级: {case['priority']}", key, "priority"),
-        _xmind_topic(f"场景类型: {case['scenario_type']}", key, "scenario_type"),
-        _xmind_topic(
-            f"结构合规分: {quality.get('compliance_score', '')}",
-            key,
-            "compliance_score",
-        ),
-        _xmind_topic(
-            f"语义验证: {quality.get('semantic_status', 'unverified')}",
-            key,
-            "semantic_status",
-        ),
-        _xmind_topic(
-            "测试目标",
-            key,
-            "objective",
-            children=[
-                _xmind_topic(
-                    str(case.get("objective") or ""), key, "objective", "text"
-                )
-            ],
-        ),
+    return _xmind_topic(
+        "审核",
+        key,
+        "review",
+        children=[
+            _xmind_topic(
+                f"decision: {str(review.get('decision') or '')}",
+                key,
+                "review",
+                "decision",
+            ),
+            _xmind_topic(
+                f"decision_reason: {str(review.get('decision_reason') or '')}",
+                key,
+                "review",
+                "decision_reason",
+            ),
+            _xmind_topic(
+                f"reviewer: {str(review.get('reviewer') or '')}",
+                key,
+                "review",
+                "reviewer",
+            ),
+            _xmind_topic(
+                f"comment: {str(review.get('comment') or '')}",
+                key,
+                "review",
+                "comment",
+            ),
+            _xmind_topic(
+                "decision_chain_ok: "
+                f"{_yes_no_value(review.get('decision_chain_verified'))}",
+                key,
+                "review",
+                "decision_chain_ok",
+            ),
+            _xmind_topic(
+                "evidence_relevance_ok: "
+                f"{_yes_no_value(review.get('evidence_relevance_verified'))}",
+                key,
+                "review",
+                "evidence_relevance_ok",
+            ),
+        ],
+    )
+
+
+def _xmind_case_topic(case: dict[str, Any], *, final: bool) -> dict[str, Any]:
+    key = str(case["case_key"])
+    children: list[dict[str, Any]] = []
+    preconditions = [
+        str(item).strip()
+        for item in case.get("preconditions") or []
+        if str(item).strip()
     ]
-    preconditions = case.get("preconditions") or []
-    if preconditions:
-        children.append(
-            _xmind_topic(
-                "前置条件",
-                key,
-                "preconditions",
-                children=[
-                    _xmind_topic(str(item), key, "precondition", index)
-                    for index, item in enumerate(preconditions, 1)
-                ],
-            )
+    children.append(
+        _xmind_topic(
+            "pc:" + ("；".join(preconditions) if preconditions else "无"),
+            key,
+            "preconditions",
         )
-    if case.get("test_data") not in ({}, [], "", None):
-        children.append(
-            _xmind_topic(
-                "测试数据",
-                key,
-                "test_data",
-                children=[
-                    _xmind_topic(
-                        json.dumps(case["test_data"], ensure_ascii=False),
-                        key,
-                        "test_data",
-                        "value",
-                    )
-                ],
-            )
-        )
-    step_topics: list[dict[str, Any]] = []
+    )
     for index, step in enumerate(case.get("steps") or [], start=1):
         evidence_by_assertion = {
             item["assertion"]: item.get("evidence_refs") or []
             for item in step.get("assertion_evidence") or []
         }
-        expected = [
-            _xmind_topic(
-                f"预期：{value}",
+        expected_topics: list[dict[str, Any]] = []
+        for expected_index, result in enumerate(
+            step.get("expected_results") or [],
+            1,
+        ):
+            expected_topic = _xmind_topic(
+                str(result),
                 key,
                 "step",
                 index,
                 "expected",
                 expected_index,
-                children=[
-                    _xmind_topic(
-                        f"证据：{ref.get('target_id') or ''} · "
-                        f"{ref.get('quote') or ''}",
-                        key,
-                        "step",
-                        index,
-                        "evidence",
-                        expected_index,
-                        evidence_index,
-                    )
-                    for evidence_index, ref in enumerate(
-                        evidence_by_assertion.get(value, []),
-                        1,
-                    )
-                ],
             )
-            for expected_index, value in enumerate(
-                step.get("expected_results") or [], 1
-            )
-        ]
-        step_topics.append(
+            evidence = evidence_by_assertion.get(str(result)) or []
+            if evidence:
+                expected_topic["notes"] = {
+                    "plain": {
+                        "content": "\n".join(
+                            f"{ref.get('target_id') or ''}: "
+                            f"{ref.get('quote') or ''}"
+                            for ref in evidence
+                        )
+                    }
+                }
+            expected_topics.append(expected_topic)
+        children.append(
             _xmind_topic(
-                f"{index}. {step.get('action') or ''}",
+                f"步骤{index}:{step.get('action') or ''}",
                 key,
                 "step",
                 index,
-                children=expected,
+                children=expected_topics,
             )
         )
-    if step_topics:
-        children.append(
-            _xmind_topic("操作步骤", key, "steps", children=step_topics)
-        )
-    for label, field in (("需求依据", "requirement_refs"), ("规则依据", "rule_refs")):
-        refs = case.get(field) or []
-        if refs:
-            ref_topics = [
-                _xmind_topic(
-                    f"{ref.get('target_id') or ''} · {ref.get('title') or ''}",
-                    key,
-                    field,
-                    ref.get("target_id") or index,
-                )
-                for index, ref in enumerate(refs, 1)
-            ]
-            children.append(_xmind_topic(label, key, field, children=ref_topics))
-    technical_refs = case.get("technical_refs") or []
-    if technical_refs:
-        children.append(
-            _xmind_topic(
-                "技术上下文",
-                key,
-                "technical_refs",
-                children=[
-                    _xmind_topic(
-                        f"{ref.get('doc_id') or ''} · {ref.get('title') or ''}",
-                        key,
-                        "technical_refs",
-                        index,
-                    )
-                    for index, ref in enumerate(technical_refs, 1)
-                ],
-            )
-        )
-    for label, field in (
-        ("后置条件", "postconditions"),
-        ("假设", "assumptions"),
-    ):
-        items = case.get(field) or []
-        if items:
-            children.append(
-                _xmind_topic(
-                    label,
-                    key,
-                    field,
-                    children=[
-                        _xmind_topic(str(item), key, field, index)
-                        for index, item in enumerate(items, 1)
-                    ],
-                )
-            )
-    for label, field in (("风险说明", "risk"), ("备注", "notes")):
-        value = str(case.get(field) or "").strip()
-        if value:
-            children.append(
-                _xmind_topic(f"{label}: {value}", key, field, "value")
-            )
-    children.append(
-        _xmind_topic(
-            "审核",
-            key,
-            "review",
-            children=[
-                _xmind_topic(
-                    f"decision: {str(review.get('decision') or '')}",
-                    key,
-                    "review",
-                    "decision",
-                ),
-                _xmind_topic(
-                    f"decision_reason: {str(review.get('decision_reason') or '')}",
-                    key,
-                    "review",
-                    "decision_reason",
-                ),
-                _xmind_topic(
-                    f"reviewer: {str(review.get('reviewer') or '')}",
-                    key,
-                    "review",
-                    "reviewer",
-                ),
-                _xmind_topic(
-                    f"comment: {str(review.get('comment') or '')}",
-                    key,
-                    "review",
-                    "comment",
-                ),
-                _xmind_topic(
-                    "decision_chain_ok: "
-                    f"{_yes_no_value(review.get('decision_chain_verified'))}",
-                    key,
-                    "review",
-                    "decision_chain_ok",
-                ),
-                _xmind_topic(
-                    "evidence_relevance_ok: "
-                    f"{_yes_no_value(review.get('evidence_relevance_verified'))}",
-                    key,
-                    "review",
-                    "evidence_relevance_ok",
-                ),
-            ],
-        )
-    )
-    labels = [str(case.get("priority") or "P?")]
-    if final:
-        labels.append(f"审核:{status}")
-    return _xmind_topic(
-        f"{case['display_id']} · {case['title']}",
+    if not final:
+        children.append(_xmind_review_topic(case))
+
+    topic = _xmind_topic(
+        f"tc:{case['title']}",
         key,
         "case",
         children=children,
-        labels=labels,
+        labels=(
+            [
+                f"case_key:{key}",
+                f"case_fingerprint:{case['fingerprint']}",
+            ]
+            if not final
+            else None
+        ),
     )
+    metadata_lines = [
+        f"case_key: {key}",
+        f"objective: {case.get('objective') or ''}",
+        f"priority: {case.get('priority') or ''}",
+        f"semantic_status: "
+        f"{(case.get('quality') or {}).get('semantic_status') or 'unverified'}",
+    ]
+    for label, field in (
+        ("risk", "risk"),
+        ("notes", "notes"),
+    ):
+        value = str(case.get(field) or "").strip()
+        if value:
+            metadata_lines.append(f"{label}: {value}")
+    topic["notes"] = {"plain": {"content": "\n".join(metadata_lines)}}
+    return topic
+
+
+def _load_xmind_template_sheet() -> dict[str, Any]:
+    if not XMIND_TEMPLATE_PATH.is_file():
+        raise SkillError(f"XMind template not found: {XMIND_TEMPLATE_PATH}")
+    try:
+        with zipfile.ZipFile(XMIND_TEMPLATE_PATH) as archive:
+            content = json.loads(archive.read("content.json").decode("utf-8"))
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        raise SkillError(f"XMind template is invalid: {exc}") from exc
+    if not isinstance(content, list):
+        raise SkillError("XMind template content.json must be an array")
+    sheet = next(
+        (
+            item
+            for item in content
+            if isinstance(item, dict) and isinstance(item.get("rootTopic"), dict)
+        ),
+        None,
+    )
+    if sheet is None:
+        raise SkillError("XMind template has no valid rootTopic")
+    return copy.deepcopy(sheet)
 
 
 def _render_xmind_content(
@@ -6626,69 +6565,41 @@ def _render_xmind_content(
     final: bool,
 ) -> list[dict[str, Any]]:
     feature_name = str(draft.get("feature_name") or "业务功能")
+    sheet = _load_xmind_template_sheet()
+    root = sheet["rootTopic"]
+    root["id"] = _xmind_id("root", feature_name, status, final)
+    root["title"] = f"{feature_name}测试用例"
     topics = [
         _xmind_case_topic(case, final=final)
         for case in draft.get("cases") or []
     ]
-    questions = draft.get("questions") or []
-    if questions:
-        topics.append(
-            _xmind_topic(
-                "待确认问题",
-                "questions",
-                children=[
-                    _xmind_topic(
-                        f"{item.get('question_key') or 'Q'}: {item.get('text') or ''}",
-                        "question",
-                        item.get("question_key") or index,
-                    )
-                    for index, item in enumerate(questions, 1)
-                ],
-            )
-        )
-    uncovered = draft.get("uncovered_items") or []
-    if uncovered:
-        topics.append(
-            _xmind_topic(
-                "未覆盖项",
-                "uncovered",
-                children=[
-                    _xmind_topic(
-                        f"{item.get('target_id') or ''}: {item.get('reason') or ''}",
-                        "uncovered",
-                        index,
-                    )
-                    for index, item in enumerate(uncovered, 1)
-                ],
-            )
-        )
-    root = _xmind_topic(
-        f"{feature_name} 业务测试用例（{status}）",
-        "root",
-        children=topics,
-        labels=[f"状态:{status}"],
-    )
-    root["structureClass"] = "org.xmind.ui.map.unbalanced"
-    sheet = {
-        "id": _xmind_id("sheet", feature_name),
-        "class": "sheet",
-        "title": f"{feature_name} 业务测试用例",
-        "rootTopic": root,
-        "topicPositioning": "fixed",
-    }
+    if topics:
+        root["children"] = {"attached": topics}
+    else:
+        root.pop("children", None)
+    sheet["id"] = _xmind_id("sheet", feature_name, status, final)
+    sheet["title"] = feature_name
     return [sheet]
 
 
+def _xmind_template_metadata() -> dict[str, Any]:
+    try:
+        with zipfile.ZipFile(XMIND_TEMPLATE_PATH) as archive:
+            metadata = json.loads(archive.read("metadata.json").decode("utf-8"))
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        metadata = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    return copy.deepcopy(metadata)
+
+
 def _xmind_payloads(content: list[dict[str, Any]]) -> dict[str, str]:
-    metadata = {
-        "creator": {"name": SKILL_NAME, "version": SKILL_VERSION},
-        "activeSheetId": content[0]["id"] if content else "",
-    }
+    metadata = _xmind_template_metadata()
+    metadata["creator"] = {"name": SKILL_NAME, "version": SKILL_VERSION}
     manifest = {
         "file-entries": {
             "content.json": {},
             "metadata.json": {},
-            "manifest.json": {},
         }
     }
     return {
@@ -6877,6 +6788,13 @@ def _load_review_xmind(
             "evidence_relevance_ok": evidence_relevance_ok,
         }
 
+    case_keys_by_title: dict[str, list[str]] = {}
+    for key, case in case_index.items():
+        case_keys_by_title.setdefault(
+            f"tc:{case.get('title') or ''}",
+            [],
+        ).append(key)
+
     def visit(
         topic: dict[str, Any],
         inherited_case_key: str = "",
@@ -6885,13 +6803,33 @@ def _load_review_xmind(
         children = _xmind_children(topic)
         case_key = inherited_case_key
         case_fingerprint = inherited_fingerprint
+        for label in topic.get("labels") or []:
+            parsed = _xmind_kv(str(label))
+            if parsed and parsed[0] == "case_key" and parsed[1] in case_index:
+                case_key = parsed[1]
+            elif parsed and parsed[0] in {"case_fingerprint", "指纹"}:
+                case_fingerprint = parsed[1]
+        title = str(topic.get("title") or "").strip()
+        if not case_key and title.startswith("tc:"):
+            matches = case_keys_by_title.get(title) or []
+            if len(matches) == 1:
+                case_key = matches[0]
+        if case_key and title.startswith("tc:"):
+            expected_title = f"tc:{case_index[case_key].get('title') or ''}"
+            if title != expected_title:
+                errors.append(
+                    _issue(
+                        "review.title_mismatch",
+                        f"{case_key} 的标题与当前用例不一致，请基于当前模板重新生成审核材料",
+                        case_key=case_key,
+                    )
+                )
         for child in children:
             parsed = _xmind_kv(str(child.get("title") or ""))
             if parsed and parsed[0] == "case_key" and parsed[1] in case_index:
                 case_key = parsed[1]
             elif parsed and parsed[0] in {"case_fingerprint", "指纹"}:
                 case_fingerprint = parsed[1]
-        title = str(topic.get("title") or "").strip()
         if case_key and title.startswith("审核"):
             parse_review_node(case_key, topic, case_fingerprint)
         for child in children:
@@ -6901,80 +6839,6 @@ def _load_review_xmind(
         if isinstance(sheet, dict) and isinstance(sheet.get("rootTopic"), dict):
             visit(sheet["rootTopic"])
     return decisions, errors
-
-
-def _render_test_cases(
-    draft: dict[str, Any],
-    *,
-    status: str,
-    final: bool,
-) -> str:
-    template = (SKILL_ROOT / "templates" / "test-cases.md").read_text(encoding="utf-8")
-    scope = draft.get("scope") or {}
-    sources = "\n".join(
-        f"- `{item['doc_id']}` {item['title']}（{item['role']}）"
-        for item in [
-            *draft.get("_documents", []),
-        ]
-    )
-    in_scope = "\n".join(f"- {item}" for item in scope.get("in_scope") or []) or "- 未单独声明"
-    out_of_scope = (
-        "\n".join(f"- {item}" for item in scope.get("out_of_scope") or [])
-        or "- 未单独声明"
-    )
-    summary_rows = [
-        "| 编号 | 用例标识 | 标题 | 场景 | 优先级 | 审核状态 |",
-        "|---|---|---|---|---|---|",
-    ]
-    for case in draft["cases"]:
-        title = _md_cell(case["title"])
-        summary_rows.append(
-            f"| {case['display_id']} | `{case['case_key']}` | {title} | "
-            f"`{case['scenario_type']}` | `{case['priority']}` | "
-            f"`{case.get('review', {}).get('status', 'pending')}` |"
-        )
-    details = "\n\n".join(_render_case_detail(case) for case in draft["cases"])
-    uncovered_lines = [
-        f"- `{item['target_id']}` {item['title']}：{item['reason']}"
-        for item in draft["uncovered_items"]
-    ]
-    uncovered_lines.extend(
-        f"- 场景 `{item['scenario_key']}` {item['title']}：{item['reason']}"
-        for item in draft.get("uncovered_scenarios") or []
-    )
-    uncovered_lines.extend(
-        f"- 扩展场景 `{item['scenario_key']}` {item['title']}："
-        f"{item['generation_level']}/{item['business_value']}/{item['risk_level']}"
-        for item in draft.get("deferred_scenarios") or []
-    )
-    if not uncovered_lines:
-        uncovered_lines = ["- 无"]
-    question_lines = [
-        f"- `{item['question_key']}` {item['text']}（影响：{item['impact'] or '未说明'}）"
-        for item in draft["questions"]
-    ] or ["- 无"]
-    if not sources:
-        sources = "- 未加载文档清单"
-    replacements = {
-        "{{FEATURE_NAME}}": str(draft.get("feature_name") or "业务功能"),
-        "{{STATUS}}": status,
-        "{{GENERATED_AT}}": _now(),
-        "{{SOURCES}}": sources,
-        "{{IN_SCOPE}}": in_scope,
-        "{{OUT_OF_SCOPE}}": out_of_scope,
-        "{{SUMMARY_TABLE}}": "\n".join(summary_rows),
-        "{{CASE_DETAILS}}": details or "无",
-        "{{UNCOVERED}}": "\n".join(uncovered_lines),
-        "{{QUESTIONS}}": "\n".join(question_lines),
-        "{{REVIEW_SUMMARY}}": (
-            _review_summary(draft)
-            if final
-            else "本版审核尚未完成；已继承的历史审核结论会在用例状态中显示。"
-        ),
-    }
-    for key, value in replacements.items():
-        template = template.replace(key, value)
-    return template.rstrip() + "\n"
 
 
 def _write_review_csv(workspace: Path, draft: dict[str, Any]) -> Path:
@@ -7833,28 +7697,11 @@ def cmd_finish(args: argparse.Namespace) -> int:
 
     if not args.review:
         _remove_outputs(workspace, ("review-validation.json",))
-        _write_text(
-            workspace / "test-cases.draft.md",
-            _render_test_cases(
-                draft,
-                status="awaiting_review",
-                final=False,
-            ),
-        )
-        draft_csv_path = _write_import_csv(
-            workspace / "test-cases.draft.csv",
-            draft,
-            draft["cases"],
-        )
-        review_path = _write_review_csv(workspace, draft)
         review_xmind_path = _write_protected_xmind(
             workspace / "test-cases.review.xmind",
             _render_xmind_content(draft, status="awaiting_review", final=False),
         )
         manifest["review_assets_sha256"] = {
-            "test-cases.review.csv": hashlib.sha256(
-                review_path.read_bytes()
-            ).hexdigest(),
             "test-cases.review.xmind": hashlib.sha256(
                 review_xmind_path.read_bytes()
             ).hexdigest(),
@@ -7867,9 +7714,6 @@ def cmd_finish(args: argparse.Namespace) -> int:
                 "ok": True,
                 "workspace": str(workspace),
                 "package_status": "awaiting_review",
-                "document": str(workspace / "test-cases.draft.md"),
-                "draft_csv": str(draft_csv_path),
-                "review": str(review_path),
                 "review_xmind": str(review_xmind_path),
                 "next_action": _next_action(manifest),
             }
@@ -7879,19 +7723,16 @@ def cmd_finish(args: argparse.Namespace) -> int:
     review_path = Path(args.review).expanduser().resolve()
     if not review_path.is_file():
         raise FileNotFoundError(f"review file not found: {review_path}")
+    if review_path.suffix.lower() != ".xmind":
+        raise SkillError(
+            "审核模板已统一为 XMind；请提交 test-cases.review.xmind"
+        )
     case_index = {item["case_key"]: item for item in draft["cases"]}
-    if review_path.suffix.lower() == ".xmind":
-        decisions, errors = _load_review_xmind(
-            review_path,
-            default_reviewer=str(args.reviewer or "").strip(),
-            case_index=case_index,
-        )
-    else:
-        decisions, errors = _load_review_csv(
-            review_path,
-            default_reviewer=str(args.reviewer or "").strip(),
-            case_index=case_index,
-        )
+    decisions, errors = _load_review_xmind(
+        review_path,
+        default_reviewer=str(args.reviewer or "").strip(),
+        case_index=case_index,
+    )
     if errors:
         _write_json(
             workspace / "review-validation.json",
@@ -7945,27 +7786,15 @@ def cmd_finish(args: argparse.Namespace) -> int:
         if case["review"]["status"] in {"pending", "defer"}
     ]
     status = "reviewed_incomplete" if pending_or_deferred else "reviewed"
-    _write_text(
-        workspace / "test-cases.md",
-        _render_test_cases(
-            draft,
-            status=status,
-            final=True,
-        ),
-    )
-    _write_xmind(
-        workspace / "test-cases.xmind",
-        _render_xmind_content(draft, status=status, final=True),
-    )
     approved_cases = [
         case
         for case in draft["cases"]
         if case.get("review", {}).get("status") == "approved"
     ]
-    final_csv_path = _write_import_csv(
-        workspace / "test-cases.csv",
-        draft,
-        approved_cases,
+    final_draft = {**draft, "cases": approved_cases}
+    final_xmind_path = _write_xmind(
+        workspace / "test-cases.xmind",
+        _render_xmind_content(final_draft, status=status, final=True),
     )
     review_log = {
         "schema_version": 1,
@@ -8020,9 +7849,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
             "final_adoption_rate": review_metrics["final_adoption_rate"],
             "adoption_target": review_metrics["adoption_target"],
             "adoption_target_met": review_metrics["target_met"],
-            "document": str(workspace / "test-cases.md"),
-            "document_csv": str(final_csv_path),
-            "document_xmind": str(workspace / "test-cases.xmind"),
+            "document_xmind": str(final_xmind_path),
             "review_log": str(existing_log_path),
             "review_metrics": str(workspace / "review-metrics.json"),
             "review_feedback": str(workspace / "review-feedback.json"),

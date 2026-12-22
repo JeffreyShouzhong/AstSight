@@ -1,11 +1,11 @@
 ---
 name: business-test-case-design
-version: 1.2.0
+version: 1.3.0
 display_name: 业务测试用例设计
 display_name_en: Business Test Case Design
-description_zh: 从需求文档和业务规则文档设计可追溯、可人工审核的业务测试用例，支持场景矩阵、判定链、断言级证据、确定性校验、独立语义复核、人工审核回填和版本对比。
-description_en: Design traceable, reviewable business test cases from requirement and business-rule documents, with scenario matrices, decision chains, assertion-level evidence, deterministic validation, independent semantic review, human review feedback, and version comparison.
-description: 从需求文档和业务规则文档设计可追溯、可人工审核的业务测试用例，支持判定链、断言级证据和独立语义复核；不生成代码级测试，不自动批准。
+description_zh: 从需求文档和业务规则文档设计可追溯、可人工审核的业务测试用例，支持场景矩阵、判定链、断言级证据、独立语义复核，并按指定 XMind 模板输出和回填审核。
+description_en: Design traceable, reviewable business test cases from requirements and business rules, with scenario matrices, decision chains, assertion-level evidence, independent semantic review, and XMind template-based review/output.
+description: 从需求文档和业务规则文档设计业务测试用例，支持判定链、断言级证据、语义复核和指定 XMind 模板输出；不生成代码级测试，不自动批准。
 ---
 
 # 业务测试用例设计
@@ -42,12 +42,13 @@ $business-test-case-design 重新设计这个需求对应的业务测试用例�
 
 ### 3. 人工审核
 
-审核人使用 XMind 打开 `test-cases.review.xmind`，或填写 `test-cases.review.csv`。审核决定只能由人工填写，Agent 不得代填或自动批准：
+审核人使用 XMind 打开 `test-cases.review.xmind`。审核决定只能由人工填写，Agent 不得代填或自动批准：
 
 - `decision`：`approve`、`modify`、`reject`、`defer`；
 - `decision_chain_ok`、`evidence_relevance_ok`：必须明确填写 `yes` 或 `no`；`approve` 要求两项均为 `yes`；
 - 非 `approve` 决定必须填写结构化 `decision_reason`；
-- XMind 中不要修改 `case_key`、`case_fingerprint`、`display_id` 或步骤节点。
+- 每个用例的可见正文固定为 `tc:用例标题` → `pc:前置条件` → `步骤N:操作步骤` → 预期结果；
+- XMind 中不要修改 `case_key`、`case_fingerprint`、用例标题、步骤或预期结果节点。
 
 审核文件一旦生成就属于人工资产：重跑 `finish`、在同一工作区重新 `submit` 或 `submit-model` 都会拒绝覆盖或删除已有审核资产。需要重算时先运行 `start` 创建新版本。
 
@@ -59,10 +60,10 @@ $business-test-case-design 重新设计这个需求对应的业务测试用例�
 
 ```text
 $business-test-case-design 我已审核完这个审核文件，请回填并生成最终用例：
-审核文件=<test-cases.review.xmind 或 test-cases.review.csv 路径>
+审核文件=<test-cases.review.xmind 路径>
 ```
 
-回填后生成可直接使用的 `test-cases.xmind`、`test-cases.md`、`test-cases.csv`，以及 `review-log.json`、`review-metrics.json`、`review-feedback.json/.md`。
+回填后生成按 [测试用例格式模版.xmind](templates/测试用例格式模版.xmind) 组织、且只包含 `approve` 用例的 `test-cases.xmind`，以及 `review-log.json`、`review-metrics.json`、`review-feedback.json/.md`。
 
 ## 适用场景
 
@@ -160,7 +161,18 @@ python scripts/case_skill.py semantic-review \
 python scripts/case_skill.py finish --workspace <workspace>
 ```
 
-生成 `test-cases.draft.md`、`test-cases.draft.csv`、`test-cases.review.xmind` 和 `test-cases.review.csv`，状态为 `awaiting_review`。`test-cases.draft.csv` 按测试用例导入模板固定 13 列生成；`test-cases.review.csv` 仅用于人工审核回填，两者不要混用。审核人优先在 XMind 里逐条填写 `审核` 子树（或填写审核 CSV）：`decision` 取 `approve`、`modify`、`reject` 或 `defer`；非 approve 决定必须填写结构化 `decision_reason`；`decision_chain_ok` 和 `evidence_relevance_ok` 必须均为 `yes` 才能 `approve`。`case_fingerprint` 用于绑定审核文件与当前用例，必须保持只读；指纹不一致的旧审核文件会被拒绝。框架会保护已存在且被人工修改的审核 CSV/XMind，拒绝覆盖。
+只生成 `test-cases.review.xmind`，状态为 `awaiting_review`。用例正文严格使用 `templates/测试用例格式模版.xmind` 的可见结构：
+
+```text
+tc:用例标题
+├── pc:前置条件
+├── 步骤1:操作步骤
+│   └── 预期结果
+└── 步骤2:操作步骤
+    └── 预期结果
+```
+
+审核工作文件在每个用例末尾额外带 `审核` 子树，并用只读标签保存 `case_key` 与 `case_fingerprint`。`decision` 取 `approve`、`modify`、`reject` 或 `defer`；非 approve 决定必须填写结构化 `decision_reason`；`decision_chain_ok` 和 `evidence_relevance_ok` 必须均为 `yes` 才能 `approve`。框架会保护已存在且被人工修改的审核 XMind，拒绝覆盖。
 
 ### 6. 回填人工审核
 
@@ -171,10 +183,9 @@ python scripts/case_skill.py finish \
   --reviewer <reviewer-name>
 ```
 
-`--review` 支持 `.xmind` 和 `.csv`。审核后生成可直接使用的最终 `test-cases.xmind`、`test-cases.md`、`test-cases.csv`，以及 `review-log.json`、`review-metrics.json`、`review-feedback.json/.md`。`test-cases.csv` 与上传的测试用例导入模板保持相同列顺序，只纳入审核结论为 `approve` 的用例。只有人工提供的审核文件可以改变审核状态；Agent 不得代填审核决定。指标同时记录首次采用率和最终采用率，90% 作为观测目标，不作为命令门禁。
+`--review` 只接受 `.xmind`。审核后生成可直接使用的最终 `test-cases.xmind`，以及 `review-log.json`、`review-metrics.json`、`review-feedback.json/.md`。最终 XMind 严格使用上传模板的可见结构，不包含审核子树，并且只纳入审核结论为 `approve` 的用例。只有人工提供的审核文件可以改变审核状态；Agent 不得代填审核决定。指标同时记录首次采用率和最终采用率，90% 作为观测目标，不作为命令门禁。
 
 审核流程见 [references/review-workflow.md](references/review-workflow.md)。
-CSV 列映射和导出规则见 [references/csv-export.md](references/csv-export.md)。
 
 ## 状态
 
@@ -200,6 +211,6 @@ CSV 列映射和导出规则见 [references/csv-export.md](references/csv-export
 - 涉及“已存在记录”“命中记录”或“重叠校验”时，前置条件必须自包含地写明原文列出的全部查询字段、比较字段和状态值，不能只写“已存在重叠的审核通过记录”。
 - 技术文档不能被当作业务规则，也不能覆盖业务来源。
 - 不自动批准、不自动删除、不替审核人填写决定。
-- 审核 CSV、审核 XMind、review log 和语义复核资产属于不可覆盖的人工资产；重算必须创建新版本。
+- 审核 XMind、review log 和语义复核资产属于不可覆盖的人工资产；重算必须创建新版本。
 - 结构合规分不得作为语义质量背书；未经独立语义复核或人工语义检查时，必须保持非 `passed` 状态。
 - 上一版审核反馈可以影响下一版生成，但不能被当作新的业务规则。

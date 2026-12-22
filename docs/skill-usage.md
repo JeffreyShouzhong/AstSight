@@ -5,7 +5,7 @@
 | Skill | 干什么 | 输入 | 产出 |
 |---|---|---|---|
 | `requirement-refiner` | 读需求，抽业务规则，按问题规模确认定稿或修订重算 | 需求文档或链接 | 最终规则、待确认问题 |
-| `business-test-case-design` | 根据需求 + 规则设计业务测试用例 | 需求 + 规则（+ 可选技术文档） | 审核用 XMind、最终用例 XMind/Markdown |
+| `business-test-case-design` | 根据需求 + 规则设计业务测试用例 | 需求 + 规则（+ 可选技术文档） | 审核用 XMind、按模板生成的最终 XMind |
 
 安装：把 `dist/requirement-refiner`、`dist/business-test-case-design` 上传/安装到 Agent 的 skills 目录即可。
 
@@ -87,11 +87,11 @@ Agent 会自动完成：先梳理「业务行为模型 + 场景矩阵 + 判定�
 
 **3. 拿审核材料**
 
-Agent 会产出 `test-cases.review.xmind`（审核脑图）、`test-cases.draft.md`、`test-cases.review.csv`、`coverage.md`、`questions.md`。
+Agent 只产出 `test-cases.review.xmind`（审核脑图）、`coverage.md` 和 `questions.md`，不再生成 CSV 或 Markdown 用例文件。
 
 **4. 人工审核（XMind）**
 
-用 XMind 打开 `test-cases.review.xmind`。每个用例（如 `BTC-001 · 标题`）下有一个 `审核` 子树，只填这六个节点：
+用 XMind 打开 `test-cases.review.xmind`。用例正文按上传模板组织为 `tc:用例标题` → `pc:前置条件` → `步骤N:操作步骤` → 预期结果；每个用例末尾有一个 `审核` 子树，只填这六个节点：
 
 | 节点 | 怎么填 |
 |---|---|
@@ -102,7 +102,7 @@ Agent 会产出 `test-cases.review.xmind`（审核脑图）、`test-cases.draft.
 | `decision_chain_ok:` | `yes` / `no`，确认判定链完整、顺序和短路语义正确 |
 | `evidence_relevance_ok:` | `yes` / `no`，确认引用原文真正支撑对应预期结果 |
 
-`approve` 要求 `decision_chain_ok` 和 `evidence_relevance_ok` 均为 `yes`。填完保存。不要改 `case_key`、`case_fingerprint`、`display_id`、步骤节点或证据节点。
+`approve` 要求 `decision_chain_ok` 和 `evidence_relevance_ok` 均为 `yes`。填完保存。不要改 `tc:` 标题、`pc:`、步骤、预期结果，以及用于绑定版本的 `case_key` / `case_fingerprint` 标签。
 
 **5. 让 Agent 回填，产出最终用例**
 
@@ -115,11 +115,8 @@ $business-test-case-design 我已审核完这个 XMind，请回填并生成最�
 
 产出可直接使用：
 
-- `test-cases.xmind`：带审核结论的最终脑图
-- `test-cases.md`：最终用例文档
+- `test-cases.xmind`：严格按模板组织、只包含 `approve` 用例的最终脑图
 - `review-log.json`、`review-metrics.json`、`review-feedback.md`
-
-不用 XMind 时，也可以填 `test-cases.review.csv`，把审核文件换成那个 csv 交给 Agent。
 
 ## 三、完整流程
 
@@ -127,7 +124,7 @@ $business-test-case-design 我已审核完这个 XMind，请回填并生成最�
 2. 和产品确认问题（少量问题确认后定稿；问题较多时改需求重跑；接受遗留问题才归档）。
 3. 「需求文档 + 规则文档（+ 技术文档）」交给 `business-test-case-design`。
 4. 拿到 `test-cases.review.xmind`，人工审核填写结果。
-5. 审核后的 XMind 交给 Agent 回填 → 得到最终 `test-cases.xmind` + `test-cases.md`，直接使用。
+5. 审核后的 XMind 交给 Agent 回填 → 得到最终 `test-cases.xmind`，直接使用。
 
 ## 小提醒
 

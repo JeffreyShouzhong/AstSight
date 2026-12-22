@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 from copy import deepcopy
 import json
 import subprocess
@@ -27,13 +26,6 @@ def run_json(*args: str, cwd: Path | None = None) -> dict:
     result = run_cli(*args, cwd=cwd)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
-
-
-def read_csv_table(path: Path) -> tuple[list[str], list[dict[str, str]]]:
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        rows = list(reader)
-        return list(reader.fieldnames or []), rows
 
 
 def write_sources(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
@@ -330,8 +322,8 @@ def test_start_reuses_and_versions_changed_inputs(tmp_path: Path) -> None:
         (Path(changed["workspace"]) / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["parent_workspace"] == str(first_workspace)
-    assert manifest["skill_version"] == "1.2.0"
-    assert manifest["skill_contract_version"] == 3
+    assert manifest["skill_version"] == "1.3.0"
+    assert manifest["skill_contract_version"] == 4
 
 
 def test_technical_document_is_context_not_coverage_target(tmp_path: Path) -> None:
@@ -555,38 +547,71 @@ def test_submit_finish_and_apply_human_review(tmp_path: Path) -> None:
 
     review_ready = run_json("finish", "--workspace", str(workspace))
     assert review_ready["package_status"] == "awaiting_review"
-    draft_document = (workspace / "test-cases.draft.md").read_text(encoding="utf-8")
-    assert "{{" not in draft_document
-    review_path = workspace / "test-cases.review.csv"
-    rows = list(csv.DictReader(review_path.read_text(encoding="utf-8").splitlines()))
-    assert len(rows) == 1
-    rows[0]["decision"] = "approve"
-    rows[0]["decision_chain_ok"] = "yes"
-    rows[0]["evidence_relevance_ok"] = "yes"
-    rows[0]["reviewer"] = "alice"
-    rows[0]["comment"] = "业务预期明确"
-    with review_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    review_xmind = workspace / "test-cases.review.xmind"
+    assert review_ready["review_xmind"] == str(review_xmind)
+    assert not (workspace / "test-cases.review.csv").exists()
+    assert not (workspace / "test-cases.draft.md").exists()
+    assert not (workspace / "test-cases.draft.csv").exists()
+    review_content = _read_xmind_file(review_xmind)
+    review_root = review_content[0]["rootTopic"]
+    assert review_root["title"] == "合伙人注册测试用例"
+    assert review_content[0].get("theme")
+    review_case = _find_case_topic_by_key(
+        review_root,
+        "pending_partner_cannot_sign",
+    )
+    assert review_case["title"] == "tc:待审核合伙人不能进入签约"
+    review_children = [item["title"] for item in _xmind_children(review_case)]
+    assert "pc:合伙人状态为待审核" in review_children
+    assert "步骤1:使用待审核合伙人账号登录" in review_children
+    assert "步骤2:尝试进入签约流程" in review_children
+    assert "审核" in review_children
+    edited = _edit_review_xmind(
+        review_xmind,
+        tmp_path / "review-edited.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        reviewer="alice",
+        comment="业务预期明确",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+    )
 
     final = run_json(
         "finish",
         "--workspace",
         str(workspace),
         "--review",
-        str(review_path),
+        str(edited),
         "--reviewer",
         "alice",
     )
     assert final["package_status"] == "reviewed"
-    document = (workspace / "test-cases.md").read_text(encoding="utf-8")
-    assert "{{" not in document
-    assert "BTC-001" in document
-    assert "approved" in document
-    assert "来源场景" in document
-    assert "操作步骤与预期" in document
-    assert "业务预期明确" in document
+    assert final["document_xmind"] == str(workspace / "test-cases.xmind")
+    assert not (workspace / "test-cases.md").exists()
+    assert not (workspace / "test-cases.csv").exists()
+    final_content = _read_xmind_file(workspace / "test-cases.xmind")
+    final_root = final_content[0]["rootTopic"]
+    final_cases = [
+        item
+        for item in _xmind_children(final_root)
+        if str(item.get("title") or "").startswith("tc:")
+    ]
+    assert [item["title"] for item in final_cases] == [
+        "tc:待审核合伙人不能进入签约"
+    ]
+    final_children = [item["title"] for item in _xmind_children(final_cases[0])]
+    assert "pc:合伙人状态为待审核" in final_children
+    assert "审核" not in final_children
+    final_step = next(
+        item
+        for item in _xmind_children(final_cases[0])
+        if item["title"] == "步骤2:尝试进入签约流程"
+    )
+    assert [item["title"] for item in _xmind_children(final_step)] == [
+        "系统拒绝进入签约流程",
+        "合伙人保持在待审核状态",
+    ]
     log = json.loads((workspace / "review-log.json").read_text(encoding="utf-8"))
     assert log["cases"][0]["review"]["reviewer"] == "alice"
     metrics = json.loads(
@@ -597,109 +622,7 @@ def test_submit_finish_and_apply_human_review(tmp_path: Path) -> None:
     assert metrics["target_met"] is True
 
 
-def test_import_csv_matches_uploaded_template_and_maps_fields(
-    tmp_path: Path,
-) -> None:
-    project, requirement, rules, _ = write_sources(tmp_path)
-    started = start_workspace(project, requirement, rules)
-    workspace = Path(started["workspace"])
-    submit_business_model(workspace)
-    draft = make_valid_draft(workspace)
-    draft["cases"][0].update(
-        {
-            "directory": "合伙人/审核",
-            "owner": "alice",
-            "work_item_refs": ["CRM-123"],
-            "tags": ["签约", "权限"],
-            "call_entry": "POST /partner/sign",
-            "automation_class": "PartnerSignTest",
-            "automation_method": "pendingCannotSign",
-            "postconditions": ["合伙人状态保持待审核"],
-        }
-    )
-    fallback = deepcopy(draft["cases"][0])
-    fallback["case_key"] = "pending_partner_can_retry"
-    fallback["title"] = "待审核合伙人可以查看审核状态"
-    for key in (
-        "directory",
-        "owner",
-        "work_item_refs",
-        "tags",
-        "call_entry",
-        "automation_class",
-        "automation_method",
-        "postconditions",
-    ):
-        fallback.pop(key, None)
-    fallback["steps"][-1]["expected_results"] = ["页面展示当前审核状态"]
-    draft["cases"].append(fallback)
-    draft_path = write_draft(workspace, draft)
-    run_json("submit", "--workspace", str(workspace), "--input", str(draft_path))
-
-    review_ready = run_json("finish", "--workspace", str(workspace))
-    csv_path = workspace / "test-cases.draft.csv"
-    assert review_ready["draft_csv"] == str(csv_path)
-    assert csv_path.read_bytes().startswith(b"\xef\xbb\xbf")
-    fieldnames, rows = read_csv_table(csv_path)
-    expected_header = [
-        "标题",
-        "目录",
-        "负责人",
-        "前置条件",
-        "步骤描述",
-        "预期结果",
-        "关联工作项",
-        "优先级",
-        "类型",
-        "标签",
-        "调用入口",
-        "自动化类名",
-        "自动化方法名",
-    ]
-    assert fieldnames == expected_header
-    template_header = (
-        SKILL_ROOT / "templates" / "test-cases.csv"
-    ).read_text(encoding="utf-8-sig").strip()
-    assert template_header == ",".join(expected_header)
-    assert len(rows) == 2
-
-    explicit = next(row for row in rows if row["标题"] == "待审核合伙人不能进入签约")
-    assert explicit["目录"] == "合伙人/审核"
-    assert explicit["负责人"] == "alice"
-    assert explicit["前置条件"] == "1. 合伙人状态为待审核"
-    assert explicit["步骤描述"] == (
-        "1. 使用待审核合伙人账号登录\n"
-        "2. 尝试进入签约流程"
-    )
-    assert explicit["预期结果"] == (
-        "1. 成功进入待审核合伙人首页\n"
-        "2. 系统拒绝进入签约流程；合伙人保持在待审核状态\n"
-        "后置条件：合伙人状态保持待审核"
-    )
-    assert explicit["关联工作项"] == "CRM-123"
-    assert explicit["优先级"] == "P0"
-    assert explicit["类型"] == "negative"
-    assert explicit["标签"] == "签约; 权限"
-    assert explicit["调用入口"] == "POST /partner/sign"
-    assert explicit["自动化类名"] == "PartnerSignTest"
-    assert explicit["自动化方法名"] == "pendingCannotSign"
-
-    fallback_row = next(
-        row for row in rows if row["标题"] == "待审核合伙人可以查看审核状态"
-    )
-    assert fallback_row["目录"] == "合伙人注册"
-    assert fallback_row["负责人"] == ""
-    assert "REQ-" in fallback_row["关联工作项"]
-    assert "BR-" in fallback_row["关联工作项"]
-    assert fallback_row["标签"] == (
-        "pending_partner_can_retry; pending_partner_cannot_sign; 合伙人; Web"
-    )
-    assert fallback_row["调用入口"] == ""
-    assert fallback_row["自动化类名"] == ""
-    assert fallback_row["自动化方法名"] == ""
-
-
-def test_final_import_csv_contains_only_approved_cases(tmp_path: Path) -> None:
+def test_final_xmind_contains_only_approved_cases(tmp_path: Path) -> None:
     project, requirement, rules, _ = write_sources(tmp_path)
     started = start_workspace(project, requirement, rules)
     workspace = Path(started["workspace"])
@@ -714,46 +637,51 @@ def test_final_import_csv_contains_only_approved_cases(tmp_path: Path) -> None:
     run_json("submit", "--workspace", str(workspace), "--input", str(draft_path))
     run_json("finish", "--workspace", str(workspace))
 
-    review_path = workspace / "test-cases.review.csv"
-    with review_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        review_rows = list(reader)
-        review_fields = list(reader.fieldnames or [])
-    for row in review_rows:
-        row["reviewer"] = "alice"
-        if row["case_key"] == "pending_partner_cannot_sign":
-            row["decision"] = "approve"
-            row["decision_chain_ok"] = "yes"
-            row["evidence_relevance_ok"] = "yes"
-        else:
-            row["decision"] = "reject"
-            row["decision_reason"] = "duplicate_case"
-            row["decision_chain_ok"] = "yes"
-            row["evidence_relevance_ok"] = "yes"
-    with review_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=review_fields)
-        writer.writeheader()
-        writer.writerows(review_rows)
+    review_xmind = workspace / "test-cases.review.xmind"
+    edited = _edit_review_xmind(
+        review_xmind,
+        tmp_path / "review-both.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        reviewer="alice",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+    )
+    edited = _edit_review_xmind(
+        edited,
+        edited,
+        case_key="pending_partner_sign_rejected",
+        decision="reject",
+        decision_reason="duplicate_case",
+        reviewer="alice",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+    )
 
     final = run_json(
         "finish",
         "--workspace",
         str(workspace),
         "--review",
-        str(review_path),
+        str(edited),
         "--reviewer",
         "alice",
     )
-    final_csv = workspace / "test-cases.csv"
     assert final["package_status"] == "reviewed"
-    assert final["document_csv"] == str(final_csv)
-    _, final_rows = read_csv_table(final_csv)
-    assert [row["标题"] for row in final_rows] == ["待审核合伙人不能进入签约"]
-    _, draft_rows = read_csv_table(workspace / "test-cases.draft.csv")
-    assert len(draft_rows) == 2
-    assert "待审核合伙人签约路径重复用例" in (
-        workspace / "test-cases.md"
-    ).read_text(encoding="utf-8")
+    review_content = _read_xmind_file(review_xmind)
+    review_cases = [
+        item
+        for item in _xmind_children(review_content[0]["rootTopic"])
+        if str(item.get("title") or "").startswith("tc:")
+    ]
+    assert len(review_cases) == 2
+    final_content = _read_xmind_file(workspace / "test-cases.xmind")
+    final_cases = _xmind_children(final_content[0]["rootTopic"])
+    assert [item["title"] for item in final_cases] == [
+        "tc:待审核合伙人不能进入签约"
+    ]
+    assert not (workspace / "test-cases.csv").exists()
+    assert not (workspace / "test-cases.md").exists()
 
 
 def test_compliance_score_and_semantic_dedup_are_reported(tmp_path: Path) -> None:
@@ -802,17 +730,9 @@ def test_compliance_score_and_semantic_dedup_are_reported(tmp_path: Path) -> Non
     assert "DUP-001" in (workspace / "dedup-report.md").read_text(encoding="utf-8")
     review_ready = run_json("finish", "--workspace", str(workspace))
     assert review_ready["package_status"] == "awaiting_review"
-    header = (workspace / "test-cases.review.csv").read_text(
-        encoding="utf-8"
-    ).splitlines()[0]
-    assert "compliance_score" in header
-    assert "compliance_grade" in header
-    assert "semantic_status" in header
-    assert "decision_chain_ok" in header
-    assert "evidence_relevance_ok" in header
-    assert "quality_score" not in header
-    assert "decision_reason" in header
-    assert "semantic_group" in header
+    assert (workspace / "test-cases.review.xmind").is_file()
+    assert not (workspace / "test-cases.review.csv").exists()
+    assert not (workspace / "test-cases.draft.csv").exists()
 
 
 def test_should_scenario_is_deferred_outside_core_set(tmp_path: Path) -> None:
@@ -883,18 +803,17 @@ def test_defer_keeps_review_incomplete(tmp_path: Path) -> None:
     path = write_draft(workspace, draft)
     run_json("submit", "--workspace", str(workspace), "--input", str(path))
     run_json("finish", "--workspace", str(workspace))
-    review_path = workspace / "test-cases.review.csv"
-    rows = list(csv.DictReader(review_path.read_text(encoding="utf-8").splitlines()))
-    rows[0]["decision"] = "defer"
-    rows[0]["decision_reason"] = "requirement_ambiguous"
-    rows[0]["decision_chain_ok"] = "yes"
-    rows[0]["evidence_relevance_ok"] = "yes"
-    rows[0]["reviewer"] = "bob"
-    rows[0]["comment"] = "待产品确认"
-    with review_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    review_path = _edit_review_xmind(
+        workspace / "test-cases.review.xmind",
+        tmp_path / "review-defer.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="defer",
+        decision_reason="requirement_ambiguous",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+        reviewer="bob",
+        comment="待产品确认",
+    )
     final = run_json(
         "finish",
         "--workspace",
@@ -919,17 +838,16 @@ def test_modify_decision_requires_structured_reason(tmp_path: Path) -> None:
     path = write_draft(workspace, draft)
     run_json("submit", "--workspace", str(workspace), "--input", str(path))
     run_json("finish", "--workspace", str(workspace))
-    review_path = workspace / "test-cases.review.csv"
-    rows = list(csv.DictReader(review_path.read_text(encoding="utf-8").splitlines()))
-    rows[0]["decision"] = "modify"
-    rows[0]["decision_reason"] = ""
-    rows[0]["decision_chain_ok"] = "yes"
-    rows[0]["evidence_relevance_ok"] = "yes"
-    rows[0]["reviewer"] = "alice"
-    with review_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    review_path = _edit_review_xmind(
+        workspace / "test-cases.review.xmind",
+        tmp_path / "review-modify-invalid.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="modify",
+        decision_reason="",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+        reviewer="alice",
+    )
     result = run_cli(
         "finish",
         "--workspace",
@@ -955,18 +873,17 @@ def test_review_feedback_and_adoption_rates_flow_to_next_iteration(
     path = write_draft(workspace, draft)
     run_json("submit", "--workspace", str(workspace), "--input", str(path))
     run_json("finish", "--workspace", str(workspace))
-    review_path = workspace / "test-cases.review.csv"
-    rows = list(csv.DictReader(review_path.read_text(encoding="utf-8").splitlines()))
-    rows[0]["decision"] = "modify"
-    rows[0]["decision_reason"] = "expected_result_unclear"
-    rows[0]["decision_chain_ok"] = "yes"
-    rows[0]["evidence_relevance_ok"] = "yes"
-    rows[0]["reviewer"] = "alice"
-    rows[0]["comment"] = "第二步预期不够可观察"
-    with review_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    review_path = _edit_review_xmind(
+        workspace / "test-cases.review.xmind",
+        tmp_path / "review-feedback.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="modify",
+        decision_reason="expected_result_unclear",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+        reviewer="alice",
+        comment="第二步预期不够可观察",
+    )
     first = run_json(
         "finish",
         "--workspace",
@@ -981,15 +898,16 @@ def test_review_feedback_and_adoption_rates_flow_to_next_iteration(
     assert first_metrics["first_pass_adoption_rate"] == 0.0
     assert first_metrics["final_adoption_rate"] == 0.0
 
-    rows[0]["decision"] = "approve"
-    rows[0]["decision_reason"] = ""
-    rows[0]["decision_chain_ok"] = "yes"
-    rows[0]["evidence_relevance_ok"] = "yes"
-    rows[0]["comment"] = "修改后采用"
-    with review_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    _edit_review_xmind(
+        review_path,
+        review_path,
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        decision_reason="",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+        comment="修改后采用",
+    )
     second = run_json(
         "finish",
         "--workspace",
@@ -1025,16 +943,15 @@ def test_changed_version_requires_re_review(tmp_path: Path) -> None:
         str(first_draft_path),
     )
     run_json("finish", "--workspace", str(first_workspace))
-    review_path = first_workspace / "test-cases.review.csv"
-    rows = list(csv.DictReader(review_path.read_text(encoding="utf-8").splitlines()))
-    rows[0]["decision"] = "approve"
-    rows[0]["decision_chain_ok"] = "yes"
-    rows[0]["evidence_relevance_ok"] = "yes"
-    rows[0]["reviewer"] = "alice"
-    with review_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    review_path = _edit_review_xmind(
+        first_workspace / "test-cases.review.xmind",
+        tmp_path / "review-first-version.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+        reviewer="alice",
+    )
     run_json(
         "finish",
         "--workspace",
@@ -1116,26 +1033,6 @@ def test_truncated_coverage_targets_are_reported(tmp_path: Path) -> None:
     assert manifest["truncated_targets"] == started["truncated_targets"]
 
 
-def test_review_csv_template_matches_generated_header(tmp_path: Path) -> None:
-    project, requirement, rules, _ = write_sources(tmp_path)
-    started = start_workspace(project, requirement, rules)
-    workspace = Path(started["workspace"])
-    submit_business_model(workspace)
-    draft_path = write_draft(workspace, make_valid_draft(workspace))
-    run_json("submit", "--workspace", str(workspace), "--input", str(draft_path))
-    run_json("finish", "--workspace", str(workspace))
-    template_header = (
-        SKILL_ROOT / "templates" / "review.csv"
-    ).read_text(encoding="utf-8").strip()
-    generated_header = (workspace / "test-cases.review.csv").read_text(
-        encoding="utf-8-sig"
-    ).splitlines()[0]
-    assert template_header == generated_header
-    assert (workspace / "test-cases.review.csv").read_bytes().startswith(
-        b"\xef\xbb\xbf"
-    )
-
-
 def test_accepted_is_rejected_as_decision_reason(tmp_path: Path) -> None:
     project, requirement, rules, _ = write_sources(tmp_path)
     started = start_workspace(project, requirement, rules)
@@ -1144,17 +1041,16 @@ def test_accepted_is_rejected_as_decision_reason(tmp_path: Path) -> None:
     draft_path = write_draft(workspace, make_valid_draft(workspace))
     run_json("submit", "--workspace", str(workspace), "--input", str(draft_path))
     run_json("finish", "--workspace", str(workspace))
-    review_path = workspace / "test-cases.review.csv"
-    rows = list(csv.DictReader(review_path.read_text(encoding="utf-8").splitlines()))
-    rows[0]["decision"] = "approve"
-    rows[0]["decision_reason"] = "accepted"
-    rows[0]["decision_chain_ok"] = "yes"
-    rows[0]["evidence_relevance_ok"] = "yes"
-    rows[0]["reviewer"] = "alice"
-    with review_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    review_path = _edit_review_xmind(
+        workspace / "test-cases.review.xmind",
+        tmp_path / "review-accepted-reason.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        decision_reason="accepted",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+        reviewer="alice",
+    )
     result = run_cli(
         "finish",
         "--workspace",
@@ -1176,6 +1072,12 @@ def test_install_copies_skill_and_rejects_existing_target(tmp_path: Path) -> Non
     destination = target / "business-test-case-design"
     assert (destination / "SKILL.md").is_file()
     assert (destination / "scripts" / "case_skill.py").is_file()
+    assert (
+        destination / "templates" / "测试用例格式模版.xmind"
+    ).is_file()
+    assert not (destination / "templates" / "review.csv").exists()
+    assert not (destination / "templates" / "test-cases.csv").exists()
+    assert not (destination / "templates" / "test-cases.md").exists()
     assert not (destination / "tests").exists()
     manifest = json.loads(
         (destination / ".install-manifest.json").read_text(encoding="utf-8")
@@ -1224,6 +1126,42 @@ def _write_xmind_file(path: Path, content: list[dict]) -> None:
         archive.writestr("manifest.json", "{}")
 
 
+def _find_case_topic_by_key(root: dict, case_key: str) -> dict:
+    marker = f"case_key:{case_key}"
+    for topic in _xmind_children(root):
+        if marker in (topic.get("labels") or []):
+            return topic
+    raise AssertionError(f"case topic not found for key: {case_key}")
+
+
+def _set_case_label(topic: dict, prefix: str, value: str) -> None:
+    labels = list(topic.get("labels") or [])
+    for index, label in enumerate(labels):
+        if str(label).startswith(prefix):
+            labels[index] = f"{prefix}{value}"
+            topic["labels"] = labels
+            return
+    labels.append(f"{prefix}{value}")
+    topic["labels"] = labels
+
+
+def _edit_review_xmind(
+    source: Path,
+    destination: Path,
+    *,
+    case_key: str,
+    **updates: str,
+) -> Path:
+    content = _read_xmind_file(source)
+    root = content[0]["rootTopic"]
+    case_topic = _find_case_topic_by_key(root, case_key)
+    review_topic = _find_review_topic(case_topic)
+    for key, value in updates.items():
+        _set_review_value(review_topic, key, value)
+    _write_xmind_file(destination, content)
+    return destination
+
+
 def _prepare_review_workspace(tmp_path: Path) -> Path:
     project, requirement, rules, _ = write_sources(tmp_path)
     started = start_workspace(project, requirement, rules)
@@ -1243,20 +1181,33 @@ def test_finish_generates_xmind_review_and_final_roundtrip(tmp_path: Path) -> No
     assert review_ready["review_xmind"] == str(review_xmind)
     content = _read_xmind_file(review_xmind)
     root = content[0]["rootTopic"]
-    review_topic = _find_review_topic(_find_case_topic(root, "BTC-001"))
+    case_topic = _find_case_topic_by_key(
+        root,
+        "pending_partner_cannot_sign",
+    )
+    assert case_topic["title"] == "tc:待审核合伙人不能进入签约"
+    assert [
+        topic["title"]
+        for topic in _xmind_children(case_topic)
+        if topic["title"].startswith("pc:")
+    ] == ["pc:合伙人状态为待审核"]
+    review_topic = _find_review_topic(case_topic)
     review_titles = [topic["title"] for topic in _xmind_children(review_topic)]
     assert "decision: " in review_titles
     assert "decision_reason: " in review_titles
     assert "reviewer: " in review_titles
     assert "comment: " in review_titles
 
-    _set_review_value(review_topic, "decision", "approve")
-    _set_review_value(review_topic, "decision_chain_ok", "yes")
-    _set_review_value(review_topic, "evidence_relevance_ok", "yes")
-    _set_review_value(review_topic, "reviewer", "alice")
-    _set_review_value(review_topic, "comment", "业务预期明确")
-    edited = workspace / "review-edited.xmind"
-    _write_xmind_file(edited, content)
+    edited = _edit_review_xmind(
+        review_xmind,
+        workspace / "review-edited.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+        reviewer="alice",
+        comment="业务预期明确",
+    )
 
     final = run_json(
         "finish",
@@ -1270,12 +1221,18 @@ def test_finish_generates_xmind_review_and_final_roundtrip(tmp_path: Path) -> No
     assert final_xmind.is_file()
     assert final["document_xmind"] == str(final_xmind)
     final_root = _read_xmind_file(final_xmind)[0]["rootTopic"]
-    final_case = _find_case_topic(final_root, "BTC-001")
-    assert "审核:approved" in (final_case.get("labels") or [])
-    final_review = _find_review_topic(final_case)
-    review_values = {topic["title"] for topic in _xmind_children(final_review)}
-    assert "decision: approve" in review_values
-    assert "reviewer: alice" in review_values
+    final_cases = [
+        topic
+        for topic in _xmind_children(final_root)
+        if str(topic.get("title") or "").startswith("tc:")
+    ]
+    assert [topic["title"] for topic in final_cases] == [
+        "tc:待审核合伙人不能进入签约"
+    ]
+    assert all(
+        topic["title"] != "审核"
+        for topic in _xmind_children(final_cases[0])
+    )
     log = json.loads((workspace / "review-log.json").read_text(encoding="utf-8"))
     assert log["cases"][0]["review"]["decision"] == "approve"
     assert log["review_file"].endswith("review-edited.xmind")
@@ -1284,15 +1241,15 @@ def test_finish_generates_xmind_review_and_final_roundtrip(tmp_path: Path) -> No
 def test_xmind_review_requires_reason_for_modify(tmp_path: Path) -> None:
     workspace = _prepare_review_workspace(tmp_path)
     run_json("finish", "--workspace", str(workspace))
-    content = _read_xmind_file(workspace / "test-cases.review.xmind")
-    root = content[0]["rootTopic"]
-    review_topic = _find_review_topic(_find_case_topic(root, "BTC-001"))
-    _set_review_value(review_topic, "decision", "modify")
-    _set_review_value(review_topic, "decision_chain_ok", "yes")
-    _set_review_value(review_topic, "evidence_relevance_ok", "yes")
-    _set_review_value(review_topic, "reviewer", "alice")
-    edited = workspace / "review-invalid.xmind"
-    _write_xmind_file(edited, content)
+    edited = _edit_review_xmind(
+        workspace / "test-cases.review.xmind",
+        workspace / "review-invalid.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="modify",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+        reviewer="alice",
+    )
     result = run_cli(
         "finish",
         "--workspace",
@@ -1305,6 +1262,22 @@ def test_xmind_review_requires_reason_for_modify(tmp_path: Path) -> None:
         (workspace / "review-validation.json").read_text(encoding="utf-8")
     )["errors"]
     assert any(item["code"] == "review.reason_missing" for item in errors)
+
+
+def test_csv_review_is_rejected(tmp_path: Path) -> None:
+    workspace = _prepare_review_workspace(tmp_path)
+    run_json("finish", "--workspace", str(workspace))
+    legacy_csv = tmp_path / "legacy-review.csv"
+    legacy_csv.write_text("case_key,decision\n", encoding="utf-8")
+    result = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        "--review",
+        str(legacy_csv),
+    )
+    assert result.returncode == 2
+    assert "XMind" in result.stderr
 
 
 def test_source_terms_and_existing_record_preconditions_are_enforced(
@@ -1469,21 +1442,6 @@ def test_source_terms_and_existing_record_preconditions_are_enforced(
     assert submitted["ok"] is True
 
 
-def _edit_first_review_row(path: Path, **updates: str) -> None:
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        fieldnames = list(reader.fieldnames or [])
-        rows = list(reader)
-    if updates.get("decision") == "approve":
-        updates.setdefault("decision_chain_ok", "yes")
-        updates.setdefault("evidence_relevance_ok", "yes")
-    rows[0].update(updates)
-    with path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
 def test_skill_frontmatter_has_platform_metadata() -> None:
     text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
     frontmatter = text.split("---", 2)[1]
@@ -1495,7 +1453,7 @@ def test_skill_frontmatter_has_platform_metadata() -> None:
         "description_en",
     ):
         assert f"{field}:" in frontmatter
-    assert "version: 1.2.0" in frontmatter
+    assert "version: 1.3.0" in frontmatter
     assert "display_name: 业务测试用例设计" in frontmatter
     assert "display_name: 需求分析" not in frontmatter
 
@@ -1697,7 +1655,8 @@ def test_invalid_submit_preserves_prior_outputs_and_blocks_finish(
 ) -> None:
     workspace = _prepare_review_workspace(tmp_path)
     run_json("finish", "--workspace", str(workspace))
-    prior_draft = (workspace / "test-cases.draft.md").read_text(encoding="utf-8")
+    prior_review = workspace / "test-cases.review.xmind"
+    prior_review_bytes = prior_review.read_bytes()
     bad = make_valid_draft(workspace)
     bad["cases"][0]["title"] = ""
     bad_path = write_draft(workspace, bad)
@@ -1710,7 +1669,7 @@ def test_invalid_submit_preserves_prior_outputs_and_blocks_finish(
     )
     assert result.returncode == 2
     assert (workspace / "case-draft.json").is_file()
-    assert (workspace / "test-cases.draft.md").read_text(encoding="utf-8") == prior_draft
+    assert prior_review.read_bytes() == prior_review_bytes
     finish = run_cli("finish", "--workspace", str(workspace))
     assert finish.returncode == 2
     manifest = json.loads(
@@ -1735,11 +1694,14 @@ def test_unchanged_reviewed_case_is_preserved_in_new_version(
         str(first_draft_path),
     )
     run_json("finish", "--workspace", str(first_workspace))
-    first_review = first_workspace / "test-cases.review.csv"
-    _edit_first_review_row(
-        first_review,
+    first_review = _edit_review_xmind(
+        first_workspace / "test-cases.review.xmind",
+        tmp_path / "review-first-approved.xmind",
+        case_key="pending_partner_cannot_sign",
         decision="approve",
         reviewer="alice",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
     )
     run_json(
         "finish",
@@ -1777,21 +1739,29 @@ def test_unchanged_reviewed_case_is_preserved_in_new_version(
     assert normalized["cases"][0]["review"]["status"] == "approved"
     assert normalized["cases"][0]["review"]["decision"] == "approve"
     run_json("finish", "--workspace", str(second_workspace))
-    rows = list(
-        csv.DictReader(
-            (second_workspace / "test-cases.review.csv")
-            .read_text(encoding="utf-8-sig")
-            .splitlines()
-        )
+    second_review = second_workspace / "test-cases.review.xmind"
+    second_root = _read_xmind_file(second_review)[0]["rootTopic"]
+    second_case = _find_case_topic_by_key(
+        second_root,
+        "pending_partner_cannot_sign",
     )
-    assert rows[0]["decision"] == "approve"
-    assert rows[0]["case_fingerprint"] == normalized["cases"][0]["fingerprint"]
+    assert (
+        f"case_fingerprint:{normalized['cases'][0]['fingerprint']}"
+        in (second_case.get("labels") or [])
+    )
+    second_review_titles = {
+        topic["title"]
+        for topic in _xmind_children(_find_review_topic(second_case))
+    }
+    assert "decision: approve" in second_review_titles
+    assert "decision_chain_ok: yes" in second_review_titles
+    assert "evidence_relevance_ok: yes" in second_review_titles
     final = run_json(
         "finish",
         "--workspace",
         str(second_workspace),
         "--review",
-        str(second_workspace / "test-cases.review.csv"),
+        str(second_review),
     )
     assert final["package_status"] == "reviewed"
 
@@ -1807,32 +1777,32 @@ def test_incremental_review_preserves_prior_case_decisions(tmp_path: Path) -> No
     draft_path = write_draft(workspace, draft)
     run_json("submit", "--workspace", str(workspace), "--input", str(draft_path))
     run_json("finish", "--workspace", str(workspace))
-    complete_review = workspace / "test-cases.review.csv"
-
-    def write_subset(case_key: str, destination: Path) -> None:
-        with complete_review.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            fields = list(reader.fieldnames or [])
-            rows = [row for row in reader if row["case_key"] == case_key]
-        rows[0]["decision"] = "approve"
-        rows[0]["decision_chain_ok"] = "yes"
-        rows[0]["evidence_relevance_ok"] = "yes"
-        rows[0]["reviewer"] = "alice"
-        with destination.open("w", encoding="utf-8-sig", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
-
-    first_review = tmp_path / "review-first.csv"
-    second_review = tmp_path / "review-second.csv"
-    write_subset("pending_partner_cannot_sign", first_review)
-    write_subset("pending_partner_cannot_sign_second", second_review)
-    run_json(
+    complete_review = workspace / "test-cases.review.xmind"
+    first_review = _edit_review_xmind(
+        complete_review,
+        tmp_path / "review-first-case.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        reviewer="alice",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+    )
+    first = run_json(
         "finish",
         "--workspace",
         str(workspace),
         "--review",
         str(first_review),
+    )
+    assert first["package_status"] == "reviewed_incomplete"
+    second_review = _edit_review_xmind(
+        first_review,
+        tmp_path / "review-second-case.xmind",
+        case_key="pending_partner_cannot_sign_second",
+        decision="approve",
+        reviewer="alice",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
     )
     final = run_json(
         "finish",
@@ -1870,11 +1840,14 @@ def test_renamed_case_key_preserves_review_by_content_identity(
         str(first_draft_path),
     )
     run_json("finish", "--workspace", str(first_workspace))
-    first_review = first_workspace / "test-cases.review.csv"
-    _edit_first_review_row(
-        first_review,
+    first_review = _edit_review_xmind(
+        first_workspace / "test-cases.review.xmind",
+        tmp_path / "review-renamed.xmind",
+        case_key="pending_partner_cannot_sign",
         decision="approve",
         reviewer="alice",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
     )
     run_json(
         "finish",
@@ -1925,49 +1898,14 @@ def test_review_files_must_bind_to_current_case_fingerprint(
 ) -> None:
     workspace = _prepare_review_workspace(tmp_path)
     run_json("finish", "--workspace", str(workspace))
-    original = workspace / "test-cases.review.csv"
-
-    stale = tmp_path / "stale-review.csv"
-    stale.write_bytes(original.read_bytes())
-    _edit_first_review_row(stale, case_fingerprint="0" * 64)
-    result = run_cli(
-        "finish",
-        "--workspace",
-        str(workspace),
-        "--review",
-        str(stale),
-    )
-    assert result.returncode == 2
-    errors = json.loads(
-        (workspace / "review-validation.json").read_text(encoding="utf-8")
-    )["errors"]
-    assert any(item["code"] == "review.case_changed" for item in errors)
-
-    bad_title = tmp_path / "bad-title-review.csv"
-    bad_title.write_bytes(original.read_bytes())
-    _edit_first_review_row(bad_title, title="被篡改的标题")
-    result = run_cli(
-        "finish",
-        "--workspace",
-        str(workspace),
-        "--review",
-        str(bad_title),
-    )
-    assert result.returncode == 2
-    errors = json.loads(
-        (workspace / "review-validation.json").read_text(encoding="utf-8")
-    )["errors"]
-    assert any(item["code"] == "review.title_mismatch" for item in errors)
-
-    content = _read_xmind_file(workspace / "test-cases.review.xmind")
+    original = workspace / "test-cases.review.xmind"
+    content = _read_xmind_file(original)
     root = content[0]["rootTopic"]
-    case_topic = _find_case_topic(root, "BTC-001")
-    for child in _xmind_children(case_topic):
-        if str(child.get("title") or "").startswith("case_fingerprint:"):
-            child["title"] = f"case_fingerprint: {'0' * 64}"
-            break
-    else:
-        raise AssertionError("case_fingerprint topic not found")
+    case_topic = _find_case_topic_by_key(
+        root,
+        "pending_partner_cannot_sign",
+    )
+    _set_case_label(case_topic, "case_fingerprint:", "0" * 64)
     edited = tmp_path / "stale-review.xmind"
     _write_xmind_file(edited, content)
     result = run_cli(
@@ -1982,6 +1920,28 @@ def test_review_files_must_bind_to_current_case_fingerprint(
         (workspace / "review-validation.json").read_text(encoding="utf-8")
     )["errors"]
     assert any(item["code"] == "review.case_changed" for item in errors)
+
+    content = _read_xmind_file(original)
+    root = content[0]["rootTopic"]
+    case_topic = _find_case_topic_by_key(
+        root,
+        "pending_partner_cannot_sign",
+    )
+    case_topic["title"] = "tc:被篡改的标题"
+    edited = tmp_path / "bad-title-review.xmind"
+    _write_xmind_file(edited, content)
+    result = run_cli(
+        "finish",
+        "--workspace",
+        str(workspace),
+        "--review",
+        str(edited),
+    )
+    assert result.returncode == 2
+    errors = json.loads(
+        (workspace / "review-validation.json").read_text(encoding="utf-8")
+    )["errors"]
+    assert any(item["code"] == "review.title_mismatch" for item in errors)
 
 
 def test_full_field_list_can_use_count_grammar_and_paragraphs_stay_scoped(
@@ -2076,45 +2036,20 @@ def test_full_field_list_can_use_count_grammar_and_paragraphs_stay_scoped(
     assert submitted_b["package_status"] == "model_ready"
 
 
-def test_review_csv_supports_gbk_and_first_pass_metric_handles_pending(
-    tmp_path: Path,
-) -> None:
-    workspace = _prepare_review_workspace(tmp_path)
-    run_json("finish", "--workspace", str(workspace))
-    review_path = workspace / "test-cases.review.csv"
-    text = review_path.read_text(encoding="utf-8-sig")
-    gbk_path = tmp_path / "test-cases.review.gbk.csv"
-    gbk_path.write_text(text, encoding="gb18030")
-    first = run_json(
-        "finish",
-        "--workspace",
-        str(workspace),
-        "--review",
-        str(gbk_path),
-    )
-    assert first["package_status"] == "reviewed_incomplete"
-    _edit_first_review_row(review_path, decision="approve", reviewer="alice")
-    second = run_json(
-        "finish",
-        "--workspace",
-        str(workspace),
-        "--review",
-        str(review_path),
-    )
-    assert second["package_status"] == "reviewed"
-    metrics = json.loads(
-        (workspace / "review-metrics.json").read_text(encoding="utf-8")
-    )
-    assert metrics["first_pass_adoption_rate"] == 0.0
-
-
 def test_successful_review_clears_stale_validation_and_source_warning_is_emitted(
     tmp_path: Path,
 ) -> None:
     workspace = _prepare_review_workspace(tmp_path)
     run_json("finish", "--workspace", str(workspace))
-    review_path = workspace / "test-cases.review.csv"
-    _edit_first_review_row(review_path, decision="modify", reviewer="alice")
+    review_path = _edit_review_xmind(
+        workspace / "test-cases.review.xmind",
+        tmp_path / "review-modify-missing-reason.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="modify",
+        reviewer="alice",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+    )
     failed = run_cli(
         "finish",
         "--workspace",
@@ -2129,7 +2064,15 @@ def test_successful_review_clears_stale_validation_and_source_warning_is_emitted
         )["valid"]
         is False
     )
-    _edit_first_review_row(review_path, decision="approve", reviewer="alice")
+    _edit_review_xmind(
+        review_path,
+        review_path,
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        reviewer="alice",
+        decision_chain_ok="yes",
+        evidence_relevance_ok="yes",
+    )
     run_json(
         "finish",
         "--workspace",
@@ -2226,25 +2169,18 @@ def test_review_assets_are_never_overwritten_or_deleted(tmp_path: Path) -> None:
     run_json("finish", "--workspace", str(workspace))
     repeated = run_json("finish", "--workspace", str(workspace))
     assert repeated["package_status"] == "awaiting_review"
-    review_csv = workspace / "test-cases.review.csv"
     review_xmind = workspace / "test-cases.review.xmind"
-    _edit_first_review_row(
-        review_csv,
-        decision="approve",
-        reviewer="alice",
-        comment="人工审核完成",
-    )
     content = _read_xmind_file(review_xmind)
     root = content[0]["rootTopic"]
-    review_topic = _find_review_topic(_find_case_topic(root, "BTC-001"))
+    review_topic = _find_review_topic(
+        _find_case_topic_by_key(root, "pending_partner_cannot_sign")
+    )
     _set_review_value(review_topic, "comment", "人工修改脑图")
     _write_xmind_file(review_xmind, content)
-    csv_before = review_csv.read_bytes()
     xmind_before = review_xmind.read_bytes()
 
     finish = run_cli("finish", "--workspace", str(workspace))
     assert finish.returncode == 2
-    assert review_csv.read_bytes() == csv_before
     assert review_xmind.read_bytes() == xmind_before
 
     draft_path = write_draft(workspace, make_valid_draft(workspace))
@@ -2256,7 +2192,6 @@ def test_review_assets_are_never_overwritten_or_deleted(tmp_path: Path) -> None:
         str(draft_path),
     )
     assert submit.returncode == 2
-    assert review_csv.read_bytes() == csv_before
     assert review_xmind.read_bytes() == xmind_before
 
     model_path = workspace / "model-resubmit.json"
@@ -2272,7 +2207,6 @@ def test_review_assets_are_never_overwritten_or_deleted(tmp_path: Path) -> None:
         str(model_path),
     )
     assert submit_model.returncode == 2
-    assert review_csv.read_bytes() == csv_before
     assert review_xmind.read_bytes() == xmind_before
 
 
@@ -2586,18 +2520,13 @@ def test_independent_semantic_review_controls_verified_status(
 def test_human_approve_requires_semantic_checklist(tmp_path: Path) -> None:
     workspace = _prepare_review_workspace(tmp_path)
     run_json("finish", "--workspace", str(workspace))
-    review_path = workspace / "test-cases.review.csv"
-    rows = list(
-        csv.DictReader(
-            review_path.read_text(encoding="utf-8-sig").splitlines()
-        )
+    review_path = _edit_review_xmind(
+        workspace / "test-cases.review.xmind",
+        tmp_path / "review-missing-checks.xmind",
+        case_key="pending_partner_cannot_sign",
+        decision="approve",
+        reviewer="alice",
     )
-    rows[0]["decision"] = "approve"
-    rows[0]["reviewer"] = "alice"
-    with review_path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
     result = run_cli(
         "finish",
         "--workspace",

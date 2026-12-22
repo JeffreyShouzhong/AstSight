@@ -33,7 +33,7 @@
 - 关联判定链的 `must` 场景缺少 `gate_trace`，短路门没有 `match` 场景，或非末位门没有 `pass` 场景。
 - `assertion_evidence` 提供的断言不属于当前步骤、遗漏任一 `expected_results`、引用了用例级未声明的目标，或引用与断言没有任何有意义关联。
 - `questions` 缺少问题内容或原因。
-- 模板导入元数据的类型错误，例如 `work_item_refs` 或 `tags` 不是字符串数组。
+- 可选兼容元数据的类型错误，例如 `work_item_refs` 或 `tags` 不是字符串数组。
 - 输入文件、覆盖目标或上下文与当前工作区不一致。
 
 ## 警告
@@ -70,7 +70,7 @@
 
 ## 审核资产保护
 
-- `test-cases.review.csv`、`test-cases.review.xmind`、review log、最终审核记录和语义复核结果属于人工资产。
+- `test-cases.review.xmind`、review log、最终审核记录和语义复核结果属于人工资产。
 - `finish` 重跑时，内容未变化的自动生成文件可复用；任一人工修改都会使写入被拒绝，原文件保持不变。
 - 同一工作区进入审核阶段后，重新运行 `submit` 或 `submit-model` 会被拒绝；需要重算时用 `start` 创建新版本。
 
