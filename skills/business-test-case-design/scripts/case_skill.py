@@ -21,9 +21,9 @@ from pathlib import Path
 from typing import Any
 
 SKILL_NAME = "business-test-case-design"
-SKILL_VERSION = "1.4.0"
+SKILL_VERSION = "1.5.0"
 # Bump when validation/output contracts change in a way that requires regeneration.
-SKILL_CONTRACT_VERSION = 5
+SKILL_CONTRACT_VERSION = 6
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 XMIND_TEMPLATE_PATH = SKILL_ROOT / "templates" / "云效测试用例格式模版.xmind"
 PROJECT_ROOT = Path(".business-test-cases")
@@ -700,7 +700,7 @@ def _next_action(manifest: dict[str, Any]) -> dict[str, Any] | None:
     if status in {"complete", "reviewed", "reviewed_incomplete"}:
         return {
             "kind": "done",
-            "description": "查看 test-cases.xmind、coverage.md、questions.md 和 version-comparison.json。",
+            "description": "查看 test-cases.xmind、questions.md 和 version-comparison.json。",
             "workspace": workspace,
         }
     return None
@@ -723,12 +723,8 @@ def _business_model_schema() -> dict[str, Any]:
     }
     question_schema = {
         "type": "object",
-        "required": ["question_key", "text", "reason"],
+        "required": ["text", "reason"],
         "properties": {
-            "question_key": {
-                "type": "string",
-                "pattern": QUESTION_KEY_RE.pattern,
-            },
             "text": {"type": "string", "minLength": 1},
             "reason": {"type": "string", "minLength": 1},
             "impact": {"type": "string"},
@@ -1201,12 +1197,8 @@ def _case_draft_schema() -> dict[str, Any]:
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["question_key", "text", "reason"],
+                    "required": ["text", "reason"],
                     "properties": {
-                        "question_key": {
-                            "type": "string",
-                            "pattern": QUESTION_KEY_RE.pattern,
-                        },
                         "text": {"type": "string", "minLength": 1},
                         "reason": {"type": "string", "minLength": 1},
                         "impact": {"type": "string"},
@@ -1340,6 +1332,8 @@ def _business_model_prompt_text(
         "只输出 schema 定义的字段，不得复制 input 中的 feature_id、feature_name、summary 等非输出字段。"
         "涉及顺序判定、前置门或短路时，必须在 decision_chains 中逐门建模，"
         "并为关联的 must 场景提供按 order 排列的 gate_trace（pass/match/not_evaluated）。"
+        "待确认问题的正文、原因和影响必须全部使用中文，不得包含英文字母；不要生成 question_key，"
+        "影响的用例由框架按 target_ids 自动匹配。"
         "只输出一个符合 schema 的 JSON object，不要输出 Markdown 围栏或解释。\n\n"
         "---\n\n"
         f"{reference}"
@@ -1370,6 +1364,8 @@ def _case_design_prompt_text(
         "不能只写“已存在重叠记录”。"
         "涉及 decision_chains 的场景必须按 gate_trace 的 pass/match/not_evaluated 顺序展开，"
         "不得把前置判定门吞并成背景描述，也不得在短路命中后继续执行后续判定门。"
+        "待确认问题的正文、原因和影响必须全部使用中文，不得包含英文字母；不要生成 question_key，"
+        "影响的用例由框架按 target_ids 自动匹配。"
         "只输出 schema 定义的字段，不得复制 input 中的 feature_id、feature_name、summary 等非输出字段。"
         "只输出一个符合 schema 的 JSON object，不要输出 Markdown 围栏或解释。\n\n"
         "---\n\n"
@@ -2383,7 +2379,6 @@ def _normalize_questions(
         errors.append(_issue("questions.type", "questions 必须是数组", path="questions"))
         return []
     normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
     for index, item in enumerate(raw_questions):
         path = f"questions[{index}]"
         if not isinstance(item, dict):
@@ -2395,29 +2390,7 @@ def _normalize_questions(
             path,
             errors,
         )
-        question_key = _string_value(
-            item.get("question_key"),
-            f"{path}.question_key",
-            errors,
-            required=True,
-        )
-        if not QUESTION_KEY_RE.fullmatch(question_key):
-            errors.append(
-                _issue(
-                    "question.key_invalid",
-                    f"question_key 格式错误: {question_key!r}",
-                    path=f"{path}.question_key",
-                )
-            )
-        elif question_key in seen:
-            errors.append(
-                _issue(
-                    "question.key_duplicate",
-                    f"question_key 重复: {question_key}",
-                    path=f"{path}.question_key",
-                )
-            )
-        seen.add(question_key)
+        question_key = f"问题{index + 1:03d}"
         text = _string_value(
             item.get("text"),
             f"{path}.text",
@@ -2439,6 +2412,24 @@ def _normalize_questions(
             errors.append(_issue("question.text_missing", "问题缺少 text", path=path))
         if not reason:
             errors.append(_issue("question.reason_missing", "问题缺少 reason", path=path))
+        for field_name, label, value in (
+            ("text", "问题正文", text),
+            ("reason", "问题原因", reason),
+            ("impact", "问题影响", impact),
+        ):
+            if not value:
+                continue
+            if re.search(r"[A-Za-z]", value) or not re.search(
+                r"[\u4e00-\u9fff]",
+                value,
+            ):
+                errors.append(
+                    _issue(
+                        "question.english_not_allowed",
+                        f"{label}必须全部使用中文，不得包含英文字母或英文标识",
+                        path=f"{path}.{field_name}",
+                    )
+                )
         target_ids = _string_list(
             item.get("target_ids", []), f"{path}.target_ids", errors
         )
@@ -5368,21 +5359,41 @@ def _normalize_draft(
     ]:
         if not isinstance(question, dict):
             continue
-        question_key = str(question.get("question_key") or "").strip()
-        if not question_key:
+        text = str(question.get("text") or "").strip()
+        if not text:
             continue
-        merged_questions[question_key] = {
-            "question_key": question_key,
-            "text": str(question.get("text") or "").strip(),
+        normalized_question = {
+            "text": text,
             "reason": str(question.get("reason") or "").strip(),
             "impact": str(question.get("impact") or "").strip(),
-            "target_ids": [
+            "target_ids": list(dict.fromkeys(
                 str(target_id)
                 for target_id in question.get("target_ids") or []
                 if str(target_id).strip()
-            ],
+            )),
         }
-    normalized_questions = list(merged_questions.values())
+        existing = merged_questions.get(text)
+        if existing is None:
+            merged_questions[text] = normalized_question
+        else:
+            existing["target_ids"] = list(
+                dict.fromkeys(
+                    [*existing["target_ids"], *normalized_question["target_ids"]]
+                )
+            )
+    normalized_questions = []
+    for index, question in enumerate(merged_questions.values(), start=1):
+        normalized_questions.append(
+            {
+                "question_key": f"问题{index:03d}",
+                **question,
+            }
+        )
+    for question in normalized_questions:
+        question["affected_case_titles"] = _question_affected_cases(
+            {"cases": normalized_cases},
+            question,
+        )
 
     normalized = {
         "schema_version": 1,
@@ -5758,20 +5769,51 @@ def _dedup_report_markdown(draft: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _question_affected_cases(
+    draft: dict[str, Any],
+    question: dict[str, Any],
+) -> list[str]:
+    target_ids = {
+        str(target_id)
+        for target_id in question.get("target_ids") or []
+        if str(target_id).strip()
+    }
+    if not target_ids:
+        return []
+    titles: list[str] = []
+    for case in draft.get("cases") or []:
+        case_targets = {
+            str(ref.get("target_id") or "")
+            for ref in [
+                *(case.get("requirement_refs") or []),
+                *(case.get("rule_refs") or []),
+            ]
+            if isinstance(ref, dict)
+        }
+        if target_ids & case_targets:
+            titles.append(str(case.get("title") or "").strip())
+    return list(dict.fromkeys(title for title in titles if title))
+
+
 def _questions_markdown(draft: dict[str, Any]) -> str:
     lines = ["# 待确认问题", ""]
     if not draft["questions"]:
         lines.extend(["暂无待确认问题。", ""])
-    for item in draft["questions"]:
+    for index, item in enumerate(draft["questions"], start=1):
+        affected = _question_affected_cases(draft, item)
+        if "cases" not in draft:
+            affected_text = "用例生成后补充"
+        elif affected:
+            affected_text = "、".join(affected)
+        else:
+            affected_text = "暂无直接关联用例"
         lines.extend(
             [
-                f"## {item['question_key']}",
-                "",
-                item["text"],
+                f"## {index}. {item['text']}",
                 "",
                 f"- 原因：{item['reason']}",
                 f"- 影响：{item['impact'] or '未说明'}",
-                f"- 关联目标：{', '.join(item['target_ids']) or '无'}",
+                f"- 影响的用例：{affected_text}",
                 "",
             ]
         )
@@ -6230,6 +6272,66 @@ def _xmind_kv(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _first_level_section_name(
+    section: str,
+    fallback: str,
+) -> str:
+    parts = [
+        part.strip()
+        for part in str(section or "").split(" / ")
+        if part.strip()
+    ]
+    if len(parts) >= 2:
+        return parts[1]
+    if parts:
+        return parts[0]
+    return str(fallback or "未分类").strip() or "未分类"
+
+
+def _case_module_name(case: dict[str, Any]) -> str:
+    refs = [
+        ref
+        for ref in case.get("requirement_refs") or []
+        if isinstance(ref, dict)
+    ]
+    if not refs:
+        return "未分类"
+    case_text = "\n".join(
+        [
+            str(case.get("title") or ""),
+            *[str(item) for item in case.get("preconditions") or []],
+            *[str(step.get("action") or "") for step in case.get("steps") or []],
+            *[
+                str(result)
+                for step in case.get("steps") or []
+                for result in step.get("expected_results") or []
+            ],
+        ]
+    )
+    case_tokens = _similarity_tokens(case_text)
+    scored: list[tuple[float, int, str]] = []
+    for index, ref in enumerate(refs):
+        module = _first_level_section_name(
+            str(ref.get("section") or ""),
+            str(ref.get("title") or ""),
+        )
+        source_text = "\n".join(
+            [
+                str(ref.get("title") or ""),
+                str(ref.get("quote") or ""),
+            ]
+        )
+        source_tokens = _similarity_tokens(source_text)
+        union = case_tokens | source_tokens
+        score = (
+            len(case_tokens & source_tokens) / len(union)
+            if union
+            else 0.0
+        )
+        scored.append((score, index, module))
+    return max(scored, key=lambda item: (item[0], item[1]))[2]
+
+
 def _xmind_case_topic(case: dict[str, Any]) -> dict[str, Any]:
     key = str(case["case_key"])
     children: list[dict[str, Any]] = []
@@ -6307,16 +6409,22 @@ def _render_xmind_content(draft: dict[str, Any]) -> list[dict[str, Any]]:
     root = sheet["rootTopic"]
     root["id"] = _xmind_id("root", feature_name)
     root["title"] = f"{feature_name}测试用例"
-    topics = [
-        _xmind_case_topic(case)
-        for case in draft.get("cases") or []
-    ]
-    module_topic = _xmind_topic(
-        "模块",
-        "module",
-        children=topics,
-    )
-    root["children"] = {"attached": [module_topic]}
+    module_topics: list[dict[str, Any]] = []
+    module_index: dict[str, dict[str, Any]] = {}
+    for case in draft.get("cases") or []:
+        module = _case_module_name(case)
+        module_topic = module_index.get(module)
+        if module_topic is None:
+            module_topic = _xmind_topic(module, "module", module)
+            module_index[module] = module_topic
+            module_topics.append(module_topic)
+        module_topic.setdefault("children", {"attached": []})[
+            "attached"
+        ].append(_xmind_case_topic(case))
+    if module_topics:
+        root["children"] = {"attached": module_topics}
+    else:
+        root.pop("children", None)
     sheet["id"] = _xmind_id("sheet", feature_name)
     sheet["title"] = feature_name
     return [sheet]
@@ -6800,7 +6908,6 @@ def cmd_submit(args: argparse.Namespace) -> int:
     comparison = _version_comparison(workspace, manifest, normalized)
     _write_json(workspace / "case-draft.json", normalized)
     _write_json(workspace / "version-comparison.json", comparison)
-    _write_text(workspace / "coverage.md", _coverage_markdown(normalized, targets))
     _write_text(workspace / "questions.md", _questions_markdown(normalized))
     _write_case_quality_outputs(workspace, normalized)
     _write_json(
@@ -7613,7 +7720,6 @@ def cmd_finish(args: argparse.Namespace) -> int:
             "workspace": str(workspace),
             "package_status": "complete",
             "document_xmind": str(xmind_path),
-            "coverage": str(workspace / "coverage.md"),
             "questions": str(workspace / "questions.md"),
             "case_quality": str(workspace / "case-quality.json"),
             "next_action": _next_action(manifest),

@@ -84,7 +84,6 @@
   ],
   "questions": [
     {
-      "question_key": "contract_review_pending_notice",
       "text": "审核未通过时用户看到的提示文案是什么？",
       "reason": "需求和技术文档描述不一致",
       "impact": "影响用例预期结果",
@@ -123,13 +122,15 @@
 
 最终用例只按 `templates/云效测试用例格式模版.xmind` 的可见结构输出：
 
-- 顶层 → `模块` → 用例；
+- 顶层 → 需求文档第一层章节 → 用例；
 - `case.title` → `tc:用例标题`；
 - `case.preconditions` → 一个 `pc:` 节点，多条前置条件用 `；` 连接；无前置条件时写 `pc:无`；
 - `steps[].action` → `步骤N:操作步骤`；
 - `steps[].expected_results[]` → 对应步骤下的普通子节点，不再添加“预期：”前缀。
 
 XMind 不写入额外 labels、notes、审核节点、`case_key`、`case_fingerprint`、目标、优先级、风险、语义状态或断言证据。
+
+模块名称直接取自需求文档第一层章节。一条用例引用多个章节时，按用例正文与各章节原文内容的相关性选择最匹配的章节。
 
 ## 覆盖目标
 
@@ -183,4 +184,4 @@ XMind 不写入额外 labels、notes、审核节点、`case_key`、`case_fingerp
 
 问题必须写明原因、影响和受影响覆盖目标。
 
-业务行为模型阶段写入的 `questions` 会由框架自动保留；本阶段可以补充或细化问题，但不得通过输出空问题清单静默丢弃已有问题。
+问题的正文、原因和影响必须全部使用中文，不得包含英文字母或英文标识；不要生成 `question_key`。业务行为模型阶段写入的 `questions` 会由框架自动保留；本阶段可以补充或细化问题，但不得通过输出空问题清单静默丢弃已有问题。框架会按 `target_ids` 自动匹配并在 `questions.md` 中列出影响的用例。

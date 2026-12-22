@@ -319,8 +319,8 @@ def test_start_reuses_and_versions_changed_inputs(tmp_path: Path) -> None:
         (Path(changed["workspace"]) / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["parent_workspace"] == str(first_workspace)
-    assert manifest["skill_version"] == "1.4.0"
-    assert manifest["skill_contract_version"] == 5
+    assert manifest["skill_version"] == "1.5.0"
+    assert manifest["skill_contract_version"] == 6
 
 
 def test_technical_document_is_context_not_coverage_target(tmp_path: Path) -> None:
@@ -540,7 +540,7 @@ def test_submit_and_finish_generate_template_xmind(tmp_path: Path) -> None:
     submitted = run_json("submit", "--workspace", str(workspace), "--input", str(path))
     assert submitted["ok"] is True
     assert submitted["case_count"] == 1
-    assert (workspace / "coverage.md").is_file()
+    assert not (workspace / "coverage.md").exists()
     assert (workspace / "version-comparison.json").is_file()
 
     finished = run_json("finish", "--workspace", str(workspace))
@@ -560,7 +560,7 @@ def test_submit_and_finish_generate_template_xmind(tmp_path: Path) -> None:
     assert final_root["title"] == "合伙人注册测试用例"
     assert final_content[0].get("theme")
     root_children = _xmind_children(final_root)
-    assert [item["title"] for item in root_children] == ["模块"]
+    assert [item["title"] for item in root_children] == ["审核与签约"]
     final_cases = [
         item
         for item in _xmind_children(root_children[0])
@@ -990,7 +990,7 @@ def test_skill_frontmatter_has_platform_metadata() -> None:
         "description_en",
     ):
         assert f"{field}:" in frontmatter
-    assert "version: 1.4.0" in frontmatter
+    assert "version: 1.5.0" in frontmatter
     assert "display_name: 业务测试用例设计" in frontmatter
     assert "display_name: 需求分析" not in frontmatter
 
@@ -1150,7 +1150,6 @@ def test_model_questions_are_carried_into_case_draft(tmp_path: Path) -> None:
     model = make_business_model(workspace)
     model["questions"] = [
         {
-            "question_key": "rejected_partner_notice",
             "text": "审核未通过后应展示什么提示？",
             "reason": "规则未定义具体提示文案",
             "impact": "影响预期结果",
@@ -1179,12 +1178,71 @@ def test_model_questions_are_carried_into_case_draft(tmp_path: Path) -> None:
     normalized = json.loads(
         (workspace / "case-draft.json").read_text(encoding="utf-8")
     )
-    assert [item["question_key"] for item in normalized["questions"]] == [
-        "rejected_partner_notice"
+    assert [item["text"] for item in normalized["questions"]] == [
+        "审核未通过后应展示什么提示？"
     ]
-    assert "审核未通过后应展示什么提示？" in (
-        workspace / "questions.md"
-    ).read_text(encoding="utf-8")
+    assert normalized["questions"][0]["question_key"].startswith("问题")
+    assert normalized["questions"][0]["affected_case_titles"] == [
+        "待审核合伙人不能进入签约"
+    ]
+    questions_md = (workspace / "questions.md").read_text(encoding="utf-8")
+    assert "## 1. 审核未通过后应展示什么提示？" in questions_md
+    assert "- 影响的用例：待审核合伙人不能进入签约" in questions_md
+    assert "question_key" not in questions_md
+    assert "REQ-" not in questions_md
+    assert "BR-" not in questions_md
+
+
+def test_questions_reject_english(tmp_path: Path) -> None:
+    project, requirement, rules, _ = write_sources(tmp_path)
+    started = start_workspace(project, requirement, rules)
+    workspace = Path(started["workspace"])
+    model = make_business_model(workspace)
+    model["questions"] = [
+        {
+            "text": "接口返回什么提示？",
+            "reason": "规则未定义具体返回内容",
+            "impact": "影响预期结果",
+            "target_ids": [
+                model["rules"][0]["requirement_refs"][0],
+                model["rules"][0]["rule_refs"][0],
+            ],
+        }
+    ]
+    model_path = workspace / "model-with-english-question.json"
+    model_path.write_text(
+        json.dumps(model, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    run_json(
+        "submit-model",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(model_path),
+    )
+    model["questions"][0]["text"] = "API 返回什么提示？"
+    model_path.write_text(
+        json.dumps(model, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    rejected = run_cli(
+        "submit-model",
+        "--workspace",
+        str(workspace),
+        "--input",
+        str(model_path),
+    )
+    assert rejected.returncode == 2
+    errors = json.loads(
+        (workspace / "business-model.validation.json").read_text(
+            encoding="utf-8"
+        )
+    )["errors"]
+    assert any(
+        item["code"] == "question.english_not_allowed"
+        for item in errors
+    )
 
 
 def test_invalid_submit_preserves_case_draft_and_xmind(

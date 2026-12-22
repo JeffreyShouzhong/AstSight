@@ -30,7 +30,7 @@
 - 空正文目标被标记 `requires_clarification=true`，却没有进入 `uncovered_items`，或被场景/用例直接引用。
 - 判定链的 `order` 不连续、`gate_key` 重复、引用了未知模型规则，或短路门的 `gate_trace` 顺序/结果非法。
 - 关联判定链的 `must` 场景缺少 `gate_trace`，短路门没有 `match` 场景，或非末位门没有 `pass` 场景。
-- `questions` 缺少问题内容或原因。
+- `questions` 缺少问题正文或原因；正文、原因、影响包含英文字母，或不包含中文。
 - 可选兼容元数据的类型错误，例如 `work_item_refs` 或 `tags` 不是字符串数组。
 - 输入文件、覆盖目标或上下文与当前工作区不一致。
 

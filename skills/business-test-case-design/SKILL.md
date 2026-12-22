@@ -1,6 +1,6 @@
 ---
 name: business-test-case-design
-version: 1.4.0
+version: 1.5.0
 display_name: 业务测试用例设计
 display_name_en: Business Test Case Design
 description_zh: 从需求文档和业务规则文档设计业务测试用例，支持场景矩阵和判定链，并按云效 XMind 模板输出最终用例。
@@ -46,7 +46,7 @@ $business-test-case-design 重新设计这个需求对应的业务测试用例�
 
 ```text
 根节点
-└── 模块
+└── <需求文档第一层章节>
     └── tc:用例标题
         ├── pc:前置条件
         ├── 步骤1:操作步骤
@@ -144,7 +144,7 @@ python scripts/case_skill.py finish --workspace <workspace>
 
 ```text
 根节点
-└── 模块
+└── <需求文档第一层章节>
     └── tc:用例标题
         ├── pc:前置条件
         ├── 步骤1:操作步骤
@@ -154,6 +154,8 @@ python scripts/case_skill.py finish --workspace <workspace>
 ```
 
 不生成审核文件、审核子树、review log、导入 CSV 或 Markdown 用例文件；XMind 内不写入 `case_key`、`case_fingerprint`、目标、优先级、风险、语义状态、断言证据或额外 labels/notes。
+
+模块节点直接使用需求文档的第一层章节名称。用例引用多个章节时，按用例正文与各章节原文的相关性归入最匹配的章节；不再生成 `coverage.md` 覆盖说明文件。
 
 ## 状态
 
@@ -172,6 +174,7 @@ python scripts/case_skill.py finish --workspace <workspace>
 - 只有标题、没有正文的叶级需求必须进入澄清账本，不得静默丢弃或直接生成业务场景。
 - 多门判定和短路语义必须建模为 `decision_chains` + `gate_trace`；前置门不得被吞并成背景描述。
 - 无法设计时写入 `uncovered_items` 或 `questions`，不得编造业务规则。
+- 待确认问题的正文、原因和影响必须全部使用中文，不得包含英文字母；不生成 `question_key`，影响的用例由框架自动关联并写入 `questions.md`。
 - 必须沿用原文的字段名、状态名、枚举值和操作名，不得把完整字段清单改写成“五字段”“组合键”等原文未出现的简称，也不得虚构“用户确认”等来源。
 - 涉及“已存在记录”“命中记录”或“重叠校验”时，前置条件必须自包含地写明原文列出的全部查询字段、比较字段和状态值，不能只写“已存在重叠的审核通过记录”。
 - 技术文档不能被当作业务规则，也不能覆盖业务来源。

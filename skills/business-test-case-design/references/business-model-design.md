@@ -130,7 +130,7 @@
 - 每个活跃目标的 12 个维度必须在 `dimension_scenarios` 的键和 `not_applicable_dimensions` 中恰好出现一次：前者给出至少一个场景，后者必须通过 `not_applicable_reasons[dimension]` 或目标级 `not_applicable_reason` 给出不适用原因。
 - 一个维度不能同时出现在场景映射和不适用列表中；同一维度的场景必须与该场景的 `dimension` 和 `target_ids` 一致。
 - `uncovered_items` 用于无法形成场景的覆盖目标。
-- `questions` 使用 `question_key`、`text`、`reason`、`impact`、`target_ids`。模型阶段确认的待确认问题会继续带入详细用例阶段，用例阶段不得静默删除。
+- `questions` 只填写 `text`、`reason`、`impact`、`target_ids`，不要生成 `question_key`。问题正文、原因和影响必须全部使用中文，不得包含英文字母。模型阶段的待确认问题会带入用例阶段，框架会按 `target_ids` 自动关联并列出影响的用例。
 
 ## 判定链
 
