@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 SKILL_NAME = "requirement-refiner"
-SKILL_CONTRACT_VERSION = 1
+SKILL_CONTRACT_VERSION = 2
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = Path(".requirement-rules") / "runs"
 PROJECT_RULES_ROOT = Path(".requirement-rules")
@@ -2929,11 +2929,29 @@ def _split_sections(text: str, doc: str) -> list[dict[str, Any]]:
     headings: list[tuple[int, str]] = []
     current_path = Path(doc).name
     current_number: str | None = None
+    current_title = ""
+    current_level: int | None = None
     buffer: list[str] = []
 
-    def flush() -> None:
+    def flush(next_level: int | None = None) -> None:
         content = "\n".join(buffer).strip()
         if not content:
+            has_child = (
+                next_level is not None
+                and current_level is not None
+                and next_level > current_level
+            )
+            if current_title and not has_child:
+                sections.append(
+                    {
+                        "path": current_path,
+                        "number": current_number,
+                        "text": "",
+                        "quote": current_title,
+                        "include": True,
+                        "empty_section": True,
+                    }
+                )
             return
         sections.append(
             {
@@ -2949,14 +2967,16 @@ def _split_sections(text: str, doc: str) -> list[dict[str, Any]]:
         if match is None:
             buffer.append(line)
             continue
-        flush()
-        buffer = []
         level = len(match.group(1))
+        flush(level)
+        buffer = []
         title = re.sub(r"\s*#+$", "", match.group(2)).strip()
         while headings and headings[-1][0] >= level:
             headings.pop()
         headings.append((level, title))
         current_path = " > ".join(item[1] for item in headings)
+        current_title = title
+        current_level = level
         number = re.match(r"^(\d+(?:\.\d+)*)[\s.、\uff0e]", title)
         current_number = number.group(1) if number else None
     flush()
@@ -2997,6 +3017,9 @@ def _document_structure_warnings(
     warnings: list[str] = []
     if not sections:
         return warnings
+    for section in sections:
+        if section.get("empty_section"):
+            warnings.append(f"empty_section:{doc}#{section.get('path')}")
     path_counts: dict[str, int] = {}
     for section in sections:
         path = str(section.get("path") or "")
@@ -3021,6 +3044,42 @@ def _document_structure_warnings(
             f"declared_scope_uncovered:{doc}:{','.join(missing)}"
         )
     return warnings
+
+
+def _empty_section_gap_errors(
+    context: dict[str, Any],
+    gaps: list[dict[str, Any]],
+) -> list[str]:
+    errors: list[str] = []
+    document_gaps = [
+        gap
+        for gap in gaps
+        if isinstance(gap, dict)
+        and str(gap.get("kind") or "") == "document_structure"
+    ]
+    for document in context.get("documents") or []:
+        if not isinstance(document, dict):
+            continue
+        doc = str(document.get("doc") or "")
+        for section in document.get("sections") or []:
+            if not isinstance(section, dict) or not section.get("empty_section"):
+                continue
+            path = str(section.get("path") or "")
+            title = str(section.get("quote") or "")
+            covered = False
+            for gap in document_gaps:
+                text = "\n".join(
+                    str(gap.get(key) or "")
+                    for key in ("desc", "reason", "suggested_resolution")
+                )
+                if (path and path in text) or (title and title in text):
+                    covered = True
+                    break
+            if not covered:
+                errors.append(
+                    f"empty section requires document_structure gap: {doc}#{path}"
+                )
+    return errors
 
 
 def _rule_analysis_schema() -> dict[str, Any]:
@@ -5980,6 +6039,8 @@ def _normalize_rule_analysis(
             if optional_value:
                 normalized_gap[optional_key] = optional_value
         gaps.append(normalized_gap)
+
+    errors.extend(_empty_section_gap_errors(context, gaps))
 
     normalized = {
         "schema_version": 1,

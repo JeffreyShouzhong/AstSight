@@ -6,6 +6,8 @@
 
 只输出一个 JSON object，不输出 Markdown 围栏、解释或额外文本。
 
+只输出下方 schema 定义的字段，不得把输入上下文中的 `feature_id`、`feature_name`、`summary` 等非输出字段复制到结果中。
+
 ## 来源优先级
 
 1. 需求文档描述业务目标、角色、流程、范围和可观察结果。
@@ -17,6 +19,14 @@
 用例只负责把场景变成可执行步骤。不得新增行为模型中没有依据的规则或场景；需要新增时先回到 `submit-model`。
 
 默认优先展开 `must` 场景形成核心覆盖集。`should` 和 `may` 场景可以暂不展开，框架会写入 `deferred_scenarios`；`must` 场景必须展开或写入 `uncovered_scenarios`。
+
+## 业务术语与前置条件保真
+
+- 用例的 `title`、`objective`、`preconditions`、步骤 `action` 和 `expected_results` 必须沿用需求、规则中的字段名、状态名、枚举值和操作名。
+- 不得把原文的完整字段清单改写成 `五字段`、`三字段`、`联合键`、`组合键`、`唯一键` 等原文未出现的简称；原文没有这些词时，应直接重复原文字段名或完整字段清单。
+- 不得虚构“用户确认”“业务已确认”等来源。无法确认时写入 `questions`，不得把推测写成既定事实。
+- 前置条件会直接导出到测试用例导入 CSV，必须自包含且可判定。涉及“已存在记录”“已有记录”“命中记录”或“重叠校验”时，`preconditions` 必须写明原文列出的全部查询字段、比较字段和状态值，不能只写“已存在重叠的审核通过记录”等概括描述。
+- `test_data` 只补充具体取值，不能替代 `preconditions` 对判定口径的完整说明。
 
 ## 输出结构
 
@@ -48,13 +58,44 @@
       "steps": [
         {
           "action": "使用审核未通过的合伙人账号登录",
-          "expected_results": ["成功进入待审核合伙人首页"]
+          "expected_results": ["成功进入待审核合伙人首页"],
+          "assertion_evidence": [
+            {
+              "assertion": "成功进入待审核合伙人首页",
+              "evidence_refs": [
+                {
+                  "target_id": "BR-...",
+                  "quote": "<规则原文中的逐字片段>"
+                }
+              ]
+            }
+          ]
         },
         {
           "action": "尝试进入签约页面",
           "expected_results": [
             "系统拒绝进入签约页面",
             "合伙人看到业务文档规定的不可签约提示"
+          ],
+          "assertion_evidence": [
+            {
+              "assertion": "系统拒绝进入签约页面",
+              "evidence_refs": [
+                {
+                  "target_id": "BR-...",
+                  "quote": "<规则原文中的逐字片段>"
+                }
+              ]
+            },
+            {
+              "assertion": "合伙人看到业务文档规定的不可签约提示",
+              "evidence_refs": [
+                {
+                  "target_id": "REQ-...",
+                  "quote": "<需求原文中的逐字片段>"
+                }
+              ]
+            }
           ]
         }
       ],
@@ -111,12 +152,20 @@
 - `requirement_refs`：至少一个 `REQ-` 覆盖目标。
 - `rule_refs`：至少一个 `BR-` 覆盖目标。
 - `technical_refs`：可选，只能引用 `case-design-context.json` 的 `technical_documents` 中的 `doc_id`。
-- `steps`：至少两步。每一步必须包含 `action` 和至少一条 `expected_results`，按业务人员实际操作顺序描述。
+- `steps`：至少两步。每一步必须包含 `action` 和至少一条 `expected_results`，按业务人员实际操作顺序描述。`assertion_evidence` 用于把每条预期结果绑定到具体引用。
 - `preconditions`、`postconditions`、`assumptions`：字符串数组。
 - `test_data`：对象、数组或字符串；没有具体数据时使用空对象。
 - `uncovered_scenarios`：业务模型中的每个场景都必须展开为用例，或在此处写明未展开原因。
 
 不得输出审核决定、审核人、审核时间或框架生成字段。
+
+## 断言级证据
+
+- `assertion_evidence` 一旦提供，必须覆盖该步骤的全部 `expected_results`：每条预期结果恰好对应一项，重复或遗漏都会拒绝。
+- 每项使用 `{assertion, evidence_refs}`；`assertion` 必须逐字等于对应预期结果，`evidence_refs` 至少一项。
+- 每个证据引用都必须已经在用例级 `requirement_refs` 或 `rule_refs` 中声明，并包含有效 `target_id` 和原文逐字 `quote`。
+- 框架会拒绝与断言没有任何有意义词汇关联的引用。例如“删除用例”只引用“审核通过”枚举原文，即使 ID 存在且 quote 逐字命中，也会被判为不支持断言。
+- 词汇关联只是结构证据，不能证明语义蕴含。缺少 `assertion_evidence` 时用例保持 `needs_review`；证据完整但未经独立复核时保持 `unverified`；只有独立语义复核或人工语义检查通过后才是 `passed`。
 
 ## 模板导入元数据（可选）
 
@@ -139,6 +188,7 @@
 - 出现在 `uncovered_items` 并写明原因。
 
 不得为了消除未覆盖而硬凑用例。技术文档不进入覆盖分母。
+`requires_clarification=true` 的空正文目标不得被任何用例引用，只能保留在 `uncovered_items`。
 
 ## 场景设计
 
@@ -149,6 +199,8 @@
 3. 最终业务状态放到最后一步预期或 `postconditions`。
 4. 一个步骤只验证与该动作直接相关的结果，不把后续状态提前写入。
 5. 不得在用例阶段新增行为模型中不存在的场景。
+6. 场景包含 `gate_trace` 时，用例步骤必须保留每道判定门及其 `pass` / `match` / `not_evaluated` 顺序；短路门命中后，不得继续验证后续判定门。
+7. 前置判定门必须有可观察结果，不能只写进标题、目标或背景描述。
 
 ### 可判定预期
 
@@ -163,7 +215,12 @@
 - 前置数据由用例自己声明，不依赖环境里碰巧存在的真实记录。
 - 技术细节只写在 `technical_refs`、`risk`、`assumptions`、`notes` 或模板导入元数据字段中，不进入业务步骤和预期。
 
-提交后框架会计算质量分，覆盖追溯性、场景关联、可执行性、预期可观察性、前置数据、业务语言和唯一性。质量分用于审核排序和风险提示，不替代人工判断。
+提交后框架分别输出两类结论：
+
+- `compliance_score` / `compliance_grade`：只衡量 schema、场景关联、可执行性、预期可观察性、前置数据、业务语言和唯一性等机械约束；追溯性作为硬门禁，不再贡献固定送分。
+- `semantic_status`：独立记录语义验证状态，取值为 `unverified`、`needs_review` 或 `passed`。结构合规分 100 仍可能处于 `needs_review` 或 `unverified`，不能作为内容正确性的背书。
+
+独立语义复核使用 `semantic-review` 提交；人工审核中的 `decision_chain_ok` 和 `evidence_relevance_ok` 也是强制检查项。规则见 [validation-rules.md](validation-rules.md) 和 [review-workflow.md](review-workflow.md)。
 
 语义相似度较高的用例会进入 `DUP-*` 分组。不得为了提高覆盖率保留明显重复用例；重复分组由审核人决定保留、合并或修改。
 
@@ -179,3 +236,5 @@
 - 技术文档提到、但业务文档未定义的异常或降级行为。
 
 问题必须写明原因、影响和受影响覆盖目标。
+
+业务行为模型阶段写入的 `questions` 会由框架自动保留；本阶段可以补充或细化问题，但不得通过输出空问题清单静默丢弃已有问题。

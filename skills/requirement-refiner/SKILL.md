@@ -1,6 +1,6 @@
 ---
 name: requirement-refiner
-version: 1.0.0
+version: 1.1.0
 display_name: 需求规则分析与定稿
 display_name_en: Requirement Rule Analysis and Finalization
 description_zh: 从需求文档 URL 或本地文档生成可评审的业务规则、待确认问题和最终规则，支持少量问题确认定稿或需求修订后重算。
@@ -158,3 +158,4 @@ $requirement-refiner 这个需求的问题已确认，不修改需求文档，�
 - 最终规则必须由需求原文和已确认决定重新生成，不能靠手工修改机器规则得到。
 - 生成最终规则时只使用 `确认记录.json` 中 `confirmation_status=confirmed` 的记录；`未确认`、`暂缓`、`需修改需求` 都不是确认结论。
 - 结构性缺口可通过 `gaps[].blocking=true` 阻塞定稿；存在阻塞缺口时只生成规则草稿，不生成最终规则。
+- 只有标题、没有正文的叶级章节会保留为 `empty_section` 并产生结构告警；分析结果必须为每个空章节提交 `kind=document_structure` gap，否则脚本拒绝候选，避免需求点被静默丢弃。

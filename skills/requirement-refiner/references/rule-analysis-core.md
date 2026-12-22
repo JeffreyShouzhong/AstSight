@@ -46,6 +46,7 @@
 - `section_path_flat:<doc>`：缺少标题层级，规则与章节映射不可靠；同样输出 `document_structure` gap，不得把流程图/范围清单当详细规则来源。
 - `declared_scope_uncovered:<doc>`：声明覆盖但正文没有对应功能小节；每个缺失页面输出 `document_structure` gap（`check_dimension=normal_flow`），不得臆测详细规则。
 - `duplicate_section_path:<doc>#<path>`：存在同名章节；同一 path 可凭 quote 精确定位，编号唯一时优先用 `number`，仍应在 `summary` 提醒证据定位存在重复标题。
+- `empty_section:<doc>#<path>`：存在只有标题、没有正文的叶级章节；每项必须输出 `kind=document_structure` gap，并在 `desc` 或 `reason` 写明该 `path`/标题。脚本会在缺少对应 gap 时拒绝整份候选，不得静默跳过。
 
 ## 分类与规则准入
 

@@ -7974,3 +7974,42 @@ def test_non_blocking_question_does_not_block_final_rules(
     assert finalized_payload["blocking_open_issues"] == 0
 
 
+def test_empty_leaf_heading_is_preserved_and_requires_structure_gap() -> None:
+    module = load_cli_module()
+    sections = module._split_sections(
+        "# 订单\n\n## 退款\n\n## 取消\n\n取消后恢复库存。\n",
+        "doc.md",
+    )
+    refund = next(
+        item for item in sections if item["path"] == "订单 > 退款"
+    )
+    assert refund["empty_section"] is True
+    assert refund["text"] == ""
+    assert refund.get("quote") == "退款"
+    assert not any(item["path"] == "订单" for item in sections)
+
+    warnings = module._document_structure_warnings("doc.md", sections)
+    assert any(
+        item == "empty_section:doc.md#订单 > 退款"
+        for item in warnings
+    )
+    context = {
+        "context_id": "context-01",
+        "documents": [{"doc": "doc.md", "sections": sections}],
+    }
+    missing = module._empty_section_gap_errors(context, [])
+    assert len(missing) == 1
+    assert "empty section requires document_structure gap" in missing[0]
+    present = module._empty_section_gap_errors(
+        context,
+        [
+            {
+                "kind": "document_structure",
+                "desc": "订单 > 退款 章节为空，需补充退款规则。",
+                "reason": "空章节无法形成可验证规则。",
+            }
+        ],
+    )
+    assert present == []
+
+

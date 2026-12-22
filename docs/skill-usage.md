@@ -83,7 +83,7 @@ $business-test-case-design 根据这份需求和规则设计业务测试用例�
 
 **2. Agent 生成并校验**
 
-Agent 会自动完成：先梳理「业务行为模型 + 场景矩阵」，再展开详细用例，并做来源、覆盖、质量、重复校验；校验不过会先修正再继续。
+Agent 会自动完成：先梳理「业务行为模型 + 场景矩阵 + 判定链」，再展开带断言级证据的详细用例，并做来源、覆盖、结构合规、语义状态和重复校验；校验不过会先修正再继续。结构合规分 100 不等于语义正确，未经过独立语义复核或人工检查时不会显示为已通过。
 
 **3. 拿审核材料**
 
@@ -91,7 +91,7 @@ Agent 会产出 `test-cases.review.xmind`（审核脑图）、`test-cases.draft.
 
 **4. 人工审核（XMind）**
 
-用 XMind 打开 `test-cases.review.xmind`。每个用例（如 `BTC-001 · 标题`）下有一个 `审核` 子树，只填这四个节点：
+用 XMind 打开 `test-cases.review.xmind`。每个用例（如 `BTC-001 · 标题`）下有一个 `审核` 子树，只填这六个节点：
 
 | 节点 | 怎么填 |
 |---|---|
@@ -99,8 +99,10 @@ Agent 会产出 `test-cases.review.xmind`（审核脑图）、`test-cases.draft.
 | `decision_reason:` | 原因；`modify` / `reject` / `defer` 必填（如 `requirement_ambiguous`） |
 | `reviewer:` | 审核人 |
 | `comment:` | 意见（可选） |
+| `decision_chain_ok:` | `yes` / `no`，确认判定链完整、顺序和短路语义正确 |
+| `evidence_relevance_ok:` | `yes` / `no`，确认引用原文真正支撑对应预期结果 |
 
-填完保存。不要改 `case_key`、`display_id`。
+`approve` 要求 `decision_chain_ok` 和 `evidence_relevance_ok` 均为 `yes`。填完保存。不要改 `case_key`、`case_fingerprint`、`display_id`、步骤节点或证据节点。
 
 **5. 让 Agent 回填，产出最终用例**
 
@@ -133,4 +135,6 @@ $business-test-case-design 我已审核完这个 XMind，请回填并生成最�
 - 技术文档只补充场景和风险，不能单独创造业务规则。
 - 发现冲突、缺失或口径不清，会进待确认问题，不会瞎编。
 - 输入不变时复用上次结果；输入变了生成新版本，旧审核记录保留。
+- 已生成或人工修改的审核文件不会被重跑覆盖；需要重算时创建新版本。
+- 只有标题没有正文的需求标题会进入未覆盖/待确认账本，不会被静默丢掉。
 - 工作区默认在当前项目的 `.requirement-rules/` 和 `.business-test-cases/` 下。

@@ -1,1 +1,1 @@
-case_key,display_id,title,quality_score,quality_grade,review_priority,semantic_group,decision,decision_reason,reviewer,comment
+case_key,display_id,title,case_fingerprint,compliance_score,compliance_grade,semantic_status,review_priority,semantic_group,decision_chain_ok,evidence_relevance_ok,decision,decision_reason,reviewer,comment

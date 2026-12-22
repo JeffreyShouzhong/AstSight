@@ -111,6 +111,9 @@
   写成 B 级规则或直接不写。
 - `duplicate_section_path:<doc>#<path>`：存在同名章节；可以通过唯一 `number` 或
   能唯一命中的 `quote` 定位，不能因为 path 相同而放弃其中一节。
+- `empty_section:<doc>#<path>`：存在只有标题、没有正文的叶级章节；每个空章节必须
+  输出一条 `kind=document_structure` gap，并在 `desc` 或 `reason` 写明该 path 或标题。
+  缺少对应 gap 的候选会被脚本拒绝，不能静默丢弃。
 
 结构缺陷不阻塞抽取，但必须让读者看见「这份输入的章节证据有多弱」。
 
