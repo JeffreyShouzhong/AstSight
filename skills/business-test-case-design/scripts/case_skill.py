@@ -25,7 +25,7 @@ SKILL_VERSION = "1.7.0"
 # Bump when validation/output contracts change in a way that requires regeneration.
 SKILL_CONTRACT_VERSION = 8
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-XMIND_TEMPLATE_PATH = SKILL_ROOT / "templates" / "云效测试用例格式模版.xmind"
+XMIND_TEMPLATE_PATH = SKILL_ROOT / "templates" / "yunxiaoTestCaseModel.xmind"
 PROJECT_ROOT = Path(".business-test-cases")
 SOURCE_EXTENSIONS = {".md", ".markdown", ".txt", ".html", ".htm", ".json"}
 MAX_SOURCE_BYTES = 5 * 1024 * 1024

@@ -835,7 +835,7 @@ def test_install_copies_skill_and_rejects_existing_target(tmp_path: Path) -> Non
     assert (destination / "SKILL.md").is_file()
     assert (destination / "scripts" / "case_skill.py").is_file()
     assert (
-        destination / "templates" / "云效测试用例格式模版.xmind"
+        destination / "templates" / "yunxiaoTestCaseModel.xmind"
     ).is_file()
     assert not (destination / "templates" / "review.csv").exists()
     assert not (destination / "templates" / "test-cases.csv").exists()

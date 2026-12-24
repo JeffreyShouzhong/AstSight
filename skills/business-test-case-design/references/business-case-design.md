@@ -120,7 +120,7 @@
 
 ## XMind 模板映射
 
-最终用例只按 `templates/云效测试用例格式模版.xmind` 的可见结构输出：
+最终用例只按 `templates/yunxiaoTestCaseModel.xmind` 的可见结构输出：
 
 - 顶层 → 需求文档第一层章节 → 用例；
 - `case.title` → `tc:用例标题`；

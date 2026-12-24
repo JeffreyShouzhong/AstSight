@@ -44,7 +44,7 @@ $business-test-case-design 重新设计这个需求对应的业务测试用例�
 
 ### 3. 获取最终用例
 
-结果文件为 `test-cases.xmind`，严格按 [云效测试用例格式模版.xmind](templates/云效测试用例格式模版.xmind) 组织：
+结果文件为 `test-cases.xmind`，严格按 [yunxiaoTestCaseModel.xmind](templates/yunxiaoTestCaseModel.xmind) 组织：
 
 ```text
 根节点
@@ -144,7 +144,7 @@ python scripts/case_skill.py submit \
 python scripts/case_skill.py finish --workspace <workspace>
 ```
 
-只生成 `test-cases.xmind`，状态为 `complete`。文件严格使用 `templates/云效测试用例格式模版.xmind` 的结构：
+只生成 `test-cases.xmind`，状态为 `complete`。文件严格使用 `templates/yunxiaoTestCaseModel.xmind` 的结构：
 
 ```text
 根节点
