@@ -8013,3 +8013,93 @@ def test_empty_leaf_heading_is_preserved_and_requires_structure_gap() -> None:
     assert present == []
 
 
+def test_knowledge_base_is_auxiliary_context_and_versions_changes(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    requirement = tmp_path / "requirements.md"
+    requirement.write_text(
+        "# 合伙人注册\n\n## 签约限制\n\n待审核合伙人不得进入签约流程。\n",
+        encoding="utf-8",
+    )
+    knowledge_base = tmp_path / "knowledge-base"
+    services = knowledge_base / "services"
+    services.mkdir(parents=True)
+    service_doc = services / "partner-service.md"
+    service_doc.write_text(
+        "# 合伙人服务\n\n合伙人状态由注册域维护。\n",
+        encoding="utf-8",
+    )
+    (knowledge_base / "catalog.md").write_text(
+        "# 服务目录\n\n合作伙伴服务负责审核与签约。\n",
+        encoding="utf-8",
+    )
+
+    started = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirement),
+        "--knowledge-base",
+        str(knowledge_base),
+        cwd=project,
+    )
+    assert started.returncode == 0, started.stderr
+    payload = json.loads(started.stdout)
+    workspace = Path(payload["workspace"])
+    context = json.loads(
+        (workspace / "context.json").read_text(encoding="utf-8")
+    )
+    assert len(context["documents"]) == 1
+    knowledge_documents = context["knowledge_base"]["documents"]
+    assert len(knowledge_documents) == 2
+    assert any(
+        "合伙人状态由注册域维护" in item["text"]
+        for item in knowledge_documents
+    )
+    assert (workspace / "source" / "knowledge-base" / "metadata.json").is_file()
+    prompt = (workspace / "prompt" / "rule-analysis.md").read_text(
+        encoding="utf-8"
+    )
+    assert "仅用于理解业务术语" in prompt
+    assert "不得作为规则证据" in prompt
+
+    reused = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirement),
+        "--knowledge-base",
+        str(knowledge_base),
+        cwd=project,
+    )
+    assert reused.returncode == 0, reused.stderr
+    assert json.loads(reused.stdout)["reused"] is True
+
+    service_doc.write_text(
+        "# 合伙人服务\n\n合伙人状态由注册域维护，审核结果由风控域回写。\n",
+        encoding="utf-8",
+    )
+    changed = run_cli(
+        "start",
+        "--project",
+        str(project),
+        "--input",
+        str(requirement),
+        "--knowledge-base",
+        str(knowledge_base),
+        cwd=project,
+    )
+    assert changed.returncode == 0, changed.stderr
+    changed_payload = json.loads(changed.stdout)
+    assert changed_payload["created"] is True
+    assert changed_payload["version"] == 2
+    assert (
+        changed_payload["source_bundle_sha256"]
+        != payload["source_bundle_sha256"]
+    )
+
+

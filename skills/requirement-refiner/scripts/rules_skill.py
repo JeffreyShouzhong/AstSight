@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 SKILL_NAME = "requirement-refiner"
-SKILL_CONTRACT_VERSION = 2
+SKILL_CONTRACT_VERSION = 3
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = Path(".requirement-rules") / "runs"
 PROJECT_RULES_ROOT = Path(".requirement-rules")
@@ -46,6 +46,14 @@ ANALYSIS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 MAX_RULE_ANALYSIS_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+KNOWLEDGE_BASE_EXTENSIONS = {
+    ".md",
+    ".markdown",
+    ".txt",
+    ".html",
+    ".htm",
+    ".json",
+}
 MAX_RULES = 500
 MAX_RULE_TEXT_CHARS = 500
 MAX_RULE_ENTITIES = 50
@@ -649,6 +657,88 @@ def _canonical_source_key(source: str) -> str:
     return source
 
 
+def _expand_knowledge_base_sources(values: list[str]) -> list[str]:
+    expanded: list[str] = []
+    for raw_value in values:
+        raw = str(raw_value or "").strip()
+        if not raw:
+            continue
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.scheme in {"http", "https"}:
+            expanded.append(raw)
+            continue
+        if parsed.scheme == "file":
+            path = Path(urllib.request.url2pathname(parsed.path))
+        elif parsed.scheme and len(parsed.scheme) != 1:
+            raise ValueError(f"unsupported knowledge base scheme: {parsed.scheme}")
+        else:
+            path = Path(raw).expanduser().resolve()
+        if path.is_dir():
+            files = [
+                item
+                for item in sorted(path.rglob("*"))
+                if item.is_file()
+                and item.suffix.lower() in KNOWLEDGE_BASE_EXTENSIONS
+            ]
+            if not files:
+                raise ValueError(
+                    f"knowledge base directory contains no supported documents: {path}"
+                )
+            expanded.extend(str(item) for item in files)
+        else:
+            expanded.append(str(path))
+    return expanded
+
+
+def _read_knowledge_base_entries(values: list[str]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in _expand_knowledge_base_sources(values):
+        _, normalized_text, final_url, _ = _read_normalized_source(raw)
+        if len(normalized_text.encode("utf-8")) > MAX_RULE_ANALYSIS_BYTES:
+            raise ValueError(
+                f"knowledge base document exceeds {MAX_RULE_ANALYSIS_BYTES} bytes: {raw}"
+            )
+        source_key = _canonical_source_key(final_url)
+        if source_key in seen:
+            continue
+        seen.add(source_key)
+        content_sha256 = _canonical_content_hash(normalized_text)
+        kb_id = "KB-DOC-" + hashlib.sha256(
+            source_key.encode("utf-8")
+        ).hexdigest()[:8].upper()
+        entries.append(
+            {
+                "kb_id": kb_id,
+                "source": raw,
+                "source_key": source_key,
+                "title": _requirement_name_from_source(
+                    normalized_text,
+                    final_url,
+                    raw,
+                ),
+                "text": normalized_text,
+                "content_sha256": content_sha256,
+            }
+        )
+    return entries
+
+
+def _knowledge_base_bundle_entries(
+    entries: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    return [
+        {
+            "kb_id": str(item.get("kb_id") or ""),
+            "source_key": str(item.get("source_key") or ""),
+            "title": str(item.get("title") or ""),
+            "content_sha256": str(item.get("content_sha256") or ""),
+        }
+        for item in entries
+        if isinstance(item, dict)
+    ]
+
+
 def _canonical_content_hash(text: str) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     return hashlib.sha256((normalized + "\n").encode("utf-8")).hexdigest()
@@ -698,6 +788,8 @@ def _image_entries_bundle_hash(
     content_sha256: str,
     contract_sha256: str,
     images: list[dict[str, Any]],
+    *,
+    knowledge_base_entries: list[dict[str, Any]] | None = None,
 ) -> str:
     normalized_images = [
         {
@@ -711,13 +803,16 @@ def _image_entries_bundle_hash(
         for index, item in enumerate(images, start=1)
         if isinstance(item, dict)
     ]
-    return _sha_json(
-        {
-            "content_sha256": content_sha256,
-            "contract_sha256": contract_sha256,
-            "images": normalized_images,
-        }
-    )
+    payload: dict[str, Any] = {
+        "content_sha256": content_sha256,
+        "contract_sha256": contract_sha256,
+        "images": normalized_images,
+    }
+    if knowledge_base_entries:
+        payload["knowledge_base"] = _knowledge_base_bundle_entries(
+            knowledge_base_entries
+        )
+    return _sha_json(payload)
 
 
 def _image_hash_entries_for_text(
@@ -763,6 +858,7 @@ def _source_bundle_hash(
     final_url: str,
     *,
     image_entries: list[dict[str, Any]] | None = None,
+    knowledge_base_entries: list[dict[str, Any]] | None = None,
 ) -> str:
     content_hash = _canonical_content_hash(normalized_text)
     entries = (
@@ -774,6 +870,7 @@ def _source_bundle_hash(
         content_hash,
         _skill_contract_hash(),
         entries,
+        knowledge_base_entries=knowledge_base_entries,
     )
 
 
@@ -1360,10 +1457,16 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 0
 
     now = _now()
+    knowledge_base_inputs = [
+        str(value or "").strip()
+        for value in (getattr(args, "knowledge_base", None) or [])
+        if str(value or "").strip()
+    ]
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "analysis_id": analysis_id,
         "input": source,
+        "knowledge_base_inputs": knowledge_base_inputs,
         "created_at": now,
         "updated_at": now,
         "package_status": "incomplete",
@@ -1979,9 +2082,17 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
         print("--input must not be empty", file=sys.stderr)
         return 2
     project = Path(args.project or ".").expanduser().resolve()
+    knowledge_base_inputs = [
+        str(value or "").strip()
+        for value in (getattr(args, "knowledge_base", None) or [])
+        if str(value or "").strip()
+    ]
     try:
         raw_text, normalized_text, final_url, content_type = (
             _read_normalized_source(source)
+        )
+        knowledge_base_entries = _read_knowledge_base_entries(
+            knowledge_base_inputs
         )
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
@@ -1993,6 +2104,7 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
         content_hash,
         contract_sha256,
         image_entries,
+        knowledge_base_entries=knowledge_base_entries,
     )
     preflight = {
         "text": raw_text,
@@ -2000,6 +2112,7 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
         "final_url": final_url,
         "content_type": content_type,
         "images": image_entries,
+        "knowledge_base_entries": knowledge_base_entries,
     }
     source_key = _canonical_source_key(final_url)
     derived_name = _requirement_name_from_source(
@@ -2160,6 +2273,7 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
         "requirement_name": title,
         "project": str(project),
         "input": source,
+        "knowledge_base_inputs": knowledge_base_inputs,
         "source_key": source_key,
         "content_sha256": content_hash,
         "source_bundle_sha256": source_bundle_sha256,
@@ -2218,6 +2332,7 @@ def _start_versioned_requirement(args: argparse.Namespace) -> int:
             workspace=str(workspace),
             force=False,
             preflight=preflight,
+            knowledge_base=getattr(args, "knowledge_base", None) or [],
         ),
     )
     _, manifest = _load_manifest(str(workspace))
@@ -2301,6 +2416,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             project=args.project,
             input=args.input,
             analysis_id=args.analysis_id,
+            knowledge_base=getattr(args, "knowledge_base", None) or [],
         ),
     )
     if init_code != 0:
@@ -2309,7 +2425,11 @@ def cmd_start(args: argparse.Namespace) -> int:
     workspace = str(init_payload["workspace"])
     collect_code, collect_payload = _capture_handler(
         cmd_collect,
-        argparse.Namespace(workspace=workspace, force=args.force),
+        argparse.Namespace(
+            workspace=workspace,
+            force=args.force,
+            knowledge_base=getattr(args, "knowledge_base", None) or [],
+        ),
     )
     _, manifest = _load_manifest(workspace)
     status = _status_payload(workspace, manifest)
@@ -3483,6 +3603,9 @@ def _prompt_markdown(
         f"`{full_reference.as_posix()}`。\n\n"
         f"## 输出格式（{output_title}）\n\n"
         f"{output_instructions}\n\n"
+        "若上下文提供 `knowledge_base`，它仅用于理解业务术语、实体、流程和"
+        "跨服务语义，不得作为规则证据，不得覆盖需求原文，也不得写入 "
+        "`source.doc`。知识库与需求原文不一致时，必须提出待确认问题。\n\n"
         "生成本地候选 JSON 后，先运行 `rules_skill.py validate --workspace "
         "<workspace> --input <candidate.json>`；只有 `valid=true` 再执行 "
         "`submit`。\n\n"
@@ -3638,6 +3761,8 @@ def _write_baseline_review_prompt(
         + "问题修改必须提供原 `fingerprint`，解决必须提供 `fingerprint`，"
         + "新增问题填写完整 issue 对象；每项问题变化必须填写 `change_reason`。"
         + "没有可复现证据变化时保持原基线不变。\n\n"
+        + "上下文中的 `knowledge_base` 仅用于理解业务语义，不能作为规则证据，"
+        + "不能覆盖需求原文；冲突时只提出有原文依据的复核问题。\n\n"
         + "## 输出 Schema（BaselineReviewPatch）\n\n```json\n"
         + _compact_json(schema)
         + "\n```\n\n"
@@ -3736,6 +3861,7 @@ def _write_confirmation_patch_prompt(workspace: Path) -> None:
         "如确认结果确实必须改变图片派生规则，改用完整分析兜底 Prompt 并提交完整规则分析。"
         "只使用 `确认记录.json` 中 `confirmation_status=\"confirmed\"` 的条目；"
         "`未确认`、`暂缓`、`需修改需求` 都不是确认结论。"
+        "上下文中的知识库仅用于理解业务语义，不得作为规则或确认结论的证据；"
         "确认结果必须通过 `source.kind=confirmed` 进入规则；"
         "已确认的问题不要继续留在 `questions` 中。\n\n"
         "生成本地补丁后，先运行 `rules_skill.py validate --workspace "
@@ -3806,6 +3932,35 @@ def cmd_collect(args: argparse.Namespace) -> int:
         try:
             text, final_url, content_type = _read_source(
                 str(manifest.get("input") or "")
+            )
+        except (OSError, ValueError) as exc:
+            _set_stage(manifest, "collect", "failed")
+            _save_manifest(manifest_path, manifest)
+            print(str(exc), file=sys.stderr)
+            return 2
+
+    knowledge_base_entries: list[dict[str, Any]]
+    if isinstance(preflight, dict) and isinstance(
+        preflight.get("knowledge_base_entries"), list
+    ):
+        knowledge_base_entries = [
+            item
+            for item in preflight.get("knowledge_base_entries") or []
+            if isinstance(item, dict)
+        ]
+    else:
+        knowledge_base_values = [
+            str(value or "").strip()
+            for value in (
+                getattr(args, "knowledge_base", None)
+                or manifest.get("knowledge_base_inputs")
+                or []
+            )
+            if str(value or "").strip()
+        ]
+        try:
+            knowledge_base_entries = _read_knowledge_base_entries(
+                knowledge_base_values
             )
         except (OSError, ValueError) as exc:
             _set_stage(manifest, "collect", "failed")
@@ -3919,9 +4074,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
         canonical_content_hash,
         contract_sha256,
         image_entries,
+        knowledge_base_entries=knowledge_base_entries,
     )
     context_id_source = f"{final_url}\0{content_hash}"
-    if image_entries:
+    if image_entries or knowledge_base_entries:
         context_id_source += f"\0{source_bundle_sha256}"
     context_id = hashlib.sha256(
         context_id_source.encode()
@@ -3948,6 +4104,22 @@ def cmd_collect(args: argparse.Namespace) -> int:
             for item in image_entries
             if item["status"] == "fetched"
         ],
+        "knowledge_base": {
+            "usage": (
+                "仅用于理解业务术语、实体、流程和跨服务语义；"
+                "不得作为规则证据，不得覆盖需求原文或制造业务规则。"
+            ),
+            "documents": [
+                {
+                    "kb_id": item["kb_id"],
+                    "doc": item["source"],
+                    "version": item["content_sha256"],
+                    "title": item["title"],
+                    "text": item["text"],
+                }
+                for item in knowledge_base_entries
+            ],
+        },
         "notes": [
             "本 Skill 只生成需求业务规则\uff1b不解析或验证接口契约。"
         ],
@@ -3962,12 +4134,39 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "sha256": content_hash,
         "canonical_sha256": canonical_content_hash,
         "section_count": len(sections),
+        "knowledge_base_document_count": len(knowledge_base_entries),
     }
 
     raw_name = "raw.html" if is_html else "raw.md"
     _write_text(workspace / "source" / raw_name, text)
     _write_text(workspace / "source" / "document.md", normalized_text)
     _write_json(workspace / "source" / "metadata.json", metadata)
+    knowledge_base_metadata: list[dict[str, Any]] = []
+    for item in knowledge_base_entries:
+        relative_path = (
+            Path("source")
+            / "knowledge-base"
+            / f"{item['kb_id']}.md"
+        )
+        _write_text(workspace / relative_path, item["text"])
+        knowledge_base_metadata.append(
+            {
+                "kb_id": item["kb_id"],
+                "source": item["source"],
+                "source_key": item["source_key"],
+                "title": item["title"],
+                "content_sha256": item["content_sha256"],
+                "local_path": relative_path.as_posix(),
+            }
+        )
+    if knowledge_base_metadata:
+        _write_json(
+            workspace / "source" / "knowledge-base" / "metadata.json",
+            {
+                "schema_version": 1,
+                "documents": knowledge_base_metadata,
+            },
+        )
     _write_json(workspace / "context.json", context)
     _write_json(
         workspace / "images.json",
@@ -4003,21 +4202,29 @@ def cmd_collect(args: argparse.Namespace) -> int:
     manifest["raw_content_sha256"] = content_hash
     manifest["contract_sha256"] = contract_sha256
     manifest["source_bundle_sha256"] = source_bundle_sha256
+    collect_artifacts = [
+        "source/document.md",
+        "source/metadata.json",
+        f"source/{raw_name}",
+        "context.json",
+        "images.json",
+        "prompt/rule-analysis.md",
+        "schema/rule-draft.schema.json",
+        "schema/image-observations.schema.json",
+        "schema/combined-analysis.schema.json",
+    ]
+    if knowledge_base_metadata:
+        collect_artifacts.extend(
+            [
+                "source/knowledge-base/metadata.json",
+                "source/knowledge-base/*.md",
+            ]
+        )
     _record_stage_artifacts(
         manifest,
         "collect",
         workspace,
-        (
-            "source/document.md",
-            "source/metadata.json",
-            f"source/{raw_name}",
-            "context.json",
-            "images.json",
-            "prompt/rule-analysis.md",
-            "schema/rule-draft.schema.json",
-            "schema/image-observations.schema.json",
-            "schema/combined-analysis.schema.json",
-        ),
+        tuple(collect_artifacts),
     )
     _set_stage(manifest, "collect", "complete")
     if any(item["status"] == "failed" for item in image_entries):
@@ -4038,6 +4245,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             "analysis_id": manifest.get("analysis_id"),
             "context_id": context_id,
             "sections": len(sections),
+            "knowledge_base_documents": len(knowledge_base_entries),
             "next_stage": _next_stage(manifest),
         }
     )
@@ -4201,6 +4409,9 @@ def cmd_plan_rule_analysis_chunks(args: argparse.Namespace) -> int:
             "chunk_id": chunk["chunk_id"],
             "context_id": context.get("context_id"),
             "documents": chunk_documents,
+            "knowledge_base": context.get("knowledge_base") or {
+                "documents": [],
+            },
             "contract_model": context.get("contract_model") or {
                 "operations": [],
                 "gaps": [],
@@ -4229,6 +4440,8 @@ def cmd_plan_rule_analysis_chunks(args: argparse.Namespace) -> int:
             + f"`{full_reference}`。\n\n"
             + "生成本地候选 JSON 后，先运行 `rules_skill.py validate --workspace "
             + "<workspace> --input <candidate.json>`，通过后再 `submit`。\n\n"
+            + "`knowledge_base` 只用于理解业务术语、实体和跨服务语义，"
+            + "不得作为规则证据或覆盖需求原文，也不得写入 `source.doc`。\n\n"
             + "## RuleDraft Schema\n\n```json\n"
             + compact_schema
             + "\n```\n\n"
@@ -11457,6 +11670,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     start.add_argument("--input", required=True, help="document URL or local path")
     start.add_argument(
+        "--knowledge-base",
+        action="append",
+        default=[],
+        help=(
+            "optional knowledge base document, URL, or directory; repeat the "
+            "option to provide multiple sources"
+        ),
+    )
+    start.add_argument(
         "--requirement-id",
         help="optional directory-name override; defaults to the document title",
     )
@@ -11557,6 +11779,12 @@ def build_parser() -> argparse.ArgumentParser:
     init = commands.add_parser("init")
     init.add_argument("--project", required=True, help="project root")
     init.add_argument("--input", required=True, help="document URL or local path")
+    init.add_argument(
+        "--knowledge-base",
+        action="append",
+        default=[],
+        help="optional knowledge base document, URL, or directory",
+    )
     init.add_argument("--analysis-id", help="stable analysis identifier")
     init.set_defaults(handler=cmd_init)
 

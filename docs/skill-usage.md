@@ -100,7 +100,7 @@ Agent 产出最终 `test-cases.xmind`，结构严格为：
             └── 预期结果
 ```
 
-模块节点使用需求文档的第一层章节名称。不生成审核文件、coverage 说明、审核子树、导入 CSV、Markdown 用例文件、`case_key`、`case_fingerprint` 或额外 labels/notes。
+模块节点根据需求文档标题层级确定：单主标题文档取其下第一层章节，多一级标题文档取各一级章节。不生成审核文件、coverage 说明、审核子树、导入 CSV、Markdown 用例文件、`case_key`、`case_fingerprint` 或额外 labels/notes。
 
 ## 三、完整流程
 

@@ -1,6 +1,6 @@
 ---
 name: requirement-refiner
-version: 1.1.0
+version: 1.2.0
 display_name: 需求规则分析与定稿
 display_name_en: Requirement Rule Analysis and Finalization
 description_zh: 从需求文档 URL 或本地文档生成可评审的业务规则、待确认问题和最终规则，支持少量问题确认定稿或需求修订后重算。
@@ -41,6 +41,7 @@ description: 从需求文档 URL 或本地文档生成可评审的业务规则�
 
 ```text
 $requirement-refiner 分析这个需求：<需求URL或本地路径>
+知识库=<可选，知识库文档、URL 或目录>
 ```
 
 不需要提供项目名称或需求 ID。Skill 会使用当前工作区，按需求文档标题创建独立目录。
@@ -121,6 +122,9 @@ $requirement-refiner 这个需求的问题已确认，不修改需求文档，�
 - 需求或设计文档 URL
 - Markdown、纯文本、HTML 文件
 - 包含根文档和内联图片的本地目录
+- 可选知识库：Markdown、纯文本、HTML、JSON 文件、URL 或包含这些文件的目录；支持重复提供
+
+知识库只用于理解业务术语、实体、状态、流程和跨服务语义，帮助解释需求原文。知识库不是业务规则的权威来源，不能单独创建或覆盖规则，也不能作为规则的 `source.doc`。知识库与需求原文不一致时，必须输出待确认问题。
 
 暂不支持 PDF、DOCX、递归抓取子页面和外部附件。
 
@@ -150,6 +154,7 @@ $requirement-refiner 这个需求的问题已确认，不修改需求文档，�
 ## 使用规则
 
 - 同一需求可反复分析；内容不变时复用最新版本并进入复核模式，内容变化时创建新版本并按稳定模式做差异复核。
+- 知识库内容或来源变化会进入 `source_bundle_sha256`，触发新版本；知识库只进入规则分析的上下文，不会成为规则证据。
 - 规则分析、补丁或一致性候选 JSON 写入工作区前，可先运行 `validate --workspace <workspace> --input <candidate.json>` 做无状态预检，通过后再提交。
 - `validate` 是分阶段预检：规则/补丁阶段校验当前可确定的结构、编号和显式变化；基线问题的完整新增/删除/修改差异在一致性扫描提交时校验。预检通过不代表可以绕过一致性阶段的基线问题门禁。
 - 新版本只和紧邻的上一版比较。

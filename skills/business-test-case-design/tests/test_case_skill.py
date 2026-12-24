@@ -77,6 +77,7 @@ def start_workspace(
     requirement: Path,
     rules: Path,
     technical: Path | None = None,
+    knowledge_base: Path | None = None,
 ) -> dict:
     args = [
         "start",
@@ -89,6 +90,8 @@ def start_workspace(
     ]
     if technical is not None:
         args.extend(["--technical", str(technical)])
+    if knowledge_base is not None:
+        args.extend(["--knowledge-base", str(knowledge_base)])
     return run_json(*args)
 
 
@@ -319,8 +322,61 @@ def test_start_reuses_and_versions_changed_inputs(tmp_path: Path) -> None:
         (Path(changed["workspace"]) / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["parent_workspace"] == str(first_workspace)
-    assert manifest["skill_version"] == "1.5.0"
-    assert manifest["skill_contract_version"] == 6
+    assert manifest["skill_version"] == "1.7.0"
+    assert manifest["skill_contract_version"] == 8
+
+
+def test_modules_follow_top_level_sections_in_multi_h1_document(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    requirement = tmp_path / "requirement.md"
+    requirement.write_text(
+        """# BCO价格调整
+
+# 列表页
+
+## 列表
+
+去掉状态列。
+
+## 筛选条件
+
+去掉状态筛选。
+
+# 新增线路
+
+## 调整新增页面结构
+
+调整费用明细字段顺序。
+
+## 新增时做校验
+
+保存时进行校验。
+""",
+        encoding="utf-8",
+    )
+    rules = tmp_path / "rules.md"
+    rules.write_text(
+        "# 规则\n\n## 展示规则\n\n列表展示调整后的字段。\n",
+        encoding="utf-8",
+    )
+    started = start_workspace(project, requirement, rules)
+    workspace = Path(started["workspace"])
+    targets = json.loads(
+        (workspace / "coverage-targets.json").read_text(encoding="utf-8")
+    )["targets"]
+    modules = {
+        item["section"]: item["module"]
+        for item in targets
+        if item["role"] == "requirement"
+    }
+    assert modules["列表页 / 列表"] == "列表页"
+    assert modules["列表页 / 筛选条件"] == "列表页"
+    assert modules["新增线路 / 调整新增页面结构"] == "新增线路"
+    assert modules["新增线路 / 新增时做校验"] == "新增线路"
+    assert "BCO价格调整" not in modules
 
 
 def test_technical_document_is_context_not_coverage_target(tmp_path: Path) -> None:
@@ -990,7 +1046,7 @@ def test_skill_frontmatter_has_platform_metadata() -> None:
         "description_en",
     ):
         assert f"{field}:" in frontmatter
-    assert "version: 1.5.0" in frontmatter
+    assert "version: 1.7.0" in frontmatter
     assert "display_name: 业务测试用例设计" in frontmatter
     assert "display_name: 需求分析" not in frontmatter
 
@@ -1653,3 +1709,87 @@ def test_decision_chain_requires_ordered_gate_trace_and_coverage(
     assert any(
         item["code"] == "model.decision_gate_uncovered" for item in errors
     )
+
+
+def test_knowledge_base_is_versioned_context_not_coverage_target(
+    tmp_path: Path,
+) -> None:
+    project, requirement, rules, _ = write_sources(tmp_path)
+    knowledge_base = tmp_path / "knowledge-base"
+    nested = knowledge_base / "services"
+    nested.mkdir(parents=True)
+    service_doc = nested / "partner-service.md"
+    service_doc.write_text(
+        "# 合伙人服务\n\n合伙人状态由注册域维护。\n",
+        encoding="utf-8",
+    )
+    (knowledge_base / "catalog.md").write_text(
+        "# 服务目录\n\n合作伙伴服务负责审核与签约。\n",
+        encoding="utf-8",
+    )
+
+    started = start_workspace(
+        project,
+        requirement,
+        rules,
+        knowledge_base=knowledge_base,
+    )
+    workspace = Path(started["workspace"])
+    context = json.loads(
+        (workspace / "context.json").read_text(encoding="utf-8")
+    )
+    knowledge_documents = [
+        item
+        for item in context["documents"]
+        if item["role"] == "knowledge_base"
+    ]
+    assert len(knowledge_documents) == 2
+    assert any(
+        "合伙人状态由注册域维护" in item["text"]
+        for item in knowledge_documents
+    )
+    targets = json.loads(
+        (workspace / "coverage-targets.json").read_text(encoding="utf-8")
+    )["targets"]
+    assert all(
+        item["role"] in {"requirement", "rule"} for item in targets
+    )
+    model_context = json.loads(
+        (workspace / "business-model-context.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert len(model_context["knowledge_base_documents"]) == 2
+    prompt = (workspace / "business-model.prompt.md").read_text(
+        encoding="utf-8"
+    )
+    assert "知识库仅用于理解业务" in prompt
+    submitted = submit_business_model(workspace)
+    assert submitted["package_status"] == "model_ready"
+    case_context = json.loads(
+        (workspace / "case-design-context.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert len(case_context["knowledge_base_documents"]) == 2
+
+    reused = start_workspace(
+        project,
+        requirement,
+        rules,
+        knowledge_base=knowledge_base,
+    )
+    assert reused["reused"] is True
+    service_doc.write_text(
+        "# 合伙人服务\n\n合伙人状态由注册域维护，审核结果由风控域回写。\n",
+        encoding="utf-8",
+    )
+    changed = start_workspace(
+        project,
+        requirement,
+        rules,
+        knowledge_base=knowledge_base,
+    )
+    assert changed["created"] is True
+    assert changed["version"] == 2
+    assert changed["context_id"] != started["context_id"]
